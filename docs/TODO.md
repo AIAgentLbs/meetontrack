@@ -45,6 +45,8 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
 - [ ] [MEETONTRACK-215](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-215/): Ask across the whole meeting archive, every fact with a numbered source linked to the meeting and moment.
 - [ ] [MEETONTRACK-216](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-216/): macOS Accessibility call reader: live speaker names from Zoom, Teams and Meet, call-window-gone as an end-of-call signal, browser tab title as a start signal.
 - [ ] [MEETONTRACK-217](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-217/): Speech robustness: one-time speed check of the installed model (live vs after the meeting), per-track language lock, engine fallback, system-sound blips on the far-end track.
+- [ ] [MEETONTRACK-222](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-222/): Python suite: three tests (native chooser, agy sign-in, PDF error text) assume macOS or Windows and fail on a Linux host.
+- [ ] [MEETONTRACK-223](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-223/): test_fact_check hostile-markup test uses a wall-clock bound and fails under load.
 - [ ] [MEETONTRACK-218](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-218/): Respell the final transcript against attendees', memo and CRM contact names.
 - [ ] [MEETONTRACK-219](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-219/): Markdown copy of each meeting to a chosen folder, import an existing recording on Mac, backup ZIP with add-only import.
 - [ ] [MEETONTRACK-220](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-220/): Summary prompt: the user's notes steer the summary without being copied; next steps as "Name: what, by when"; no invented names.
