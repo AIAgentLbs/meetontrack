@@ -127,6 +127,27 @@ class FinalTranscriptAfterNextCallTests(unittest.TestCase):
         self.assertNotIn("delivery_on_request", report)
         self.assertEqual(len(self.stored("NEXT-CALL")["segments"]), 1, "The next call is left alone")
 
+    def test_a_call_left_paused_is_finished_from_the_recording_and_reported(self):
+        """2026-12-03: paused, stopped, and the next call took the live file 8 s later, so the
+        archive's last word for the call was "paused": no final transcript, no report."""
+        self.archive.sync_transcript({**self.live, "status": "paused"})
+        self.assertEqual(self.stored()["status"], "paused")
+        self.next_call_ends()
+        self.finalize()
+        stored = self.stored()
+        self.assertEqual((stored["status"], len(stored["segments"])), ("finished", 406))
+        self.assertTrue((self.root / "reports/FIRST-CALL/report.json").exists())
+        self.assertEqual(self.sent, ["FIRST-CALL"] if self.sent_automatically else [], "old history waits for the button")
+        self.assertEqual(self.stored("NEXT-CALL")["status"], "recording", "a call still recording is left alone")
+
+    def test_a_paused_call_still_recording_is_not_finished(self):
+        (self.first / "meta.json").write_text(json.dumps({"started": iso(self.start)}))  # no "ended" yet
+        self.archive.sync_transcript({**self.live, "status": "paused"})
+        self.next_call_ends()
+        self.finalize()
+        self.assertEqual(self.stored()["status"], "paused")
+        self.assertEqual(self.sent, [])
+
     def test_default_pause_defers_then_retry_sends_only_the_final_text(self):
         """The route every automatic send now takes (MEETONTRACK-163): the first ready
         report waits 30 s on screen, then retry sends it; live text never goes (MEETONTRACK-94)."""

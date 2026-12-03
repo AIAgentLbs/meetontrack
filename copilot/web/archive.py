@@ -587,7 +587,7 @@ class MeetingArchive:
         # while a later chunk of the same call still holds live text.
         for path in sorted(self.archive_root.glob("*/meeting.json")):
             try:
-                snapshot = _json(path, {})
+                snapshot = self._finish_stopped(path, _json(path, {}))
                 if not isinstance(snapshot, dict) or snapshot.get("status") != "finished":
                     continue
                 if self.import_final_transcript(snapshot) or snapshot.get("final_transcript"):
@@ -616,6 +616,30 @@ class MeetingArchive:
                     self._history_checked[meeting_id] = version
             except Exception as exc:
                 print(f"meeting history report failed for {meeting_id}: {type(exc).__name__}: {exc}", flush=True)
+
+    def _finish_stopped(self, path: Path, snapshot):
+        """A meeting the recorder has stopped is finished, whatever its last live export said.
+
+        The live file belongs to the current call: paused, then stopped, with the next call
+        recording seconds later, the "finished" export never reached the archive and the call
+        stayed "paused" with no final transcript and no report (MEETONTRACK-224, 2026-12-03). The recorder's
+        meta.json "ended" is written only at stop. Split calls are closed by reconcile_boundaries.
+        """
+        if not isinstance(snapshot, dict) or snapshot.get("status") == "finished" or snapshot.get("explicit_boundary"):
+            return snapshot
+        directory = str(snapshot.get("recording_dir") or "")
+        roots = self.recording_locations.roots() if self.recording_locations else [self.recordings_root.resolve()]
+        if not directory or not any(Path(directory).resolve().is_relative_to(root) for root in roots):
+            return snapshot
+        meta = _json(Path(directory) / "meta.json", {})
+        ended = meta.get("ended") if isinstance(meta, dict) else None
+        if not _date(ended):
+            return snapshot
+        print(f"meeting {snapshot.get('meeting_id')} was left {snapshot.get('status')!r} after its recording ended: finished",
+              flush=True)
+        self.sync_transcript({**snapshot, "status": "finished", "ended_at": ended,
+                              "updated_at": max(str(snapshot.get("updated_at") or ""), str(ended))})
+        return _json(path, {})
 
     def _recordings(self) -> list[dict]:
         operation = getattr(self._index_state, "values", None)
