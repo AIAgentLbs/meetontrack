@@ -41,6 +41,13 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
 - [ ] [MEETONTRACK-185](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-185/): Recorder after a reinstall does not ask for missing macOS grants, misses auto-record and hangs on a manual start. capture/.
 - [ ] [MEETONTRACK-186](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-186/) (shipped in v0.1.36 on 2026-11-23, in Review): Home calendar reads through the chosen gws profile (gws-<profile>) instead of bare gws; on the owner's Mac 0.1.36 answers calendar_state "connected".
 - [ ] [MEETONTRACK-187](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-187/): UI script `copilot/web/test_meeting_boundary_ui.cjs` fails: the Call view hides the transcript (and its boundary note) behind the Transcript toggle; open the panel in the test before checking.
+- [ ] [MEETONTRACK-214](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-214/): Local MCP server (read-only by default, second switch for changes) so Claude Code, Codex and Cursor can list, search and read meetings, transcripts and reports.
+- [ ] [MEETONTRACK-215](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-215/): Ask across the whole meeting archive, every fact with a numbered source linked to the meeting and moment.
+- [ ] [MEETONTRACK-216](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-216/): macOS Accessibility call reader: live speaker names from Zoom, Teams and Meet, call-window-gone as an end-of-call signal, browser tab title as a start signal.
+- [ ] [MEETONTRACK-217](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-217/): Speech robustness: one-time speed check of the installed model (live vs after the meeting), per-track language lock, engine fallback, system-sound blips on the far-end track.
+- [ ] [MEETONTRACK-218](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-218/): Respell the final transcript against attendees', memo and CRM contact names.
+- [ ] [MEETONTRACK-219](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-219/): Markdown copy of each meeting to a chosen folder, import an existing recording on Mac, backup ZIP with add-only import.
+- [ ] [MEETONTRACK-220](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-220/): Summary prompt: the user's notes steer the summary without being copied; next steps as "Name: what, by when"; no invented names.
 - [x] MEETONTRACK-1 (done and verified, closed 2026-11-14): `scripts/check-note-ui.cjs` fails at 0.1.11 and identically at the 0.1.10
   source (`ae27f2b`): `#note-help` shows `--:--` where the test expects the
   fixture's elapsed time `02:44`. Decide whether the hint must render the call
