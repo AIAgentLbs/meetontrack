@@ -38,10 +38,13 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
         if (url.pathname === '/api/library/ask') return route.fulfill({json: {ok: true, empty: false, model: 'm',
           answer: 'The pilot starts with **Alice** [1].', sources: [{n: 1, meeting_id: 'past', title: 'Integration pilot',
             started_at: '2026-10-16T10:00:00Z', kind: 'transcript', offset_seconds: 65}]}});
+        if (url.pathname === '/api/context-folders/choose') return route.fulfill({json: {ok: true, path: '/Users/test/Vault'}});
         if (url.pathname === '/api/mcp') return route.fulfill({json: {ok: true, enabled: aiAppsRead,
           command: ['/Applications/MeetOnTrack.app/Contents/Resources/python/bin/python3', '/Applications/MeetOnTrack.app/web/mcp_server.py']}});
         if (url.pathname === '/api/preferences' && request.method() === 'POST') {
-          aiAppsRead = JSON.parse(request.postData()).ai_apps_read ?? aiAppsRead;
+          const change = JSON.parse(request.postData());
+          aiAppsRead = change.ai_apps_read ?? aiAppsRead;
+          if ('markdown_folder' in change) payload.preferences.markdown_folder = change.markdown_folder;
           return route.fulfill({json: {ok: true}});
         }
         if (url.pathname === '/api/summary-rewrite') return route.fulfill({json: {ok: true, rewrite: {state: rewriteState}}});
@@ -166,7 +169,17 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
       'claude mcp add meetontrack -- /Applications/MeetOnTrack.app/Contents/Resources/python/bin/python3 /Applications/MeetOnTrack.app/web/mcp_server.py');
     assert.equal(aiAppsRead, true);
     await page.screenshot({path: '/tmp/meetontrack-ai-apps-settings.png'});
+    // Markdown copy (MEETONTRACK-219): choosing a folder saves markdown_folder and shows it; stopping clears it.
+    assert.equal(await page.locator('#markdown-folder').textContent(), 'not chosen');
+    await page.locator('#markdown-choose').click();
+    await page.waitForFunction(() => document.querySelector('#markdown-folder').textContent === '/Users/test/Vault');
+    assert.equal(payload.preferences.markdown_folder, '/Users/test/Vault');
+    assert.match(await page.locator('#markdown-status').textContent(), /Earlier meetings are being copied/);
+    await page.locator('#markdown-settings').screenshot({path: '/tmp/meetontrack-markdown-settings.png'});
+    await page.locator('#markdown-off').click();
+    await page.waitForFunction(() => document.querySelector('#markdown-folder').textContent === 'not chosen');
+    assert.equal(payload.preferences.markdown_folder, '');
     assert.deepEqual(errors, []);
-    console.log('PASS: library opens by hand, closes when a call starts, live drawer, search, statuses, report failure and retry, overview, rename, preserved call/draft, close, responsive layout, ask across meetings, AI apps switch');
+    console.log('PASS: library opens by hand, closes when a call starts, live drawer, search, statuses, report failure and retry, overview, rename, preserved call/draft, close, responsive layout, ask across meetings, AI apps switch, Markdown folder');
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

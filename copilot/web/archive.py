@@ -233,6 +233,8 @@ class MeetingArchive:
         self.speaker_edits = SpeakerEdits(archive_root)
         # The person's hold, send now, edits and removals per report (MEETONTRACK-163).
         self.after = AfterState(reports_root)
+        # Called with the meeting id once a report is made (the Markdown copy, MEETONTRACK-219).
+        self.after_report: Callable[[str], None] | None = None
         self.delivery_monitor = DeliveryHealth(
             reports_root, config_root / "delivery-health.json", self.delivery_retry_days, archive_root
         )
@@ -1302,6 +1304,11 @@ class MeetingArchive:
                 raise error
             for folder in {identity, _safe(str(meta.get("meeting_id") or identity))}:
                 (self.reports_root / folder / REPORT_FAILURE).unlink(missing_ok=True)
+            if self.after_report:
+                try:
+                    self.after_report(_safe(str(meta.get("meeting_id") or identity)))
+                except Exception:  # a copy elsewhere never fails the report
+                    traceback.print_exc()
             meta.pop("meeting_id", None)
             return meta
 

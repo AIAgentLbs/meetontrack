@@ -1840,8 +1840,8 @@ textarea::placeholder {
 #google-results small { display: block; margin-block: 6px; }
 #google-results a { color: var(--accent); text-underline-offset: 3px; }
 @media (max-width: 600px) { .google-search-form input { font-size: 16px; } }
-#updates-settings, #language-settings, #ai-apps-settings { padding: 16px 22px; font-size: 14px; line-height: 1.5; }
-#updates-settings h3, #language-settings h3, #ai-apps-settings h3 { margin: 0 0 8px; }
+#updates-settings, #language-settings, #ai-apps-settings, #markdown-settings { padding: 16px 22px; font-size: 14px; line-height: 1.5; }
+#updates-settings h3, #language-settings h3, #ai-apps-settings h3, #markdown-settings h3 { margin: 0 0 8px; }
 #language-settings select { min-height: 44px; }
 #updates-settings p { max-width: 70ch; }
 #updates-settings label { display: flex; align-items: center; gap: 8px; min-height: 44px; }

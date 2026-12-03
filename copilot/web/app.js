@@ -1035,6 +1035,10 @@ Object.assign(translations.en, {
   "ai_apps.help": "Claude Code, Codex, Cursor and other apps on this computer can search and read your meetings, transcripts and summaries, and ask questions across them. They cannot change anything. An app may send what it reads to its own online model.",
   "ai_apps.command_help": "Add MeetOnTrack as a local MCP server. For Claude Code, run in a terminal:",
   "ai_apps.copy": "Copy command", "ai_apps.copied": "Copied",
+  "markdown.heading": "Markdown copy",
+  "markdown.help": "Each meeting is saved as a Markdown file in the folder you choose: an Obsidian vault, or a folder Dropbox or Google Drive syncs. Files MeetOnTrack did not write are never overwritten, and nothing is deleted.",
+  "markdown.folder": "Folder:", "markdown.none": "not chosen", "markdown.choose": "Choose folder", "markdown.off": "Stop copying",
+  "markdown.saved": "Saved. Earlier meetings are being copied now; new ones follow each report.",
   "archive.title": "Meetings",
   "library.search": "Search titles, participants and content", "library.return": "Return to current call",
   "library.hide": "Hide library", "library.no_results": "No meetings match this search.",
@@ -1065,6 +1069,10 @@ Object.assign(translations.ru, {
   "ai_apps.help": "Claude Code, Codex, Cursor и другие приложения на этом компьютере смогут искать и читать встречи, стенограммы и итоги и задавать по ним вопросы. Изменять ничего не смогут. Приложение может отправить прочитанное своей онлайн-модели.",
   "ai_apps.command_help": "Добавьте MeetOnTrack как локальный MCP-сервер. Для Claude Code выполните в терминале:",
   "ai_apps.copy": "Скопировать команду", "ai_apps.copied": "Скопировано",
+  "markdown.heading": "Копия в Markdown",
+  "markdown.help": "Каждая встреча сохраняется файлом Markdown в выбранную папку: хранилище Obsidian или папку, которую синхронизирует Dropbox или Google Диск. Файлы, созданные не MeetOnTrack, не перезаписываются, и ничего не удаляется.",
+  "markdown.folder": "Папка:", "markdown.none": "не выбрана", "markdown.choose": "Выбрать папку", "markdown.off": "Не копировать",
+  "markdown.saved": "Сохранено. Прошлые встречи копируются сейчас, новые появятся после каждого отчёта.",
   "archive.title": "Встречи",
   "library.search": "Поиск по названию, участникам и содержимому", "library.return": "Вернуться к текущему звонку",
   "library.hide": "Скрыть историю", "library.no_results": "По этому запросу встречи не найдены.",
@@ -4124,6 +4132,36 @@ aiApps.copy?.addEventListener("click", async () => {
 });
 document.querySelector("#settings-open")?.addEventListener("click", () => { void refreshAiApps(); });
 
+// Markdown copy folder (MEETONTRACK-219): the native chooser picks it, the saved value shows on the next state.
+const markdown = {
+  folder: document.querySelector("#markdown-folder"),
+  choose: document.querySelector("#markdown-choose"),
+  off: document.querySelector("#markdown-off"),
+  status: document.querySelector("#markdown-status"),
+};
+function showMarkdownFolder(folder) {
+  if (!markdown.folder) return;
+  markdown.folder.textContent = folder || t("markdown.none");
+  markdown.off.hidden = !folder;
+}
+async function saveMarkdownFolder(folder) {
+  await savePreference({ markdown_folder: folder }, markdown.status);
+  if (!markdown.status.textContent) {
+    showMarkdownFolder(folder);
+    markdown.status.textContent = folder ? t("markdown.saved") : "";
+  }
+}
+markdown.choose?.addEventListener("click", async () => {
+  markdown.status.textContent = "";
+  try {
+    const data = await post("/api/context-folders/choose", {});
+    if (data.path) await saveMarkdownFolder(data.path);
+  } catch (error) {
+    markdown.status.textContent = plainError(error);
+  }
+});
+markdown.off?.addEventListener("click", () => { void saveMarkdownFolder(""); });
+
 function applyPreferences(preferences) {
   // No en/ru saved (absent or the native "auto"): keep this browser's language, as before.
   const language = preferences.interface_language;
@@ -4131,6 +4169,7 @@ function applyPreferences(preferences) {
   if (typeof preferences.transcript_hidden === "boolean" && preferences.transcript_hidden !== transcriptHidden) {
     applyTranscriptHidden(preferences.transcript_hidden);
   }
+  showMarkdownFolder(preferences.markdown_folder || "");
   const statuses = preferences.call_overview_statuses;
   if (Array.isArray(statuses) && statuses.join() !== BOARD_STATUSES.filter((item) => boardStatuses.has(item)).join()) {
     boardStatuses = new Set(BOARD_STATUSES.filter((item) => statuses.includes(item)));

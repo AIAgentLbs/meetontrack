@@ -51,6 +51,7 @@ from summary_rewrite import SummaryRewrites
 import library_ask
 from respell import original_segments
 import mcp_server
+import markdown_export
 from question_quality import register_question, useful_question
 from journal_links import URL_RE, LINK_CATEGORIES, call_link, collapse_links
 from recording_health import default_guard, read_json
@@ -2581,6 +2582,20 @@ ARCHIVE = MeetingArchive(
     event_router=routed_event,
     transcript_annotator=FRAMES.annotate,
 )
+
+
+def copy_to_markdown(meeting_id: str | None = None) -> None:
+    """The chosen folder's Markdown copy (MEETONTRACK-219): one meeting, or all of them."""
+    folder = interface_preferences(CAPTURE_CONFIG_FILE).get("markdown_folder")
+    if not folder:
+        return
+    if meeting_id:
+        markdown_export.copy_meeting(ARCHIVE, meeting_id, folder)
+    else:
+        markdown_export.copy_all(ARCHIVE, folder)
+
+
+ARCHIVE.after_report = copy_to_markdown
 def _archive_plan(detail: dict) -> dict | None:
     """The meeting's call plan, as the /api/archive route reads it."""
     return PLANS.snapshot({
@@ -3667,7 +3682,10 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._json({"ok": False, "error": "A sign-in for this AI tool is already open."}, HTTPStatus.CONFLICT)
             elif path == "/api/preferences":
-                self._json({"ok": True, "preferences": save_preferences(CAPTURE_CONFIG_FILE, payload)})
+                saved = save_preferences(CAPTURE_CONFIG_FILE, payload)
+                if saved.get("markdown_folder"):  # a folder just chosen gets the earlier meetings too
+                    threading.Thread(target=copy_to_markdown, name="markdown-copy", daemon=True).start()
+                self._json({"ok": True, "preferences": saved})
             elif path == "/api/stt/choice":
                 self._json({"ok": True, "status": STT.save_choice(payload.get("choice"))})
             elif path == "/api/stt/download":

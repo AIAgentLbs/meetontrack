@@ -27,6 +27,12 @@ consent setting, not an access control: the local web API it uses has no
 per-app authentication yet, so any program running under the same user account
 can already reach it.
 
+Settings › Markdown copy (off by default) writes each meeting's summary, notes
+and transcript as a Markdown file into the folder the user picks. If that folder
+is synced by Dropbox, Google Drive, iCloud or Obsidian Sync, those services then
+receive the meeting text under their own terms. MeetOnTrack never deletes these
+files; removing a meeting from MeetOnTrack does not remove its copy.
+
 Repository access is read-only by product design. Meeting Copilot records paths,
 current branches, HEAD revisions and working-tree status; it does not change or
 synchronize repositories.
