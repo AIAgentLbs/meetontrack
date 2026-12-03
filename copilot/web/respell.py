@@ -1,0 +1,113 @@
+"""Names spelled right in a transcript (MEETONTRACK-218).
+
+Speech recognition misspells exactly the words a report and a CRM match depend on: people's names. The
+meeting already knows them (participants, attendees, named speakers), so a word that is nearly one of
+those names is shown as that name. Read-only: the stored transcript is never changed, each corrected line
+keeps its original in `original_text`, and the report's source signature reads the original.
+"""
+import difflib
+import re
+
+WORD = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*", re.UNICODE)
+GENERIC = {"me", "you", "them", "speaker", "unknown", "participant", "я", "собеседник", "участник"}
+MIN_LENGTH = 4
+MIN_RATIO = 0.8
+
+
+def _script(word: str) -> str:
+    return "cyrillic" if re.search(r"[Ѐ-ӿ]", word) else "latin"
+
+
+def name_words(names) -> dict[str, str]:
+    """casefolded word -> spelling, for every word of every known name."""
+    words = {}
+    for name in names:
+        for word in WORD.findall(str(name or "")):
+            if len(word) >= MIN_LENGTH and word[0].isupper() and word.casefold() not in GENERIC:
+                words.setdefault(word.casefold(), word)
+    return words
+
+
+def _common_prefix(a: str, b: str) -> int:
+    count = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        count += 1
+    return count
+
+
+def _another_form(word: str, name: str) -> bool:
+    """The same name in another form, not a misspelling: a Russian case ending ("Петрову", "Сергею") or a
+    longer name built on it ("Ivanova" is not a misspelled "Ivanov")."""
+    if word.startswith(name) or name.startswith(word):
+        return True
+    return _script(name) == "cyrillic" and _common_prefix(word, name) >= min(len(word), len(name)) - 2
+
+
+def _match(word: str, known: dict[str, str]) -> str | None:
+    folded = word.casefold()
+    if folded in known or len(word) < MIN_LENGTH or not word[0].isupper():
+        return None
+    if any(_another_form(folded, key) for key in known):
+        return None
+    best, best_ratio, tie = None, 0.0, False
+    for key, spelling in known.items():
+        if key[0] != folded[0] or abs(len(key) - len(folded)) > 2 or _script(key) != _script(folded):
+            continue
+        ratio = difflib.SequenceMatcher(None, folded, key).ratio()
+        if ratio > best_ratio:
+            best, best_ratio, tie = spelling, ratio, False
+        elif ratio == best_ratio:
+            tie = tie or spelling != best
+    return best if best and best_ratio >= MIN_RATIO and not tie else None
+
+
+def respell_text(text: str, known: dict[str, str]) -> str:
+    if not known:
+        return text
+    # A capitalised word that opens a sentence is often just a word: only words inside a sentence count.
+    def replace(match):
+        start = match.start()
+        before = text[:start].rstrip()
+        if not before or before[-1] in ".!?…:":
+            return match.group(0)
+        return _match(match.group(0), known) or match.group(0)
+    return WORD.sub(replace, text)
+
+
+def meeting_names(detail: dict, segments: list[dict]) -> list[str]:
+    names = [p.get("name") for p in detail.get("participants") or [] if isinstance(p, dict)]
+    for attendee in detail.get("remote_attendees") or []:
+        names.append(attendee.get("name") if isinstance(attendee, dict) else attendee)
+    names.extend(segment.get("speaker") for segment in segments)
+    return [str(n) for n in names if n]
+
+
+def respell_segments(detail: dict, segments: list[dict]) -> list[dict]:
+    known = name_words(meeting_names(detail, segments))
+    if not known:
+        return segments
+    out = []
+    for segment in segments:
+        text = str(segment.get("text") or "")
+        fixed = respell_text(text, known)
+        out.append({**segment, "text": fixed, "original_text": text} if fixed != text else segment)
+    return out
+
+
+def original_segments(segments: list[dict]) -> list[dict]:
+    """The transcript as recorded, for signatures that must not move when spelling rules change."""
+    return [{key: value for key, value in {**s, "text": s["original_text"]}.items() if key != "original_text"}
+            if "original_text" in s else s for s in segments]
+
+
+if __name__ == "__main__":
+    known = name_words(["Sergei Ivanov", "Anna Kowalska", "Борис Петров"])
+    assert respell_text("Then Sergey said Kovalska agreed.", known) == "Then Sergei said Kowalska agreed."
+    assert respell_text("Sergey opened.", known) == "Sergey opened.", "a sentence opener is left alone"
+    assert respell_text("и Барис сказал, что Петрову и Борису", known) == "и Борис сказал, что Петрову и Борису"
+    assert respell_text("we met Ivanova there", known) == "we met Ivanova there", "another name, not a typo"
+    assert respell_text("и Сергею", name_words(["Сергей"])) == "и Сергею", "a case ending is not a typo"
+    assert respell_text("the Marketing plan", name_words(["Markin"])) == "the Marketing plan"
+    print("ok")

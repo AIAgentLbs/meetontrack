@@ -38,6 +38,7 @@ from canonical_transcript import canonical_segments
 from meeting_boundaries import interval_contains
 from live_translation import echoes
 from after_state import AfterState
+from respell import original_segments, respell_segments
 
 
 def _json(path: Path, fallback: Any) -> Any:
@@ -845,7 +846,8 @@ class MeetingArchive:
                                                 _json(self.archive_root / meeting_id / FINAL_RETRIES, {}))
         annotated = self.annotate_speakers({**result, "segments": segments})
         annotated["fact_checks"] = with_speakers(annotated["fact_checks"], annotated["segments"])  # corrections reach rows
-        annotated["transcript"] = annotated.pop("segments")
+        # Names spelled as the meeting knows them (MEETONTRACK-218); each line keeps original_text.
+        annotated["transcript"] = respell_segments(annotated, annotated.pop("segments"))
         return self._library_detail(annotated)
 
     def _final_wait_from(self) -> datetime:
@@ -1971,7 +1973,8 @@ class MeetingArchive:
             "product_name": MeetingArchive.product_name,
             # A library label is presentation, not newly captured source material.
             "title": detail.get("source_title", detail.get("title", "")),
-            "segments": detail.get("transcript", []),
+            # As recorded: a spelling fix shown on screen is not new source material.
+            "segments": original_segments(detail.get("transcript", [])),
             "speaker_revision": detail.get("speaker_revision", 0),
             "capture_warnings": detail.get("capture_warnings", []),
             "journal": detail.get("journal", []),

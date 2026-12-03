@@ -49,6 +49,7 @@ from delivery_retry import DeliveryRetry
 from release_updates import RECORDING, ReleaseUpdates, installed_release
 from summary_rewrite import SummaryRewrites
 import library_ask
+from respell import original_segments
 import mcp_server
 from question_quality import register_question, useful_question
 from journal_links import URL_RE, LINK_CATEGORIES, call_link, collapse_links
@@ -4022,7 +4023,8 @@ class Handler(BaseHTTPRequestHandler):
                     detail = ARCHIVE.detail(meeting_id)
                     if detail is None:
                         raise ValueError("Встреча не найдена")
-                    snapshot = {**detail, "segments": detail["transcript"]}
+                    # Saved edits work on the transcript as recorded, not on its spelling fixes (MEETONTRACK-218).
+                    snapshot = {**detail, "segments": original_segments(detail["transcript"])}
                 operation = str(payload.get("operation") or "")
                 if operation == "rename":
                     updated = ARCHIVE.speaker_edits.rename(snapshot, str(payload.get("speaker_id") or ""), str(payload.get("name") or ""))
