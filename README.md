@@ -60,6 +60,11 @@ and repository excerpts to the AI tool you chose for that task.
 - surfaces facts, contradictions, history, risks, commitments, decisions and
   useful questions with file and commit provenance;
 - saves manual notes with meeting timecodes, chat, links, services and frames;
+- answers questions across all past meetings with numbered sources that open
+  the meeting they came from (Past calls › Ask across all meetings);
+- optionally lets Claude Code, Codex, Cursor and other AI apps on the Mac read
+  meetings through a local MCP server (Settings › AI apps, off by default,
+  read-only);
 - produces local HTML/PDF meeting reports; optional Google Drive, email and
   Telegram delivery is retried after transient failures, and the UI shows
   recent unsent email reports. Email can include the PDF even if Drive fails.

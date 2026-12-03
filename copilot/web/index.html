@@ -85,6 +85,17 @@
           </select>
           <p id="interface-language-status" role="status"></p>
         </section>
+        <section id="ai-apps-settings" aria-labelledby="ai-apps-heading">
+          <h3 id="ai-apps-heading" data-i18n="ai_apps.heading">ИИ-приложения</h3>
+          <label class="switch-label"><input type="checkbox" id="ai-apps-read"><span data-i18n="ai_apps.read">Разрешить ИИ-приложениям читать встречи</span></label>
+          <p data-i18n="ai_apps.help">Claude Code, Codex, Cursor и другие приложения на этом компьютере смогут искать и читать встречи, стенограммы и итоги и задавать по ним вопросы. Изменять ничего не смогут. Приложение может отправить прочитанное своей онлайн-модели.</p>
+          <div id="ai-apps-setup" hidden>
+            <p data-i18n="ai_apps.command_help">Добавьте MeetOnTrack как локальный MCP-сервер. Для Claude Code выполните в терминале:</p>
+            <code id="ai-apps-command" class="ai-apps-command"></code>
+            <button type="button" class="quiet-button" id="ai-apps-copy" data-i18n="ai_apps.copy">Скопировать команду</button>
+          </div>
+          <p id="ai-apps-status" role="status"></p>
+        </section>
         <section id="delivery-settings" class="delivery-settings" aria-labelledby="delivery-settings-heading">
           <h3 id="delivery-settings-heading" data-delivery-text="heading">Хранение и доставка отчетов</h3>
           <p data-delivery-text="local">Записи и отчеты сохраняются на компьютере. Облачные сервисы подключать необязательно.</p>
@@ -484,6 +495,14 @@
           <aside class="archive-sidebar">
             <label class="archive-search-label" for="archive-search" data-i18n="library.search">Поиск по названию, участникам и содержимому</label>
             <input id="archive-search" type="search" maxlength="200" autocomplete="off" />
+            <form class="library-ask" id="library-ask-form">
+              <label class="archive-search-label" for="library-ask" data-i18n="library.ask_label">Спросить по всем встречам</label>
+              <div class="library-ask-row">
+                <input id="library-ask" type="text" maxlength="2000" autocomplete="off" data-i18n-placeholder="library.ask_placeholder" placeholder="Что решили про цены?" />
+                <button class="quiet-button" id="library-ask-submit" type="submit" data-i18n="library.ask_button">Спросить</button>
+              </div>
+              <div class="library-ask-result" id="library-ask-result" aria-live="polite"></div>
+            </form>
             <div class="archive-list" id="archive-list" aria-live="polite"></div>
           </aside>
           <section class="archive-detail" id="archive-detail">

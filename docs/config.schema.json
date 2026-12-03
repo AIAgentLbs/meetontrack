@@ -39,6 +39,7 @@
     "offline_echo_cancellation": { "description": "Owner: Swift Mac app." },
     "transcript_echo_filter": { "description": "Owner: Swift Mac app." },
     "system_audio": { "description": "Owner: Swift Mac app." },
+    "ai_apps_read": { "type": "boolean", "description": "Owner: Python web UI (Settings > AI apps). true lets AI apps on this computer read meetings through the local MCP server (copilot/web/mcp_server.py); absent or false = off." },
     "keep_audio": { "description": "Owner: Swift Mac app." },
     "on_stop": { "description": "Owner: Swift Mac app." },
     "user_name": { "description": "Owner: Swift Mac app." },

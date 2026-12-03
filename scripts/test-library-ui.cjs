@@ -19,7 +19,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
   const detail = { ...meetings[0], status: 'finished', overview: {points: ['Discussed the rollout.'], questions: ['Who approves the pilot?']},
     transcript: [{speaker: 'Alice', timestamp: '2026-10-16T10:01:00Z', text: 'Discussed the rollout.'}],
     journal: [], frames: [], meeting_chat: [], report: {delivery_on_request: true}, recording_dir: '/synthetic/recordings/past', audio_file: '/synthetic/recordings/past/audio.wav'};
-  let rewriteState = 'idle';
+  let rewriteState = 'idle', aiAppsRead = false;
   const delivery = () => ({channels: {gmail: {configured: true, state: 'idle', issues: []}}, notifications: [],
     undelivered: meetings[0].report_failure ? [{meeting_id: 'past', channels: [], missing: true, failed: meetings[0].report_failure,
       title: 'Integration pilot', started_at: '2026-10-16T10:00:00Z'}] : []});
@@ -35,6 +35,15 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
       if (url.pathname.startsWith('/api/')) {
         if (request.method() === 'POST') writes.push(url.pathname);
         if (url.pathname === '/api/state') return route.fulfill({json: payload});
+        if (url.pathname === '/api/library/ask') return route.fulfill({json: {ok: true, empty: false, model: 'm',
+          answer: 'The pilot starts with **Alice** [1].', sources: [{n: 1, meeting_id: 'past', title: 'Integration pilot',
+            started_at: '2026-10-16T10:00:00Z', kind: 'transcript', offset_seconds: 65}]}});
+        if (url.pathname === '/api/mcp') return route.fulfill({json: {ok: true, enabled: aiAppsRead,
+          command: ['/Applications/MeetOnTrack.app/Contents/Resources/python/bin/python3', '/Applications/MeetOnTrack.app/web/mcp_server.py']}});
+        if (url.pathname === '/api/preferences' && request.method() === 'POST') {
+          aiAppsRead = JSON.parse(request.postData()).ai_apps_read ?? aiAppsRead;
+          return route.fulfill({json: {ok: true}});
+        }
         if (url.pathname === '/api/summary-rewrite') return route.fulfill({json: {ok: true, rewrite: {state: rewriteState}}});
         if (url.pathname === '/api/archive') {
           const q = (url.searchParams.get('q') || '').toLowerCase();
@@ -93,6 +102,16 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     await page.waitForFunction(() => document.querySelectorAll('.archive-item').length === 1);
     await page.locator('#archive-search').fill('');
     await page.waitForFunction(() => document.querySelectorAll('.archive-item').length === 2);
+    // Ask across meetings (MEETONTRACK-215): [n] opens the meeting it came from.
+    await page.locator('#library-ask').fill('When does the pilot start?');
+    await page.locator('#library-ask-submit').click();
+    await page.locator('.library-ask-cite').waitFor();
+    assert.equal(await page.locator('.library-ask-answer').textContent(), 'The pilot starts with Alice [1].');
+    assert((await page.locator('.library-ask-sources').textContent()).includes('[1] Integration pilot'));
+    assert((await page.locator('.library-ask-sources').textContent()).includes('01:05'));
+    await page.locator('.library-ask-cite').click();
+    await page.waitForFunction(() => document.querySelector('.archive-item.active')?.textContent.includes('Integration pilot'));
+    writes.splice(writes.indexOf('/api/library/ask'), 1);
     await page.screenshot({path: '/tmp/meetontrack-library-desktop.png', fullPage: true});
     // A call that starts closes them.
     payload.transcript.status = 'recording'; payload.transcript.live = true;
@@ -134,7 +153,20 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     await page.locator('#archive-close').click();
     await nextPoll(); await nextPoll();
     assert.equal(await page.locator('#archive-dialog').isVisible(), false);
+    // AI apps (MEETONTRACK-214): off by default; turning it on saves ai_apps_read and shows the command.
+    await page.setViewportSize({width: 1440, height: 1000});
+    await page.evaluate(() => document.querySelector('#settings-open').click());
+    await page.locator('#ai-apps-read').waitFor({state: 'visible'});
+    assert.equal(await page.locator('#ai-apps-read').isChecked(), false);
+    assert.equal(await page.locator('#ai-apps-setup').isVisible(), false);
+    await page.locator('#ai-apps-read').check();
+    await page.locator('#ai-apps-setup').waitFor({state: 'visible'});
+    await page.waitForFunction(() => document.querySelector('#ai-apps-command').textContent.includes('mcp_server.py'));
+    assert.equal(await page.locator('#ai-apps-command').textContent(),
+      'claude mcp add meetontrack -- /Applications/MeetOnTrack.app/Contents/Resources/python/bin/python3 /Applications/MeetOnTrack.app/web/mcp_server.py');
+    assert.equal(aiAppsRead, true);
+    await page.screenshot({path: '/tmp/meetontrack-ai-apps-settings.png'});
     assert.deepEqual(errors, []);
-    console.log('PASS: library opens by hand, closes when a call starts, live drawer, search, statuses, report failure and retry, overview, rename, preserved call/draft, close, responsive layout');
+    console.log('PASS: library opens by hand, closes when a call starts, live drawer, search, statuses, report failure and retry, overview, rename, preserved call/draft, close, responsive layout, ask across meetings, AI apps switch');
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -19,6 +19,14 @@ Only transcript text detected as neither Russian nor English is sent to the
 tool chosen for live translation; raw audio is not sent by this feature. The
 original text remains available beside the English translation.
 
+AI apps on this computer (Claude Code, Codex, Cursor and others) can read
+meetings, transcripts and summaries through MeetOnTrack's local MCP server only
+after the user turns on Settings › AI apps; it is off by default and read-only.
+Such an app may send what it reads to its own online model. The switch is a
+consent setting, not an access control: the local web API it uses has no
+per-app authentication yet, so any program running under the same user account
+can already reach it.
+
 Repository access is read-only by product design. Meeting Copilot records paths,
 current branches, HEAD revisions and working-tree status; it does not change or
 synchronize repositories.

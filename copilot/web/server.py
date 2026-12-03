@@ -31,7 +31,7 @@ from urllib.parse import urldefrag, urlparse, urlsplit, urlunsplit, parse_qs
 import hidden_consoles
 hidden_consoles.install()  # before any helper starts: no console windows on Windows
 from after_state import after_payload
-from archive import MeetingArchive
+from archive import MeetingArchive, _safe as archive_safe
 from permissions import RecorderProbe, open_settings
 from skip_recording import SkipRecording
 from analysis_rebuild import WINDOW as ANALYSIS_WINDOW, AnalysisRebuilds, chunk_key, transcript_chunks, transcript_signature
@@ -48,6 +48,8 @@ from interface_preferences import interface_preferences, save_preferences
 from delivery_retry import DeliveryRetry
 from release_updates import RECORDING, ReleaseUpdates, installed_release
 from summary_rewrite import SummaryRewrites
+import library_ask
+import mcp_server
 from question_quality import register_question, useful_question
 from journal_links import URL_RE, LINK_CATEGORIES, call_link, collapse_links
 from recording_health import default_guard, read_json
@@ -2661,6 +2663,22 @@ def twenty_action(meeting_id: str, payload: dict) -> dict:
 SUMMARY_REWRITES = SummaryRewrites(ARCHIVE, lambda prompt: AI.run("summary_rewrite", prompt, timeout=180))
 
 
+def ask_library(question, meeting_ids=None) -> dict:
+    """Ask across the archive (MEETONTRACK-215): text-only and tool-less, like the summary editor, so it
+    runs on the same AI task; a choice that cannot do that task says why."""
+    if meeting_ids is not None and (not isinstance(meeting_ids, list) or len(meeting_ids) > 500
+                                    or any(not isinstance(i, str) or i != archive_safe(i) for i in meeting_ids)):
+        raise ValueError("meeting_ids must be a list of meeting ids")
+    try:
+        return library_ask.ask(ARCHIVE, lambda prompt: AI.run("summary_rewrite", prompt, timeout=180),
+                               question, meeting_ids or None)
+    except (ValueError, AIChoiceError):
+        raise
+    except Exception:
+        # Never pass raw subprocess output on: it can carry meeting text.
+        raise RuntimeError("The AI did not answer. Check the AI choice in Getting started and retry")
+
+
 def google_sources() -> list[str]:
     """Enabled Google sources, or none when Google is signed out or on another account than the one chosen:
     the same account check as the live analysis, never another account's mail or files."""
@@ -3581,6 +3599,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "updates": UPDATES.snapshot()})
         elif path == "/api/google-context":
             self._json({"ok": True, **GOOGLE_CONTEXT.status()})
+        elif path == "/api/mcp":
+            # The command an AI app runs to read meetings (MEETONTRACK-214); the switch is ai_apps_read.
+            command = [sys.executable, str(Path(__file__).resolve().with_name("mcp_server.py"))]
+            self._json({"ok": True, "enabled": mcp_server.enabled(CAPTURE_CONFIG_FILE), "command": command})
         elif path == "/api/archive":
             query = parse_qs(urlparse(self.path).query).get("q", [""])[0][:200]
             self._json({"ok": True, "meetings": ARCHIVE.list_meetings(query=query), "delivery": ARCHIVE.delivery_health()})
@@ -3757,6 +3779,8 @@ class Handler(BaseHTTPRequestHandler):
                     command = ["open", "-a", "Finder", str(target)] if payload.get("kind") == "folder" else ["open", str(target)]
                     subprocess.run(command, check=True, timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self._json({"ok": True})
+            elif path == "/api/library/ask":
+                self._json({"ok": True, **ask_library(payload.get("question"), payload.get("meeting_ids"))})
             elif path == "/api/archive/rewrite":
                 identity = str(payload.get("meeting_id") or "")
                 SUMMARY_REWRITES.submit(identity, str(payload.get("instructions") or ""))
