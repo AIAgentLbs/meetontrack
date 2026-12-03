@@ -52,7 +52,16 @@ final class SystemAudioRecorder {
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
+    /// Writing, conversion and level tracking run here, never on Core Audio's
+    /// real-time thread: the IOProc only copies the buffer (MEETONTRACK-210).
     private let queue = DispatchQueue(label: "com.aiagentlabs.meeting-copilot.system-tap")
+    /// The rate the aggregate device delivers at; a change means the clock
+    /// device switched (a headset's mic turning on) and the tap is rebuilt.
+    private var deliveredRate: Double?
+    /// The call app's processes stayed silent through rebuilds while it
+    /// played, so the tap now records the whole system for the rest of the
+    /// session (MEETONTRACK-209); `refresh` no longer narrows it back.
+    private(set) var widenedToEverything = false
     private let liveAudio = LiveAudioBufferRelay()
     private(set) var isRecording = false
     private var outputDevice: AudioObjectID?
@@ -188,8 +197,8 @@ final class SystemAudioRecorder {
         tapID = newTapID
 
         do {
-            let format = try tapStreamFormat()
             try createAggregateDevice(tapUUID: description.uuid)
+            let format = try tapStreamFormat()
             file = try makeFile(url: url, format: format)
             try installIOProc(format: format)
         } catch {
@@ -214,12 +223,22 @@ final class SystemAudioRecorder {
         if let recovered = lastRecoveryAt, let audible = signal.1, audible > recovered {
             recoveryAttempts = 0
         }
+        let rateChanged = deliveredRate != nil && AudioDevices.nominalRate(of: aggregateID) != deliveredRate
+        let routeChanged = currentOutput != outputDevice || rateChanged
         guard Self.shouldRecover(
             now: now, firstBufferAt: firstBufferAt, lastBufferAt: signal.0,
-            lastAudibleAt: signal.1, outputChanged: currentOutput != outputDevice,
+            lastAudibleAt: signal.1, outputChanged: routeChanged,
             callHasOutput: callHasOutput, lastRecoveryAt: lastRecoveryAt,
             attempts: recoveryAttempts
         ) else { return }
+        var widened = false
+        if case .apps = scope, !routeChanged, SystemTapPolicy.shouldWidenToEverything(
+            scopeIsApps: true, attempts: recoveryAttempts, callHasOutput: callHasOutput
+        ) {
+            scope = .everything
+            widenedToEverything = true
+            widened = true
+        }
         recoveryAttempts += 1
         lastRecoveryAt = now
         outputDevice = currentOutput
@@ -232,13 +251,16 @@ final class SystemAudioRecorder {
             guard status == noErr else { throw RecorderError.tapCreationFailed(status) }
             tapID = newTap
             tappedObjects = objects
+            try createAggregateDevice(tapUUID: description.uuid)
             let format = try tapStreamFormat()
-            converter = format == outputFile.processingFormat ? nil
+            let newConverter = format == outputFile.processingFormat ? nil
                 : AVAudioConverter(from: format, to: outputFile.processingFormat)
-            if format != outputFile.processingFormat && converter == nil {
+            if format != outputFile.processingFormat && newConverter == nil {
                 throw RecorderError.tapFormatUnreadable(-1)
             }
-            try createAggregateDevice(tapUUID: description.uuid)
+            // The converter is used on the work queue; swap it there, after the
+            // old tap's last buffer was written.
+            queue.sync { converter = newConverter }
             // Account for the capture gap before resumed audio, not at EOF.
             if let start = firstBufferAt {
                 let missing = Int64(Date().timeIntervalSince(start) * outputFile.processingFormat.sampleRate) - outputFile.length
@@ -249,8 +271,11 @@ final class SystemAudioRecorder {
                 }
             }
             try installIOProc(format: format)
-            recoveryEvents.append(["at": ISO8601DateFormatter().string(from: now), "status": "restarted"])
-            FileHandle.standardError.write(Data("system tap rebuilt after capture/route loss\n".utf8))
+            recoveryEvents.append(["at": ISO8601DateFormatter().string(from: now),
+                                   "status": widened ? "widened_to_all" : "restarted"])
+            FileHandle.standardError.write(Data((widened
+                ? "system tap: the call app stayed silent through rebuilds — recording all system audio now\n"
+                : "system tap rebuilt after capture/route loss\n").utf8))
         } catch {
             cleanup(preserveFile: true)
             recoveryEvents.append(["at": ISO8601DateFormatter().string(from: now), "status": "failed", "error": String(describing: error)])
@@ -298,7 +323,7 @@ final class SystemAudioRecorder {
     /// system refuses, the existing tap keeps running and we say so once
     /// rather than every fifteen seconds for an hour.
     func refresh(scope newScope: Scope) {
-        guard isRecording, tapID != kAudioObjectUnknown else { return }
+        guard isRecording, tapID != kAudioObjectUnknown, !widenedToEverything else { return }
         guard case .apps = newScope else { return }
 
         let (description, objects) = Self.describe(newScope)
@@ -380,14 +405,22 @@ final class SystemAudioRecorder {
         var asbd = AudioStreamBasicDescription()
         var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
         let status = AudioObjectGetPropertyData(tapID, &address, 0, nil, &size, &asbd)
-        guard status == noErr, let format = AVAudioFormat(streamDescription: &asbd) else {
+        guard status == noErr else { throw RecorderError.tapFormatUnreadable(status) }
+        let deviceRate = AudioDevices.nominalRate(of: aggregateID)
+        if let deviceRate, deviceRate != asbd.mSampleRate {
+            FileHandle.standardError.write(Data(
+                "system tap: the tap says \(Int(asbd.mSampleRate)) Hz, the device runs at \(Int(deviceRate)) Hz\n".utf8))
+        }
+        asbd.mSampleRate = SystemTapPolicy.deliveredRate(tapRate: asbd.mSampleRate, deviceRate: deviceRate)
+        guard let format = AVAudioFormat(streamDescription: &asbd) else {
             throw RecorderError.tapFormatUnreadable(status)
         }
+        deliveredRate = deviceRate
         return format
     }
 
     private func createAggregateDevice(tapUUID: UUID) throws {
-        let desc: [String: Any] = [
+        var desc: [String: Any] = [
             kAudioAggregateDeviceNameKey: "meetingcopilot-tap",
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
             kAudioAggregateDeviceIsPrivateKey: true,
@@ -401,6 +434,16 @@ final class SystemAudioRecorder {
                 ]
             ],
         ]
+        // MEETONTRACK-89/209: a device holding only the tap has no clock of its
+        // own and, with tap auto-start, runs only while something plays — the
+        // far end fading to silence mid-call and rebuilds every pause. Clocked
+        // by the speakers it runs for the whole call. "tap" keeps the old setup.
+        if Config.systemAudioClock() == "output",
+           let output = AudioDevices.defaultOutput(), let uid = AudioDevices.uid(of: output) {
+            desc[kAudioAggregateDeviceMainSubDeviceKey] = uid
+            desc[kAudioAggregateDeviceSubDeviceListKey] = [[kAudioSubDeviceUIDKey: uid]]
+            desc[kAudioAggregateDeviceTapAutoStartKey] = false
+        }
         var newAggregateID = AudioObjectID(kAudioObjectUnknown)
         let status = AudioHardwareCreateAggregateDevice(desc as CFDictionary, &newAggregateID)
         guard status == noErr else { throw RecorderError.aggregateCreationFailed(status) }
@@ -423,16 +466,18 @@ final class SystemAudioRecorder {
     }
 
     private func installIOProc(format: AVAudioFormat) throws {
-        var status = AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, queue) {
+        let queue = self.queue
+        // nil queue: called on Core Audio's I/O thread, which must never wait
+        // on a file write (MEETONTRACK-210). It copies the tap's stream out of
+        // the borrowed memory and hands the copy to the work queue.
+        var status = AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, nil) {
             [weak self] _, inInputData, _, _, _ in
-            guard let self, let file = self.file else { return }
-            if self.firstBufferAt == nil { self.firstBufferAt = Date() }
-            guard let buffer = AVAudioPCMBuffer(
-                pcmFormat: format,
-                bufferListNoCopy: inInputData,
-                deallocator: nil
-            ) else { return }
-            self.writeTracked(buffer, to: file)
+            guard let buffer = Self.copyTapStream(inInputData, format: format) else { return }
+            queue.async {
+                guard let self, let file = self.file else { return }
+                if self.firstBufferAt == nil { self.firstBufferAt = Date() }
+                self.writeTracked(buffer, to: file)
+            }
         }
         guard status == noErr, let procID else { throw RecorderError.ioProcCreationFailed(status) }
 
@@ -486,6 +531,32 @@ final class SystemAudioRecorder {
         }
     }
 
+    /// The tap's stream copied out of the aggregate's input: the last stream
+    /// with the tap's channel count (`SystemTapPolicy.tapBuffers`).
+    private static func copyTapStream(
+        _ input: UnsafePointer<AudioBufferList>, format: AVAudioFormat
+    ) -> AVAudioPCMBuffer? {
+        let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
+        guard let range = SystemTapPolicy.tapBuffers(
+            channelsPerBuffer: list.map(\.mNumberChannels),
+            tapChannels: format.channelCount, interleaved: format.isInterleaved
+        ) else { return nil }
+        let bytesPerFrame = Int(format.streamDescription.pointee.mBytesPerFrame)
+        guard bytesPerFrame > 0 else { return nil }
+        let frames = Int(list[range.lowerBound].mDataByteSize) / bytesPerFrame
+        guard frames > 0,
+              let copy = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))
+        else { return nil }
+        copy.frameLength = AVAudioFrameCount(frames)
+        let target = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+        for (offset, index) in range.enumerated() where offset < target.count {
+            guard let from = list[index].mData, let to = target[offset].mData else { return nil }
+            let bytes = min(Int(list[index].mDataByteSize), Int(target[offset].mDataByteSize))
+            memcpy(to, from, bytes)
+        }
+        return copy
+    }
+
     private func cleanup(preserveFile: Bool = false) {
         if let procID, aggregateID != kAudioObjectUnknown {
             AudioDeviceDestroyIOProcID(aggregateID, procID)
@@ -499,8 +570,12 @@ final class SystemAudioRecorder {
             AudioHardwareDestroyProcessTap(tapID)
             tapID = AudioObjectID(kAudioObjectUnknown)
         }
-        converter = nil
-        if !preserveFile { file = nil }
+        deliveredRate = nil
+        // The work queue may still hold buffers of this tap: let them land
+        // before the converter or file they use goes away.
+        queue.sync {
+            if !preserveFile { converter = nil; file = nil }
+        }
     }
 
     private final class ConversionInput: @unchecked Sendable {

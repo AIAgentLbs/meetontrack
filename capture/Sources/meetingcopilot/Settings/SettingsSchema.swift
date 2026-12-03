@@ -169,6 +169,12 @@ enum SettingsSchema {
                       "app — только вывод приложения звонка. all — всё, что играет мак, вместе с "
                           + "музыкой и уведомлениями."),
                   .choice(["app", "all"]), default: "app"),
+            Entry(["system_audio_clock"],
+                  localised("Clock for system audio", "Такт записи звука системы"),
+                  localised(
+                      "output: the speakers' clock, so the call's audio is recorded even through pauses. tap: the setup before 0.1.41, for comparison if the other side goes quiet.",
+                      "output — такт колонок или наушников, звук звонка пишется и в паузах. tap — как до 0.1.41, для сравнения, если собеседник пропадает."),
+                  .choice(["output", "tap"]), default: "output"),
             Entry(["mic_voice_processing"],
                   localised("Cancel echo on the mic", "Гасить эхо на микрофоне"),
                   localised(
