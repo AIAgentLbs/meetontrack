@@ -464,9 +464,11 @@ class ClaudeAdapter:
                 offered = bool(item.get("supportsFastMode")) and fast_reason in self.FAST_OPT_IN
                 why = ("This model has no fast mode" if not item.get("supportsFastMode")
                        else f"Fast mode is unavailable: {fast_reason}")
-                # Claude Code does not report image input, so screenshots are not offered here.
+                # Claude Code does not report image input, but every model it offers reads images
+                # through its Read tool; the AI check's image probe confirms it on this machine.
                 models.append(_model(item["value"], item.get("displayName"), levels or [],
                                      [{"id": "fastMode", "label": "Fast mode"}] if offered else [], why,
+                                     image=True,
                                      problem="Claude Code did not report its effort levels"
                                      if item.get("supportsEffort") and not isinstance(levels, list) else ""))
             account = info.get("account") or {}
