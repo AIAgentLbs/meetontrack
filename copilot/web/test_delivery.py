@@ -211,6 +211,74 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(result["drive_pdf_url"], links["drive_pdf_url"])
         self.assertEqual(gws.call_args_list[0].args[:2], ("gmail", "+send"))
 
+    def test_a_pdf_gmail_bounces_is_sent_again_without_it(self):
+        """MEETONTRACK-225: Gmail took the send, then bounced the PDF as a virus; the receipt said sent."""
+        sends = []
+
+        def gws(*args, diagnostics=None, **kwargs):
+            if args[:2] == ("gmail", "+send"):
+                sends.append(args)
+                return {"id": f"sent-{len(sends)}", "threadId": f"thread-{len(sends)}"}
+            if args[:4] == ("gmail", "users", "threads", "get"):
+                bounced = json.loads(args[5])["id"] == "thread-1"
+                sender = "Mail Delivery Subsystem <mailer-daemon@googlemail.com>" if bounced else "Owner <owner@example.com>"
+                return {"messages": [{"payload": {"headers": [{"name": "From", "value": sender}]}}]}
+            return {"id": "label"}
+        settings = json.loads((self.config / "delivery.json").read_text())
+        (self.config / "delivery.json").write_text(json.dumps({**settings, "email_to": "colleague@example.com"}))
+        links = {"drive_folder_url": "https://drive.google.com/drive/folders/f",
+                 "drive_html_url": "https://drive.google.com/file/d/html/view",
+                 "drive_pdf_url": "https://drive.google.com/file/d/pdf/view"}
+        with patch.object(MeetingArchive, "BOUNCE_WAITS", (0,)), patch("builtins.print"), \
+             patch.object(self.archive, "_upload_drive_report_gws", return_value=("uploaded", links)), \
+             patch.object(self.archive, "_gws_call", side_effect=gws):
+            result = self.archive.deliver(self.detail, {"pdf_path": str(self.pdf)})
+        self.assertEqual(result["mail_status"], "sent")
+        self.assertEqual(result["gmail_message_id"], "sent-2")
+        self.assertIn("--attach", sends[0])
+        self.assertNotIn("--attach", sends[1])
+        body = sends[1][sends[1].index("--body") + 1]
+        self.assertIn("Gmail вернул письмо с PDF", body)
+        self.assertIn(links["drive_pdf_url"], body)
+        self.assertEqual(len(sends), 2, "a resend that is not bounced is not repeated")
+        # Mail to the account itself is already in its mailbox with the Drive links: no second mail, no wait.
+        (self.config / "delivery.json").write_text(json.dumps(settings))
+        sends.clear()
+        with patch.object(self.archive, "_upload_drive_report_gws", return_value=("uploaded", links)), \
+             patch.object(self.archive, "_gws_call", side_effect=gws), patch.object(self.archive, "_gmail_bounced") as check:
+            self.archive.deliver(self.detail, {"pdf_path": str(self.pdf)}, manual=True)
+        self.assertEqual(len(sends), 1)
+        check.assert_not_called()
+
+    def test_a_bounce_without_drive_links_sends_the_report_as_html(self):
+        """MEETONTRACK-225 review: no Drive links means the resend carries the report itself."""
+        sends = []
+        receipts = self.archive.reports_root / "meeting-1" / "delivery-receipts.json"
+        report_dir = receipts.parent
+        report_dir.mkdir(parents=True)
+        (report_dir / "index.html").write_text("<p>synthetic report</p>", encoding="utf-8")
+        settings = json.loads((self.config / "delivery.json").read_text())
+        (self.config / "delivery.json").write_text(json.dumps({**settings, "email_to": "colleague@example.com"}))
+
+        def gws(*args, diagnostics=None, **kwargs):
+            if args[:2] == ("gmail", "+send"):
+                sends.append(args)
+                return {"id": f"sent-{len(sends)}", "threadId": f"thread-{len(sends)}"}
+            if args[:4] == ("gmail", "users", "threads", "get"):
+                # The first send is on disk as sent before Gmail is asked about a bounce.
+                self.assertEqual(json.loads(receipts.read_text())["mail_status"], "sent")
+                sender = "mailer-daemon@googlemail.com" if json.loads(args[5])["id"] == "thread-1" else "x@example.com"
+                return {"messages": [{"payload": {"headers": [{"name": "From", "value": sender}]}}]}
+            return None
+        with patch.object(MeetingArchive, "BOUNCE_WAITS", (0,)), patch("builtins.print"), \
+             patch.object(self.archive, "_upload_drive_report_gws", return_value=("auth_required", {})), \
+             patch.object(self.archive, "_gws_call", side_effect=gws):
+            result = self.archive.deliver(self.detail, {"pdf_path": str(self.pdf)})
+        self.assertEqual(result["mail_status"], "sent")
+        attached = sends[1][sends[1].index("--attach") + 1]
+        self.assertTrue(attached.endswith(".html"))
+        self.assertIn("synthetic report", Path(attached).read_text(encoding="utf-8"))
+
     UNREAD_IN_INBOX = ("gmail", "users", "messages", "modify",
                        "--params", json.dumps({"userId": "me", "id": "sent-id"}),
                        "--json", json.dumps({"addLabelIds": ["UNREAD", "INBOX"]}))

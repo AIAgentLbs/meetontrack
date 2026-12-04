@@ -31,7 +31,7 @@ from urllib.parse import urldefrag, urlparse, urlsplit, urlunsplit, parse_qs
 import hidden_consoles
 hidden_consoles.install()  # before any helper starts: no console windows on Windows
 from after_state import after_payload
-from archive import MeetingArchive
+from archive import MeetingArchive, _safe as archive_safe
 from permissions import RecorderProbe, open_settings
 from skip_recording import SkipRecording
 from analysis_rebuild import WINDOW as ANALYSIS_WINDOW, AnalysisRebuilds, chunk_key, transcript_chunks, transcript_signature
@@ -48,6 +48,10 @@ from interface_preferences import interface_preferences, save_preferences
 from delivery_retry import DeliveryRetry
 from release_updates import RECORDING, ReleaseUpdates, installed_release
 from summary_rewrite import SummaryRewrites
+import library_ask
+from respell import original_segments
+import mcp_server
+import markdown_export
 from question_quality import register_question, useful_question
 from journal_links import URL_RE, LINK_CATEGORIES, call_link, collapse_links
 from recording_health import default_guard, read_json
@@ -2578,6 +2582,21 @@ ARCHIVE = MeetingArchive(
     event_router=routed_event,
     transcript_annotator=FRAMES.annotate,
 )
+
+
+def copy_to_markdown(meeting_id: str | None = None) -> None:
+    """The chosen folder's Markdown copy (MEETONTRACK-219): one meeting, or all of them."""
+    folder = interface_preferences(CAPTURE_CONFIG_FILE).get("markdown_folder")
+    if not folder:
+        return
+    if meeting_id:
+        markdown_export.copy_meeting(ARCHIVE, meeting_id, folder)
+    else:
+        markdown_export.copy_all(ARCHIVE, folder,
+                                 lambda: interface_preferences(CAPTURE_CONFIG_FILE).get("markdown_folder"))
+
+
+ARCHIVE.after_report = copy_to_markdown
 def _archive_plan(detail: dict) -> dict | None:
     """The meeting's call plan, as the /api/archive route reads it."""
     return PLANS.snapshot({
@@ -2659,6 +2678,22 @@ def twenty_action(meeting_id: str, payload: dict) -> dict:
         raise ValueError("twenty_" + str(error)) from None
     raise ValueError("invalid_twenty_action")
 SUMMARY_REWRITES = SummaryRewrites(ARCHIVE, lambda prompt: AI.run("summary_rewrite", prompt, timeout=180))
+
+
+def ask_library(question, meeting_ids=None) -> dict:
+    """Ask across the archive (MEETONTRACK-215): text-only and tool-less, like the summary editor, so it
+    runs on the same AI task; a choice that cannot do that task says why."""
+    if meeting_ids is not None and (not isinstance(meeting_ids, list) or len(meeting_ids) > 500
+                                    or any(not isinstance(i, str) or i != archive_safe(i) for i in meeting_ids)):
+        raise ValueError("meeting_ids must be a list of meeting ids")
+    try:
+        return library_ask.ask(ARCHIVE, lambda prompt: AI.run("summary_rewrite", prompt, timeout=180),
+                               question, meeting_ids or None)
+    except (ValueError, AIChoiceError):
+        raise
+    except Exception:
+        # Never pass raw subprocess output on: it can carry meeting text.
+        raise RuntimeError("The AI did not answer. Check the AI choice in Getting started and retry")
 
 
 def google_sources() -> list[str]:
@@ -3581,6 +3616,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "updates": UPDATES.snapshot()})
         elif path == "/api/google-context":
             self._json({"ok": True, **GOOGLE_CONTEXT.status()})
+        elif path == "/api/mcp":
+            # The command an AI app runs to read meetings (MEETONTRACK-214); the switch is ai_apps_read.
+            command = [sys.executable, str(Path(__file__).resolve().with_name("mcp_server.py"))]
+            self._json({"ok": True, "enabled": mcp_server.enabled(CAPTURE_CONFIG_FILE), "command": command})
         elif path == "/api/archive":
             query = parse_qs(urlparse(self.path).query).get("q", [""])[0][:200]
             self._json({"ok": True, "meetings": ARCHIVE.list_meetings(query=query), "delivery": ARCHIVE.delivery_health()})
@@ -3644,7 +3683,10 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._json({"ok": False, "error": "A sign-in for this AI tool is already open."}, HTTPStatus.CONFLICT)
             elif path == "/api/preferences":
-                self._json({"ok": True, "preferences": save_preferences(CAPTURE_CONFIG_FILE, payload)})
+                saved = save_preferences(CAPTURE_CONFIG_FILE, payload)
+                if saved.get("markdown_folder"):  # a folder just chosen gets the earlier meetings too
+                    threading.Thread(target=copy_to_markdown, name="markdown-copy", daemon=True).start()
+                self._json({"ok": True, "preferences": saved})
             elif path == "/api/stt/choice":
                 self._json({"ok": True, "status": STT.save_choice(payload.get("choice"))})
             elif path == "/api/stt/download":
@@ -3757,6 +3799,8 @@ class Handler(BaseHTTPRequestHandler):
                     command = ["open", "-a", "Finder", str(target)] if payload.get("kind") == "folder" else ["open", str(target)]
                     subprocess.run(command, check=True, timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self._json({"ok": True})
+            elif path == "/api/library/ask":
+                self._json({"ok": True, **ask_library(payload.get("question"), payload.get("meeting_ids"))})
             elif path == "/api/archive/rewrite":
                 identity = str(payload.get("meeting_id") or "")
                 SUMMARY_REWRITES.submit(identity, str(payload.get("instructions") or ""))
@@ -3998,7 +4042,8 @@ class Handler(BaseHTTPRequestHandler):
                     detail = ARCHIVE.detail(meeting_id)
                     if detail is None:
                         raise ValueError("Встреча не найдена")
-                    snapshot = {**detail, "segments": detail["transcript"]}
+                    # Saved edits work on the transcript as recorded, not on its spelling fixes (MEETONTRACK-218).
+                    snapshot = {**detail, "segments": original_segments(detail["transcript"])}
                 operation = str(payload.get("operation") or "")
                 if operation == "rename":
                     updated = ARCHIVE.speaker_edits.rename(snapshot, str(payload.get("speaker_id") or ""), str(payload.get("name") or ""))

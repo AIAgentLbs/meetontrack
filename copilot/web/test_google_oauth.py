@@ -1,3 +1,4 @@
+import base64
 import json
 import tempfile
 import time
@@ -296,6 +297,15 @@ class OAuthTests(unittest.TestCase):
             self.assertEqual(oauth.request.call_args.args, (
                 "mail", "POST", "https://gmail.googleapis.com/gmail/v1/users/me/messages/a%2Fb/modify"))
             self.assertEqual(oauth.request.call_args.kwargs["body"], {"addLabelIds": ["UNREAD", "INBOX"]})
+            # MEETONTRACK-225: the HTML fallback keeps its type, a resend may carry nothing, a thread is readable.
+            page = Path(root)/"meeting-report.html"; page.write_text("<p>synthetic</p>")
+            for extra in (["--attach", str(page)], []):
+                delivery(oauth, ["gmail", "+send", "--to", "b@example.com", "--subject", "T", "--body", "B", *extra], 20)
+                raw = base64.urlsafe_b64decode(oauth.request.call_args.kwargs["body"]["raw"])
+                self.assertEqual(b"meeting-report.html" in raw, bool(extra))
+                self.assertNotIn(b"application/pdf", raw)
+            delivery(oauth, ["gmail", "users", "threads", "get", "--params", '{"userId":"me","id":"t1"}'], 20)
+            self.assertEqual(oauth.request.call_args.args, ("mail", "GET", "https://gmail.googleapis.com/gmail/v1/users/me/threads/t1"))
 
 
 if __name__ == "__main__":

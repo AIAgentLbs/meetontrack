@@ -1031,9 +1031,20 @@ let recognitionResumeError = "";
 let noteBusy = false;
 let chatPinnedToLatest = true;
 Object.assign(translations.en, {
+  "ai_apps.heading": "AI apps", "ai_apps.read": "Let AI apps read your meetings",
+  "ai_apps.help": "Claude Code, Codex, Cursor and other apps on this computer can search and read your meetings, transcripts and summaries, and ask questions across them. They cannot change anything. An app may send what it reads to its own online model.",
+  "ai_apps.command_help": "Add MeetOnTrack as a local MCP server. For Claude Code, run in a terminal:",
+  "ai_apps.copy": "Copy command", "ai_apps.copied": "Copied",
+  "markdown.heading": "Markdown copy",
+  "markdown.help": "Each meeting is saved as a Markdown file in the folder you choose: an Obsidian vault, or a folder Dropbox or Google Drive syncs. Files MeetOnTrack did not write are never overwritten, and nothing is deleted.",
+  "markdown.folder": "Folder:", "markdown.none": "not chosen", "markdown.choose": "Choose folder", "markdown.off": "Stop copying",
+  "markdown.saved": "Saved. Earlier meetings are being copied now; new ones follow each report.",
   "archive.title": "Meetings",
   "library.search": "Search titles, participants and content", "library.return": "Return to current call",
   "library.hide": "Hide library", "library.no_results": "No meetings match this search.",
+  "library.ask_label": "Ask across all meetings", "library.ask_placeholder": "What did we decide about pricing?",
+  "library.ask_button": "Ask", "library.ask_empty": "No finished meetings to read yet.",
+  "library.ask_sources": "Sources", "library.ask_summary": "summary", "library.ask_notes": "notes",
   "library.recording": "Recording",
   "library.gap_until_end": "The other side's audio stopped at {start} and did not return before the recording ended ({duration}): their last words may be missing.",
   "library.gap_once": "The other side's audio was lost from {start} to {end}: their words in that stretch may be missing.",
@@ -1054,9 +1065,20 @@ Object.assign(translations.en, {
   "library.rebuild_failed": "Could not build the analysis. Check AI access in Getting started; it is retried automatically."
 });
 Object.assign(translations.ru, {
+  "ai_apps.heading": "ИИ-приложения", "ai_apps.read": "Разрешить ИИ-приложениям читать встречи",
+  "ai_apps.help": "Claude Code, Codex, Cursor и другие приложения на этом компьютере смогут искать и читать встречи, стенограммы и итоги и задавать по ним вопросы. Изменять ничего не смогут. Приложение может отправить прочитанное своей онлайн-модели.",
+  "ai_apps.command_help": "Добавьте MeetOnTrack как локальный MCP-сервер. Для Claude Code выполните в терминале:",
+  "ai_apps.copy": "Скопировать команду", "ai_apps.copied": "Скопировано",
+  "markdown.heading": "Копия в Markdown",
+  "markdown.help": "Каждая встреча сохраняется файлом Markdown в выбранную папку: хранилище Obsidian или папку, которую синхронизирует Dropbox или Google Диск. Файлы, созданные не MeetOnTrack, не перезаписываются, и ничего не удаляется.",
+  "markdown.folder": "Папка:", "markdown.none": "не выбрана", "markdown.choose": "Выбрать папку", "markdown.off": "Не копировать",
+  "markdown.saved": "Сохранено. Прошлые встречи копируются сейчас, новые появятся после каждого отчёта.",
   "archive.title": "Встречи",
   "library.search": "Поиск по названию, участникам и содержимому", "library.return": "Вернуться к текущему звонку",
   "library.hide": "Скрыть историю", "library.no_results": "По этому запросу встречи не найдены.",
+  "library.ask_label": "Спросить по всем встречам", "library.ask_placeholder": "Что решили про цены?",
+  "library.ask_button": "Спросить", "library.ask_empty": "Пока нет завершенных встреч, по которым можно ответить.",
+  "library.ask_sources": "Источники", "library.ask_summary": "итоги", "library.ask_notes": "заметки",
   "library.recording": "Записывается",
   "library.gap_until_end": "Звук собеседников пропал в {start} и не вернулся до конца записи ({duration}): их последние реплики могут отсутствовать.",
   "library.gap_once": "Звук собеседников пропадал с {start} до {end}: их реплики в этом отрезке могут отсутствовать.",
@@ -3973,6 +3995,63 @@ elements.archiveButton.addEventListener("click", () => {
   if (!elements.archiveDialog.hidden) closeArchive(); else void openArchive();
 });
 elements.archiveClose.addEventListener("click", () => { closeArchive(); returnFocus(elements.archiveButton); });
+// Ask across meetings (MEETONTRACK-215): every [n] in the answer opens the meeting it came from.
+const libraryAsk = {
+  form: document.querySelector("#library-ask-form"),
+  input: document.querySelector("#library-ask"),
+  submit: document.querySelector("#library-ask-submit"),
+  result: document.querySelector("#library-ask-result"),
+};
+function librarySourceMoment(source) {
+  if (source.kind !== "transcript") return t(source.kind === "summary" ? "library.ask_summary" : "library.ask_notes");
+  const seconds = Math.max(0, Number(source.offset_seconds) || 0);
+  return `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+}
+function renderLibraryAnswer(data) {
+  if (data.empty) { libraryAsk.result.replaceChildren(textNode("p", "archive-empty", t("library.ask_empty"))); return; }
+  const byNumber = new Map((data.sources || []).map(source => [String(source.n), source]));
+  const answer = document.createElement("p");
+  answer.className = "library-ask-answer";
+  for (const piece of String(data.answer || "").split(/(\[\d{1,3}\])/)) {
+    const source = byNumber.get(piece.slice(1, -1));
+    if (!source) { answer.append(piece.replace(/\*\*/g, "")); continue; }
+    const link = document.createElement("button");
+    link.type = "button";
+    link.className = "library-ask-cite";
+    link.textContent = piece;
+    link.title = `${source.title} · ${librarySourceMoment(source)}`;
+    link.addEventListener("click", () => { void loadArchiveMeeting(source.meeting_id); });
+    answer.append(link);
+  }
+  const list = document.createElement("ol");
+  list.className = "library-ask-sources";
+  list.setAttribute("aria-label", t("library.ask_sources"));
+  for (const source of data.sources || []) {
+    const item = document.createElement("li");
+    const open = document.createElement("button");
+    open.type = "button";
+    open.textContent = `[${source.n}] ${source.title} · ${archiveDate(source.started_at)} · ${librarySourceMoment(source)}`;
+    open.addEventListener("click", () => { void loadArchiveMeeting(source.meeting_id); });
+    item.append(open);
+    list.append(item);
+  }
+  libraryAsk.result.replaceChildren(answer, list);
+}
+libraryAsk.form?.addEventListener("submit", async event => {
+  event.preventDefault();
+  const question = libraryAsk.input.value.trim();
+  if (!question || libraryAsk.submit.disabled) return;
+  libraryAsk.submit.disabled = true;
+  libraryAsk.result.replaceChildren(textNode("div", "archive-loading", "…"));
+  try {
+    renderLibraryAnswer(await post("/api/library/ask", { question }));
+  } catch (error) {
+    libraryAsk.result.replaceChildren(textNode("div", "archive-error", plainError(error)));
+  } finally {
+    libraryAsk.submit.disabled = false;
+  }
+});
+
 elements.archiveSearch.addEventListener("input", () => {
   clearTimeout(archiveSearchTimer);
   archiveSearchTimer = setTimeout(() => { void refreshArchive(); }, 250);
@@ -4014,6 +4093,75 @@ function applyTranscriptHidden(hidden) {
 }
 
 // Interface preferences live in the shared config.json; the saved value is authoritative.
+// Local MCP server switch (MEETONTRACK-214). The command comes from the running service, so it names
+// this install's own Python and file.
+const aiApps = {
+  read: document.querySelector("#ai-apps-read"),
+  setup: document.querySelector("#ai-apps-setup"),
+  command: document.querySelector("#ai-apps-command"),
+  copy: document.querySelector("#ai-apps-copy"),
+  status: document.querySelector("#ai-apps-status"),
+};
+// A Windows path (backslashes) is quoted for cmd and PowerShell; anything else for a POSIX shell.
+function shellQuote(value) {
+  if (/^[\w@%+=:,./-]+$/.test(value)) return value;
+  return value.includes("\\") ? `"${value}"` : `'${value.replace(/'/g, "'\\''")}'`;
+}
+async function refreshAiApps() {
+  try {
+    const data = await getJSON("/api/mcp");
+    aiApps.read.checked = Boolean(data.enabled);
+    aiApps.command.textContent = `claude mcp add meetontrack -- ${(data.command || []).map(shellQuote).join(" ")}`;
+    aiApps.setup.hidden = !data.enabled;
+  } catch (error) {
+    aiApps.status.textContent = plainError(error);
+  }
+}
+aiApps.read?.addEventListener("change", async () => {
+  aiApps.setup.hidden = !aiApps.read.checked;
+  await savePreference({ ai_apps_read: aiApps.read.checked }, aiApps.status);
+  await refreshAiApps();
+});
+aiApps.copy?.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(aiApps.command.textContent);
+    aiApps.status.textContent = t("ai_apps.copied");
+  } catch (error) {
+    aiApps.status.textContent = plainError(error);
+  }
+});
+document.querySelector("#settings-open")?.addEventListener("click", () => { void refreshAiApps(); });
+
+// Markdown copy folder (MEETONTRACK-219): the native chooser picks it, the saved value shows on the next state.
+const markdown = {
+  folder: document.querySelector("#markdown-folder"),
+  choose: document.querySelector("#markdown-choose"),
+  off: document.querySelector("#markdown-off"),
+  status: document.querySelector("#markdown-status"),
+};
+function showMarkdownFolder(folder) {
+  if (!markdown.folder) return;
+  markdown.folder.textContent = folder || t("markdown.none");
+  markdown.off.hidden = !folder;
+}
+async function saveMarkdownFolder(folder) {
+  await savePreference({ markdown_folder: folder }, markdown.status);
+  if (!markdown.status.textContent) {
+    showMarkdownFolder(folder);
+    markdown.status.textContent = folder ? t("markdown.saved") : "";
+  }
+}
+markdown.choose?.addEventListener("click", async () => {
+  markdown.status.textContent = "";
+  try {
+    const data = await post("/api/context-folders/choose", {});
+    if (data.path) await saveMarkdownFolder(data.path);
+  } catch (error) {
+    markdown.status.textContent = plainError(error);
+  }
+});
+markdown.off?.addEventListener("click", () => { void saveMarkdownFolder(""); });
+
 function applyPreferences(preferences) {
   // No en/ru saved (absent or the native "auto"): keep this browser's language, as before.
   const language = preferences.interface_language;
@@ -4021,6 +4169,7 @@ function applyPreferences(preferences) {
   if (typeof preferences.transcript_hidden === "boolean" && preferences.transcript_hidden !== transcriptHidden) {
     applyTranscriptHidden(preferences.transcript_hidden);
   }
+  showMarkdownFolder(preferences.markdown_folder || "");
   const statuses = preferences.call_overview_statuses;
   if (Array.isArray(statuses) && statuses.join() !== BOARD_STATUSES.filter((item) => boardStatuses.has(item)).join()) {
     boardStatuses = new Set(BOARD_STATUSES.filter((item) => statuses.includes(item)));

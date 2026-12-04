@@ -64,7 +64,7 @@ not credentials to paste into this documentation.
   `auto_record.stop_delay_seconds`, `auto_record.min_duration_seconds`,
   `auto_record.silence_stop_minutes`, `auto_record.max_duration_minutes`,
   `auto_record.apps`, `auto_record.ignore_apps`.
-- Audio/storage: `system_audio`, `mic_voice_processing`,
+- Audio/storage: `system_audio`, `system_audio_clock`, `mic_voice_processing`,
   `offline_echo_cancellation`, `keep_audio`, `recordings_dir`.
 - Recognition: `transcription.enabled`, `live_transcription.enabled`,
   `transcription.engine`, `transcription.cloud`, `transcription.language`,

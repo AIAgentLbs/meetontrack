@@ -285,6 +285,13 @@ enum Config {
         load()?["system_audio"] as? String ?? "app"
     }
 
+    /// What clocks the far-end tap's device (MEETONTRACK-89): "output", the
+    /// speakers, so it runs for the whole call; "tap", the setup before 0.1.41,
+    /// kept to compare the two on a real call.
+    static func systemAudioClock() -> String {
+        load()?["system_audio_clock"] as? String == "tap" ? "tap" : "output"
+    }
+
     /// Read the calendar to name sessions after the meeting they belong to.
     ///
     /// Separate from `auto_record.calendar`, which is about *starting* a

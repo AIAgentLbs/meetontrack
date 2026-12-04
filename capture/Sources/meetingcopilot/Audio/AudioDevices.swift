@@ -21,6 +21,28 @@ enum AudioDevices {
 
     static func defaultInputName() -> String? { name(of: defaultInput()) }
 
+    /// The device's persistent UID, as an aggregate device's sub-device list names it.
+    static func uid(of device: AudioObjectID) -> String? {
+        var address = propertyAddress(kAudioDevicePropertyDeviceUID)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &value) == noErr,
+              let value else { return nil }
+        let uid = value.takeRetainedValue() as String
+        return uid.isEmpty ? nil : uid
+    }
+
+    /// The rate the device runs at now; nil for no device or no answer.
+    static func nominalRate(of device: AudioObjectID) -> Double? {
+        guard device != kAudioObjectUnknown else { return nil }
+        var address = propertyAddress(kAudioDevicePropertyNominalSampleRate)
+        var rate = Float64(0)
+        var size = UInt32(MemoryLayout<Float64>.size)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &rate) == noErr, rate > 0
+        else { return nil }
+        return rate
+    }
+
     static func defaultOutputName() -> String? { name(of: defaultOutput()) }
 
     static func name(of device: AudioObjectID?) -> String? {

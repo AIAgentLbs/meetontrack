@@ -38,6 +38,7 @@ from canonical_transcript import canonical_segments
 from meeting_boundaries import interval_contains
 from live_translation import echoes
 from after_state import AfterState
+from respell import original_segments, respell_segments
 
 
 def _json(path: Path, fallback: Any) -> Any:
@@ -232,6 +233,8 @@ class MeetingArchive:
         self.speaker_edits = SpeakerEdits(archive_root)
         # The person's hold, send now, edits and removals per report (MEETONTRACK-163).
         self.after = AfterState(reports_root)
+        # Called with the meeting id once a report is made (the Markdown copy, MEETONTRACK-219).
+        self.after_report: Callable[[str], None] | None = None
         self.delivery_monitor = DeliveryHealth(
             reports_root, config_root / "delivery-health.json", self.delivery_retry_days, archive_root
         )
@@ -584,7 +587,7 @@ class MeetingArchive:
         # while a later chunk of the same call still holds live text.
         for path in sorted(self.archive_root.glob("*/meeting.json")):
             try:
-                snapshot = _json(path, {})
+                snapshot = self._finish_stopped(path, _json(path, {}))
                 if not isinstance(snapshot, dict) or snapshot.get("status") != "finished":
                     continue
                 if self.import_final_transcript(snapshot) or snapshot.get("final_transcript"):
@@ -613,6 +616,30 @@ class MeetingArchive:
                     self._history_checked[meeting_id] = version
             except Exception as exc:
                 print(f"meeting history report failed for {meeting_id}: {type(exc).__name__}: {exc}", flush=True)
+
+    def _finish_stopped(self, path: Path, snapshot):
+        """A meeting the recorder has stopped is finished, whatever its last live export said.
+
+        The live file belongs to the current call: paused, then stopped, with the next call
+        recording seconds later, the "finished" export never reached the archive and the call
+        stayed "paused" with no final transcript and no report (MEETONTRACK-224, 2026-12-03). The recorder's
+        meta.json "ended" is written only at stop. Split calls are closed by reconcile_boundaries.
+        """
+        if not isinstance(snapshot, dict) or snapshot.get("status") == "finished" or snapshot.get("explicit_boundary"):
+            return snapshot
+        directory = str(snapshot.get("recording_dir") or "")
+        roots = self.recording_locations.roots() if self.recording_locations else [self.recordings_root.resolve()]
+        if not directory or not any(Path(directory).resolve().is_relative_to(root) for root in roots):
+            return snapshot
+        meta = _json(Path(directory) / "meta.json", {})
+        ended = meta.get("ended") if isinstance(meta, dict) else None
+        if not _date(ended):
+            return snapshot
+        print(f"meeting {snapshot.get('meeting_id')} was left {snapshot.get('status')!r} after its recording ended: finished",
+              flush=True)
+        self.sync_transcript({**snapshot, "status": "finished", "ended_at": ended,
+                              "updated_at": max(str(snapshot.get("updated_at") or ""), str(ended))})
+        return _json(path, {})
 
     def _recordings(self) -> list[dict]:
         operation = getattr(self._index_state, "values", None)
@@ -845,7 +872,8 @@ class MeetingArchive:
                                                 _json(self.archive_root / meeting_id / FINAL_RETRIES, {}))
         annotated = self.annotate_speakers({**result, "segments": segments})
         annotated["fact_checks"] = with_speakers(annotated["fact_checks"], annotated["segments"])  # corrections reach rows
-        annotated["transcript"] = annotated.pop("segments")
+        # Names spelled as the meeting knows them (MEETONTRACK-218); each line keeps original_text.
+        annotated["transcript"] = respell_segments(annotated, annotated.pop("segments"))
         return self._library_detail(annotated)
 
     def _final_wait_from(self) -> datetime:
@@ -1300,6 +1328,11 @@ class MeetingArchive:
                 raise error
             for folder in {identity, _safe(str(meta.get("meeting_id") or identity))}:
                 (self.reports_root / folder / REPORT_FAILURE).unlink(missing_ok=True)
+            if self.after_report:
+                try:
+                    self.after_report(_safe(str(meta.get("meeting_id") or identity)))
+                except Exception:  # a copy elsewhere never fails the report
+                    traceback.print_exc()
             meta.pop("meeting_id", None)
             return meta
 
@@ -1971,7 +2004,8 @@ class MeetingArchive:
             "product_name": MeetingArchive.product_name,
             # A library label is presentation, not newly captured source material.
             "title": detail.get("source_title", detail.get("title", "")),
-            "segments": detail.get("transcript", []),
+            # As recorded: a spelling fix shown on screen is not new source material.
+            "segments": original_segments(detail.get("transcript", [])),
             "speaker_revision": detail.get("speaker_revision", 0),
             "capture_warnings": detail.get("capture_warnings", []),
             "journal": detail.get("journal", []),
@@ -2121,16 +2155,42 @@ class MeetingArchive:
                 ))
             return None
 
+    BOUNCE_WAITS = (5, 10, 15)  # seconds; Gmail's virus bounce came within the same minute
+
+    def _gmail_bounced(self, thread_id: str | None) -> bool:
+        """A Mail Delivery Subsystem reply in the sent mail's thread means it was not delivered (MEETONTRACK-225).
+
+        Best effort: a thread that cannot be read counts as delivered."""
+        # ponytail: ~30 s wait per mailed report; move to delivery_retry if it ever matters.
+        for wait in self.BOUNCE_WAITS if thread_id else ():
+            time.sleep(wait)
+            thread = self._gws_call(
+                "gmail", "users", "threads", "get",
+                "--params", json.dumps({"userId": "me", "id": thread_id, "format": "metadata",
+                                        "metadataHeaders": ["From"]}),
+                timeout=30,
+            )
+            for message in (thread or {}).get("messages") or []:
+                headers = (message.get("payload") or {}).get("headers") or []
+                if any(h.get("name", "").lower() == "from" and "mailer-daemon@" in str(h.get("value", "")).lower()
+                       for h in headers):
+                    return True
+        return False
+
+    def _google_sender(self, settings: dict) -> str:
+        custom = self.delivery_settings.profile() == "custom"
+        sender = (self.delivery_settings.own_google_status().get("account", "") if custom
+                  else settings.get("google_account", ""))
+        return str(sender or "").strip().lower()
+
     def _mark_self_send_unread(self, settings: dict, recipient: str, message_id: str, meeting_id: str) -> dict | None:
         """Gmail files mail to its own account as read in SENT; put it back unread in INBOX (MEETONTRACK-188).
 
         Best effort: the mail is already sent, so a failure is recorded and logged, never resent."""
-        custom = self.delivery_settings.profile() == "custom"
-        sender = (self.delivery_settings.own_google_status().get("account", "") if custom
-                  else settings.get("google_account", ""))
-        sender = str(sender or "").strip().lower()
+        sender = self._google_sender(settings)
         if not sender or sender not in {address.lower() for _, address in getaddresses([recipient])}:
             return None
+        custom = self.delivery_settings.profile() == "custom"
         error: dict = {}
         done = self._gws_call(
             "gmail", "users", "messages", "modify",
@@ -2443,6 +2503,38 @@ class MeetingArchive:
                     mail_status = "unknown"
             receipt({"mail_status": mail_status,
                      "gmail_message_id": gmail_message_id if mail_status == "sent" else None})
+            only_me = {a.lower() for _, a in getaddresses([recipient])} == {self._google_sender(settings)}
+            if mail_status == "sent" and not smtp and has_pdf and not only_me and self._gmail_bounced(sent.get("threadId")):
+                # MEETONTRACK-225: Gmail accepts the send, then bounces a PDF its scanner calls a virus
+                # (a false positive on a clean Chrome print), and another recipient gets nothing. The
+                # first send is already on disk as sent: a crash while checking never resends on its own.
+                # Mail to the account itself is already in its mailbox with the Drive links: left alone.
+                print(f"memo {detail['meeting_id']}: Gmail bounced the PDF, resending without it", flush=True)
+                extra: list[str] = []
+                if links_text:
+                    note = "PDF и HTML лежат в Google Drive по ссылкам ниже."
+                else:  # no Drive links: the report itself goes along, as one HTML file
+                    standalone = source / STANDALONE_REPORT
+                    if not standalone.is_file():
+                        self._write_standalone_html(source / "index.html", standalone)
+                    extra = ["--attach", str(standalone)]
+                    note = "Отчет приложен как HTML-файл, он открывается в любом браузере."
+                note = ("Gmail вернул письмо с PDF как недоставленное (обычно это ложное срабатывание "
+                        "антивируса), поэтому PDF не приложен. " + note)
+                receipt({"mail_status": None, "gmail_message_id": None}, before=True)
+                sent = self._gws_call(
+                    "gmail", "+send", "--to", recipient, "--subject", subject,
+                    "--body", body.replace("PDF приложен к письму.", note), *extra, timeout=180,
+                    diagnostics=mail_error,
+                )
+                mail_status = "sent" if sent and sent.get("id") else "failed"
+                gmail_message_id = sent["id"] if mail_status == "sent" else None
+                if mail_status == "sent":
+                    mail_error.clear()
+                else:
+                    mail_error.setdefault("reason", "pdf_bounced_resend_failed")
+                    mail_error.setdefault("provider", "gws")
+                receipt({"mail_status": mail_status, "gmail_message_id": gmail_message_id})
             if mail_status == "sent":
                 mail_to = recipient
                 if not smtp:  # after the receipt: a crash while relabelling must not look like an unknown send
