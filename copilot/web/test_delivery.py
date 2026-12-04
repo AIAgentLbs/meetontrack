@@ -211,6 +211,35 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(result["drive_pdf_url"], links["drive_pdf_url"])
         self.assertEqual(gws.call_args_list[0].args[:2], ("gmail", "+send"))
 
+    def test_a_pdf_gmail_bounces_is_sent_again_without_it(self):
+        """MEETONTRACK-225: Gmail took the send, then bounced the PDF as a virus; the receipt said sent."""
+        sends = []
+
+        def gws(*args, diagnostics=None, **kwargs):
+            if args[:2] == ("gmail", "+send"):
+                sends.append(args)
+                return {"id": f"sent-{len(sends)}", "threadId": f"thread-{len(sends)}"}
+            if args[:4] == ("gmail", "users", "threads", "get"):
+                bounced = json.loads(args[5])["id"] == "thread-1"
+                sender = "Mail Delivery Subsystem <mailer-daemon@googlemail.com>" if bounced else "Owner <owner@example.com>"
+                return {"messages": [{"payload": {"headers": [{"name": "From", "value": sender}]}}]}
+            return {"id": "label"}
+        links = {"drive_folder_url": "https://drive.google.com/drive/folders/f",
+                 "drive_html_url": "https://drive.google.com/file/d/html/view",
+                 "drive_pdf_url": "https://drive.google.com/file/d/pdf/view"}
+        with patch.object(MeetingArchive, "BOUNCE_WAITS", (0,)), patch("builtins.print"), \
+             patch.object(self.archive, "_upload_drive_report_gws", return_value=("uploaded", links)), \
+             patch.object(self.archive, "_gws_call", side_effect=gws):
+            result = self.archive.deliver(self.detail, {"pdf_path": str(self.pdf)})
+        self.assertEqual(result["mail_status"], "sent")
+        self.assertEqual(result["gmail_message_id"], "sent-2")
+        self.assertIn("--attach", sends[0])
+        self.assertNotIn("--attach", sends[1])
+        body = sends[1][sends[1].index("--body") + 1]
+        self.assertIn("Gmail не пропустил PDF", body)
+        self.assertIn(links["drive_pdf_url"], body)
+        self.assertEqual(len(sends), 2, "a resend that is not bounced is not repeated")
+
     UNREAD_IN_INBOX = ("gmail", "users", "messages", "modify",
                        "--params", json.dumps({"userId": "me", "id": "sent-id"}),
                        "--json", json.dumps({"addLabelIds": ["UNREAD", "INBOX"]}))

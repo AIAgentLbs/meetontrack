@@ -46,16 +46,26 @@ def delivery(oauth, args, timeout):
         message["From"] = oauth.status()["account"]
         message["To"], message["Subject"] = flags["--to"], flags["--subject"]
         message.set_content(flags["--body"])
-        attachment = Path(flags["--attach"])
-        if attachment.stat().st_size > 20 * 1024 * 1024:
-            raise ValueError("attachment_too_large")
-        message.add_attachment(attachment.read_bytes(), maintype="application", subtype="pdf", filename="meeting-report.pdf")
+        if "--attach" in flags:  # MEETONTRACK-225: a resend after Gmail bounced the PDF has none
+            attachment = Path(flags["--attach"])
+            if attachment.stat().st_size > 20 * 1024 * 1024:
+                raise ValueError("attachment_too_large")
+            # The HTML fallback report (MEETONTRACK-120) went out named meeting-report.pdf and never opened.
+            maintype, subtype = (mimetypes.guess_type(attachment.name)[0] or "application/octet-stream").split("/")
+            message.add_attachment(attachment.read_bytes(), maintype=maintype, subtype=subtype,
+                                   filename="meeting-report.pdf" if subtype == "pdf" else attachment.name)
         return oauth.request("mail", "POST", "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
                              body={"raw": base64.urlsafe_b64encode(message.as_bytes()).decode()}, timeout=timeout)
     if command == ["gmail", "users", "messages", "modify"]:
         # MEETONTRACK-188: a self-sent memo is relabelled unread in the inbox.
         return oauth.request("mail", "POST", "https://gmail.googleapis.com/gmail/v1/users/"
                              f"{part(params['userId'])}/messages/{part(params['id'])}/modify", body=body, timeout=timeout)
+    if command == ["gmail", "users", "threads", "get"]:
+        # MEETONTRACK-225: a bounce in the sent mail's thread. Needs gmail.modify, which is optional:
+        # without it the read fails and the mail counts as delivered, as before.
+        return oauth.request("mail", "GET", "https://gmail.googleapis.com/gmail/v1/users/"
+                             f"{part(params.pop('userId'))}/threads/{part(params.pop('id'))}",
+                             params=params, timeout=timeout)
     if command not in [["drive", "files", method] for method in ("list", "create", "update")]:
         raise ValueError("google_operation_not_allowed")
     method = command[-1]

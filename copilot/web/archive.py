@@ -2155,6 +2155,28 @@ class MeetingArchive:
                 ))
             return None
 
+    BOUNCE_WAITS = (5, 10, 15)  # seconds; Gmail's virus bounce came within the same minute
+
+    def _gmail_bounced(self, thread_id: str | None) -> bool:
+        """A Mail Delivery Subsystem reply in the sent mail's thread means it was not delivered (MEETONTRACK-225).
+
+        Best effort: a thread that cannot be read counts as delivered."""
+        # ponytail: ~30 s wait per mailed report; move to delivery_retry if it ever matters.
+        for wait in self.BOUNCE_WAITS if thread_id else ():
+            time.sleep(wait)
+            thread = self._gws_call(
+                "gmail", "users", "threads", "get",
+                "--params", json.dumps({"userId": "me", "id": thread_id, "format": "metadata",
+                                        "metadataHeaders": ["From"]}),
+                timeout=30,
+            )
+            for message in (thread or {}).get("messages") or []:
+                headers = (message.get("payload") or {}).get("headers") or []
+                if any(h.get("name", "").lower() == "from" and "mailer-daemon@" in str(h.get("value", "")).lower()
+                       for h in headers):
+                    return True
+        return False
+
     def _mark_self_send_unread(self, settings: dict, recipient: str, message_id: str, meeting_id: str) -> dict | None:
         """Gmail files mail to its own account as read in SENT; put it back unread in INBOX (MEETONTRACK-188).
 
@@ -2468,6 +2490,21 @@ class MeetingArchive:
                     diagnostics=mail_error,
                 )
                 mail_status = "sent" if sent and sent.get("id") else "failed"
+                if mail_status == "sent" and has_pdf and self._gmail_bounced(sent.get("threadId")):
+                    # MEETONTRACK-225: Gmail accepts the send, then bounces a PDF its scanner
+                    # calls a virus (a false positive on a clean Chrome print). Without this the
+                    # receipt said "sent" and no mail arrived: send the links without the PDF.
+                    print(f"memo {detail['meeting_id']}: Gmail bounced the PDF, resending without it", flush=True)
+                    note = ("Gmail не пропустил PDF во вложении (счел его опасным, это ложное срабатывание), "
+                            "поэтому письмо отправлено без вложения. "
+                            + ("PDF и HTML лежат в Google Drive по ссылкам ниже." if links_text
+                               else "Отчет открывается в MeetOnTrack на компьютере."))
+                    sent = self._gws_call(
+                        "gmail", "+send", "--to", recipient, "--subject", subject,
+                        "--body", body.replace("PDF приложен к письму.", note), timeout=180,
+                        diagnostics=mail_error,
+                    )
+                    mail_status = "sent" if sent and sent.get("id") else "failed"
                 if mail_status == "sent":
                     gmail_message_id = sent["id"]
                     mail_error.clear()
