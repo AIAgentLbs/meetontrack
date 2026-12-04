@@ -224,6 +224,8 @@ class DeliveryTests(unittest.TestCase):
                 sender = "Mail Delivery Subsystem <mailer-daemon@googlemail.com>" if bounced else "Owner <owner@example.com>"
                 return {"messages": [{"payload": {"headers": [{"name": "From", "value": sender}]}}]}
             return {"id": "label"}
+        settings = json.loads((self.config / "delivery.json").read_text())
+        (self.config / "delivery.json").write_text(json.dumps({**settings, "email_to": "colleague@example.com"}))
         links = {"drive_folder_url": "https://drive.google.com/drive/folders/f",
                  "drive_html_url": "https://drive.google.com/file/d/html/view",
                  "drive_pdf_url": "https://drive.google.com/file/d/pdf/view"}
@@ -239,6 +241,14 @@ class DeliveryTests(unittest.TestCase):
         self.assertIn("Gmail не пропустил PDF", body)
         self.assertIn(links["drive_pdf_url"], body)
         self.assertEqual(len(sends), 2, "a resend that is not bounced is not repeated")
+        # Mail to the account itself is already in its mailbox with the Drive links: no second mail, no wait.
+        (self.config / "delivery.json").write_text(json.dumps(settings))
+        sends.clear()
+        with patch.object(self.archive, "_upload_drive_report_gws", return_value=("uploaded", links)), \
+             patch.object(self.archive, "_gws_call", side_effect=gws), patch.object(self.archive, "_gmail_bounced") as check:
+            self.archive.deliver(self.detail, {"pdf_path": str(self.pdf)}, manual=True)
+        self.assertEqual(len(sends), 1)
+        check.assert_not_called()
 
     UNREAD_IN_INBOX = ("gmail", "users", "messages", "modify",
                        "--params", json.dumps({"userId": "me", "id": "sent-id"}),

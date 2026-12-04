@@ -2177,16 +2177,20 @@ class MeetingArchive:
                     return True
         return False
 
+    def _google_sender(self, settings: dict) -> str:
+        custom = self.delivery_settings.profile() == "custom"
+        sender = (self.delivery_settings.own_google_status().get("account", "") if custom
+                  else settings.get("google_account", ""))
+        return str(sender or "").strip().lower()
+
     def _mark_self_send_unread(self, settings: dict, recipient: str, message_id: str, meeting_id: str) -> dict | None:
         """Gmail files mail to its own account as read in SENT; put it back unread in INBOX (MEETONTRACK-188).
 
         Best effort: the mail is already sent, so a failure is recorded and logged, never resent."""
-        custom = self.delivery_settings.profile() == "custom"
-        sender = (self.delivery_settings.own_google_status().get("account", "") if custom
-                  else settings.get("google_account", ""))
-        sender = str(sender or "").strip().lower()
+        sender = self._google_sender(settings)
         if not sender or sender not in {address.lower() for _, address in getaddresses([recipient])}:
             return None
+        custom = self.delivery_settings.profile() == "custom"
         error: dict = {}
         done = self._gws_call(
             "gmail", "users", "messages", "modify",
@@ -2490,10 +2494,12 @@ class MeetingArchive:
                     diagnostics=mail_error,
                 )
                 mail_status = "sent" if sent and sent.get("id") else "failed"
-                if mail_status == "sent" and has_pdf and self._gmail_bounced(sent.get("threadId")):
+                only_me = {a.lower() for _, a in getaddresses([recipient])} == {self._google_sender(settings)}
+                if mail_status == "sent" and has_pdf and not only_me and self._gmail_bounced(sent.get("threadId")):
                     # MEETONTRACK-225: Gmail accepts the send, then bounces a PDF its scanner
-                    # calls a virus (a false positive on a clean Chrome print). Without this the
-                    # receipt said "sent" and no mail arrived: send the links without the PDF.
+                    # calls a virus (a false positive on a clean Chrome print). Another recipient
+                    # then gets nothing: send the links without the PDF. Mail to the account itself
+                    # is already in its mailbox with the Drive links, so it is left alone.
                     print(f"memo {detail['meeting_id']}: Gmail bounced the PDF, resending without it", flush=True)
                     note = ("Gmail не пропустил PDF во вложении (счел его опасным, это ложное срабатывание), "
                             "поэтому письмо отправлено без вложения. "
