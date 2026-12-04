@@ -13,6 +13,7 @@ from pathlib import Path
 ID_KEY = "meetontrack_id"
 RECORD = "markdown.json"  # in the meeting's archive folder: the file this meeting was last written to
 MAX_STEM = 120
+LIVE = {"recording", "paused", "loading", "overloaded"}
 
 
 def _time(value):
@@ -97,20 +98,36 @@ def copy_meeting(archive, meeting_id: str, folder: str) -> Path | None:
     target = Path(folder).expanduser()
     if not target.is_absolute() or not target.is_dir():
         raise OSError(f"The Markdown folder is not available: {folder}")
-    detail = archive.detail(meeting_id)
-    if not detail or not detail.get("transcript") or detail.get("status") in {"recording", "loading", "overloaded"}:
+    # The report's own payload: every chunk of a merged call, with the notes removed after the call left out.
+    detail = archive.report_detail(meeting_id)
+    if (not detail or not detail.get("transcript") or detail.get("status") in LIVE
+            or archive._short_automatic(detail)):  # hidden from Past calls, so not copied either
         return None
+    meeting_id = detail["meeting_id"]
     record_path = archive.archive_root / meeting_id / RECORD
     try:
         previous = json.loads(record_path.read_text(encoding="utf-8")).get("path")
     except (OSError, ValueError, AttributeError):
         previous = None
-    path = pick_path(target, file_stem(detail.get("title"), detail.get("started_at")), meeting_id, previous)
+    stem = file_stem(detail.get("title"), detail.get("started_at"))
+    path = pick_path(target, stem, meeting_id, previous)
     handle, temporary = tempfile.mkstemp(dir=target, prefix=".meetontrack-", suffix=".md")
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             stream.write(render(detail))
-        os.replace(temporary, path)
+        while True:
+            if path.exists():
+                if _owner(path) == meeting_id:
+                    os.replace(temporary, path)  # this meeting's own file, rewritten
+                    break
+                path = pick_path(target, stem, meeting_id, None)  # someone else's appeared meanwhile
+                continue
+            try:
+                os.link(temporary, path)  # a new name: never over a file that appeared meanwhile
+                Path(temporary).unlink()
+                break
+            except FileExistsError:
+                path = pick_path(target, stem, meeting_id, None)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
@@ -119,15 +136,19 @@ def copy_meeting(archive, meeting_id: str, folder: str) -> Path | None:
     return path
 
 
-def copy_all(archive, folder: str) -> int:
-    """Earlier meetings too, for the first time a folder is chosen."""
-    count = 0
+def copy_all(archive, folder: str, current=None) -> int:
+    """Earlier meetings too, for the first time a folder is chosen.
+
+    current() is the folder chosen now: the copy stops once it is another one or none."""
+    written = set()
     for meeting_id in sorted(archive._known_ids()):
+        if current is not None and current() != folder:
+            break
         try:
-            if copy_meeting(archive, meeting_id, folder):
-                count += 1
+            if path := copy_meeting(archive, meeting_id, folder):
+                written.add(path)
         except OSError:
             raise
         except Exception:
             continue  # one unreadable meeting does not stop the rest
-    return count
+    return len(written)

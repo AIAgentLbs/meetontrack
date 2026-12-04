@@ -174,9 +174,12 @@ def ask(archive, run, question: str, meeting_ids=None) -> dict:
     question = str(question or "").strip()
     if not question or len(question) > 2000:
         raise ValueError("Enter a question (up to 2000 characters)")
-    ids = [str(i) for i in meeting_ids] if meeting_ids else sorted(archive._known_ids())
+    # An empty selection is no meetings, not all of them.
+    ids = [str(i) for i in meeting_ids] if meeting_ids is not None else sorted(archive._known_ids())
     details = (archive.detail(meeting_id) for meeting_id in ids)
-    finished = (d for d in details if d and d.get("status") not in {"recording", "loading", "overloaded"})
+    # Only what Past calls shows: no live call, no short automatic capture it hides.
+    finished = (d for d in details if d and d.get("status") not in {"recording", "paused", "loading", "overloaded"}
+                and not archive._short_automatic(d))
     parts = retrieve(finished, question)
     if not parts:
         return {"answer": "", "sources": [], "parts": 0, "model": "", "empty": True}

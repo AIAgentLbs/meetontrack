@@ -2592,7 +2592,8 @@ def copy_to_markdown(meeting_id: str | None = None) -> None:
     if meeting_id:
         markdown_export.copy_meeting(ARCHIVE, meeting_id, folder)
     else:
-        markdown_export.copy_all(ARCHIVE, folder)
+        markdown_export.copy_all(ARCHIVE, folder,
+                                 lambda: interface_preferences(CAPTURE_CONFIG_FILE).get("markdown_folder"))
 
 
 ARCHIVE.after_report = copy_to_markdown

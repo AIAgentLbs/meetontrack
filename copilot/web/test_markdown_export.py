@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from archive import MeetingArchive
+import markdown_export
 from markdown_export import copy_all, copy_meeting, file_stem
 
 
@@ -52,6 +53,34 @@ class MarkdownExportTests(unittest.TestCase):
         with self.assertRaises(OSError):
             copy_meeting(self.archive, "m", str(self.folder / "gone"))
         self.assertEqual(copy_all(self.archive, str(self.folder)), 1)
+
+    def test_a_note_removed_after_the_call_is_not_copied(self):
+        (Path(self.directory.name) / "config/journal.json").write_text(json.dumps({"items": [
+            {"id": "n1", "meeting_id": "m", "category": "NOTE", "text": "Private aside", "created_at": "2026-11-02T10:02:00Z"},
+            {"id": "n2", "meeting_id": "m", "category": "NOTE", "text": "Pilot on Monday", "created_at": "2026-11-02T10:03:00Z"}]}))
+        self.archive.after.remove("m", "journal:n1", True)
+        text = copy_meeting(self.archive, "m", str(self.folder)).read_text(encoding="utf-8")
+        self.assertIn("Pilot on Monday", text)
+        self.assertNotIn("Private aside", text)
+
+    def test_a_file_that_appears_meanwhile_is_not_overwritten(self):
+        stem = file_stem(self.archive.detail("m")["title"], "2026-11-02T10:00:00Z")
+        theirs = self.folder / f"{stem}.md"
+        real_pick = markdown_export.pick_path
+
+        def pick(folder, stem_, meeting_id, previous):
+            path = real_pick(folder, stem_, meeting_id, previous)
+            if not theirs.exists():
+                theirs.write_text("synced in just now", encoding="utf-8")  # between the choice and the write
+            return path
+        with patch.object(markdown_export, "pick_path", side_effect=pick):
+            path = copy_meeting(self.archive, "m", str(self.folder))
+        self.assertEqual(theirs.read_text(encoding="utf-8"), "synced in just now")
+        self.assertEqual(path.name, f"{stem} (2).md")
+
+    def test_the_earlier_meetings_stop_when_the_folder_changes(self):
+        self.assertEqual(copy_all(self.archive, str(self.folder), lambda: ""), 0)
+        self.assertEqual(list(self.folder.glob("*.md")), [])
 
     def test_a_made_report_triggers_the_copy_and_a_failed_copy_does_not_fail_it(self):
         seen = []

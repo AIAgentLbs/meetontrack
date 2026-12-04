@@ -56,6 +56,15 @@ class LibraryAskTests(unittest.TestCase):
         moments = [s["offset_seconds"] for s in cited.values() if s["kind"] == "transcript"]
         self.assertEqual(moments, [310])
 
+    def test_an_empty_selection_and_a_live_call_send_nothing(self):
+        """Review of PR 8: [] is no meetings, and a paused call is still live."""
+        self.assertTrue(library_ask.ask(self.archive, self.run_ai("x"), "pricing?", meeting_ids=[])["empty"])
+        self.archive.sync_transcript({**snapshot("acme", "Acme renewal", "2026-11-02T10:00:00Z", [
+            ("2026-11-02T10:05:10Z", "Anna", "Our pricing for next year goes up by ten percent.")]),
+            "status": "paused"})
+        self.assertTrue(library_ask.ask(self.archive, self.run_ai("x"), "pricing?", meeting_ids=["acme"])["empty"])
+        self.assertEqual(self.prompts, [])
+
     def test_word_forms_match_in_russian(self):
         library_ask.ask(self.archive, self.run_ai("Не меняется [1]."), "Какие цены обсуждали с Борисом?")
         self.assertIn("Цена пилота", self.prompts[0])

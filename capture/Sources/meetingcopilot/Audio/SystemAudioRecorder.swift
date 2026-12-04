@@ -467,16 +467,20 @@ final class SystemAudioRecorder {
 
     private func installIOProc(format: AVAudioFormat) throws {
         let queue = self.queue
+        let state = self.state
         // nil queue: called on Core Audio's I/O thread, which must never wait
         // on a file write (MEETONTRACK-210). It copies the tap's stream out of
-        // the borrowed memory and hands the copy to the work queue.
+        // the borrowed memory and hands the copy to the work queue. Pause is
+        // read here, at capture time: a write queue that falls behind must not
+        // let sound captured while paused through after a resume.
         var status = AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, nil) {
             [weak self] _, inInputData, _, _, _ in
             guard let buffer = Self.copyTapStream(inInputData, format: format) else { return }
+            let muted = state.withLock { $0.muted }
             queue.async {
                 guard let self, let file = self.file else { return }
                 if self.firstBufferAt == nil { self.firstBufferAt = Date() }
-                self.writeTracked(buffer, to: file)
+                self.writeTracked(buffer, muted: muted, to: file)
             }
         }
         guard status == noErr, let procID else { throw RecorderError.ioProcCreationFailed(status) }
@@ -487,9 +491,9 @@ final class SystemAudioRecorder {
 
     /// Write one tapped buffer, tracking its level on the way through and
     /// substituting silence while paused.
-    private func writeTracked(_ buffer: AVAudioPCMBuffer, to file: AVAudioFile) {
+    private func writeTracked(_ buffer: AVAudioPCMBuffer, muted: Bool, to file: AVAudioFile) {
         let peak = AudioLevel.peak(of: buffer)
-        let muted: Bool = state.withLock { s in
+        state.withLock { s in
             s.bufferCount += 1
             s.lastBufferAt = Date()
             if let peak {
@@ -499,7 +503,6 @@ final class SystemAudioRecorder {
             } else {
                 s.levelMeasurable = false
             }
-            return s.muted
         }
 
         var outgoing = buffer

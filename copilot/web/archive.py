@@ -2494,23 +2494,6 @@ class MeetingArchive:
                     diagnostics=mail_error,
                 )
                 mail_status = "sent" if sent and sent.get("id") else "failed"
-                only_me = {a.lower() for _, a in getaddresses([recipient])} == {self._google_sender(settings)}
-                if mail_status == "sent" and has_pdf and not only_me and self._gmail_bounced(sent.get("threadId")):
-                    # MEETONTRACK-225: Gmail accepts the send, then bounces a PDF its scanner
-                    # calls a virus (a false positive on a clean Chrome print). Another recipient
-                    # then gets nothing: send the links without the PDF. Mail to the account itself
-                    # is already in its mailbox with the Drive links, so it is left alone.
-                    print(f"memo {detail['meeting_id']}: Gmail bounced the PDF, resending without it", flush=True)
-                    note = ("Gmail не пропустил PDF во вложении (счел его опасным, это ложное срабатывание), "
-                            "поэтому письмо отправлено без вложения. "
-                            + ("PDF и HTML лежат в Google Drive по ссылкам ниже." if links_text
-                               else "Отчет открывается в MeetOnTrack на компьютере."))
-                    sent = self._gws_call(
-                        "gmail", "+send", "--to", recipient, "--subject", subject,
-                        "--body", body.replace("PDF приложен к письму.", note), timeout=180,
-                        diagnostics=mail_error,
-                    )
-                    mail_status = "sent" if sent and sent.get("id") else "failed"
                 if mail_status == "sent":
                     gmail_message_id = sent["id"]
                     mail_error.clear()
@@ -2520,6 +2503,38 @@ class MeetingArchive:
                     mail_status = "unknown"
             receipt({"mail_status": mail_status,
                      "gmail_message_id": gmail_message_id if mail_status == "sent" else None})
+            only_me = {a.lower() for _, a in getaddresses([recipient])} == {self._google_sender(settings)}
+            if mail_status == "sent" and not smtp and has_pdf and not only_me and self._gmail_bounced(sent.get("threadId")):
+                # MEETONTRACK-225: Gmail accepts the send, then bounces a PDF its scanner calls a virus
+                # (a false positive on a clean Chrome print), and another recipient gets nothing. The
+                # first send is already on disk as sent: a crash while checking never resends on its own.
+                # Mail to the account itself is already in its mailbox with the Drive links: left alone.
+                print(f"memo {detail['meeting_id']}: Gmail bounced the PDF, resending without it", flush=True)
+                extra: list[str] = []
+                if links_text:
+                    note = "PDF и HTML лежат в Google Drive по ссылкам ниже."
+                else:  # no Drive links: the report itself goes along, as one HTML file
+                    standalone = source / STANDALONE_REPORT
+                    if not standalone.is_file():
+                        self._write_standalone_html(source / "index.html", standalone)
+                    extra = ["--attach", str(standalone)]
+                    note = "Отчет приложен как HTML-файл, он открывается в любом браузере."
+                note = ("Gmail вернул письмо с PDF как недоставленное (обычно это ложное срабатывание "
+                        "антивируса), поэтому PDF не приложен. " + note)
+                receipt({"mail_status": None, "gmail_message_id": None}, before=True)
+                sent = self._gws_call(
+                    "gmail", "+send", "--to", recipient, "--subject", subject,
+                    "--body", body.replace("PDF приложен к письму.", note), *extra, timeout=180,
+                    diagnostics=mail_error,
+                )
+                mail_status = "sent" if sent and sent.get("id") else "failed"
+                gmail_message_id = sent["id"] if mail_status == "sent" else None
+                if mail_status == "sent":
+                    mail_error.clear()
+                else:
+                    mail_error.setdefault("reason", "pdf_bounced_resend_failed")
+                    mail_error.setdefault("provider", "gws")
+                receipt({"mail_status": mail_status, "gmail_message_id": gmail_message_id})
             if mail_status == "sent":
                 mail_to = recipient
                 if not smtp:  # after the receipt: a crash while relabelling must not look like an unknown send

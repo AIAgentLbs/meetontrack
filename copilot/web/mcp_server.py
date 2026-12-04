@@ -15,6 +15,15 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+
+# Loopback only: no proxy from the environment, no redirects elsewhere.
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+LOOPBACK = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
 PROTOCOL = "2025-06-18"
 DEFAULT_PORT = 43121
 HOME = Path(os.environ.get("USERPROFILE") or Path.home())
@@ -74,7 +83,7 @@ def api(path: str, payload=None, timeout: float = 30):
     request = urllib.request.Request(base_url() + path, data=data, method="POST" if data else "GET",
                                      headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with LOOPBACK.open(request, timeout=timeout) as response:
             return json.loads(response.read())
     except urllib.error.HTTPError as error:
         try:
