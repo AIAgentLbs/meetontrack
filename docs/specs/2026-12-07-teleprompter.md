@@ -1,9 +1,14 @@
-# Teleprompter mode: architecture (2026-12-07)
+# Teleprompter mode: architecture (2026-12-07, v2)
 
-Status: proposal, not started. Tracker: MEETONTRACK-234. Related: MEETONTRACK-195 (slow live hints), MEETONTRACK-150
-(review checklists per call type), MEETONTRACK-197 (who is on the call).
-Inputs: the owner's request, a map of the live-call code, a market scan (kept in
-the private website repository), and a brainstorm with Claude Fable 5.2.
+Status: proposal, not started. Tracker: MEETONTRACK-234. Related: MEETONTRACK-195
+(slow live hints), MEETONTRACK-150 (review checklists per call type),
+MEETONTRACK-197 (who is on the call). Inputs: the owner's request, a map of the
+live-call code, a market scan (kept in the private website repository), a
+brainstorm with Claude Fable 5.2, and latency measurements on the owner's Mac.
+
+v2 (owner, 2026-12-07): every phrase is **generated** live from the current call
+and the general context. v1's pre-compiled phrase bank with local selection is
+dropped.
 
 ## The request
 
@@ -13,198 +18,201 @@ more than talks. Phrases follow the call's priorities, what is being discussed,
 and whether the conversation is stuck, drifting, going well or somewhere
 unexpected. It also decides which context matters at the moment.
 
-## Why the current live hints cannot become this
+## Where the 160 s went (measured 2026-12-07)
 
-- One analysis task makes every live hint, at most every 90 s (15 s with a
-  pending question), with two planner calls (up to 30 s each) before the answer.
-  On a real call, replies to the other side's questions came 45-380 s late,
-  median about 160 s (MEETONTRACK-195).
-- Every AI call spawns a CLI process; nothing streams. The UI polls every 2.5 s,
-  the server re-reads the live file every second, live blocks end after about
-  2 s without a word. That is 3-5.5 s of plumbing before any model runs.
-- The memo has order but no priorities, no outcomes and no done-criteria.
-- The Call view already has the right slot (`#call-slot`, one "say this now"
-  line with a ranking in `call.js` `hintCandidates`/`pickHint`).
+197 live-analysis runs in the owner's Codex logs (gpt-6.2-sol, medium effort,
+priority tier):
+
+- The model is not the bottleneck: one analysis took 14 s median, 32 s p90,
+  with one tool call (a repository read) median.
+- Runs came every 1-5 minutes: the app starts the analysis at most every 90 s
+  (15 s only when the other side's line ends with "?"), one at a time, shared
+  with the user's own questions, after two planner calls that pick search words.
+- Every run resumes the same thread, so the input grows through the call: 43k
+  tokens at the start of a call, 263k at its end. Each later run re-reads the
+  whole call.
+
+Benchmarks on the same Mac, same model, low effort, a 13 KB prompt (goal,
+CRM and document excerpts, last exchange) asking for one phrase:
+
+| Path | Time to the phrase |
+|---|---|
+| `codex exec` per request (a new process) | 6.2-6.3 s, of which about 6 s is process start: a one-word answer takes as long |
+| `codex app-server`, warm thread, first request with the full context | first token 4.1 s, done 4.7 s |
+| `codex app-server`, same thread, next requests (only the new lines) | first token 1.1-1.2 s, done 1.5-1.7 s |
+
+So a generated phrase with full context in about 1.5 s is reachable with the
+owner's own provider and model, without a second model.
 
 ## Market
 
 Contact-center tools (Balto, Dialpad, Verint, Observe.AI) and sales tools
 (Avoma, Kaia, Trellus) mostly show cards written in advance and fired by
-keywords. Gong alerts live on behaviour (let the prospect talk), not wording. Literal phrases are rare. Interview copilots generate whole answers
-and draw complaints about lag and irrelevance. Nobody documents detecting a
-stuck, drifting or unexpected conversation; per-call goals and the user's own
-context live are almost absent. No vendor publishes latency. This is where
-MeetOnTrack can be different: per-call outcomes, the user's own documents, CRM
-and past calls, local by default.
+keywords. Gong alerts live on behaviour (let the prospect talk) and has a live
+tips beta for Zoom. Literal phrases are rare. Interview copilots generate whole
+answers and draw complaints about lag and irrelevance. Nobody documents
+detecting a stuck, drifting or unexpected conversation; per-call goals and the
+user's own context live are almost absent. The difference to build: generated
+phrases grounded in the call's goals, the user's documents, CRM and past calls,
+fast, local by default except the AI the user chose.
 
 ## Architecture
 
-### 1. Before the call: compile, do not improvise
+### 1. One warm AI session per call
 
-When the memo is bound (at the latest at call start), the chosen AI compiles:
+- At call start (memo bound, or the recording started) the server opens a
+  long-lived session with the chosen provider (Codex: `codex app-server`
+  thread; Claude Code: a persistent `stream-json` input session; Ollama:
+  HTTP with keep-alive) and sends the **context pack** as the first message.
+  This takes about 4-5 s and happens while greetings are exchanged.
+- Each teleprompter request then sends only what changed: new final transcript
+  lines since the last request, the state cues (below) and the trigger. The
+  provider's prompt cache keeps the pack and earlier lines; the phrase arrives
+  in about 1.5 s, streamed.
+- The session has no tools on this path (no repository reads, no web) and runs
+  at low reasoning effort. Its own worker: never queued behind the analysis or
+  the user's chat.
+- Double buffer: when the pack changes materially, or the thread passes a size
+  limit (for example 60k tokens), a fresh session is warmed in the background
+  with the updated pack and a summary of the call so far, then swapped in.
+- A provider without a long-lived mode falls back to one process per request;
+  the app measures the latency at call start and says so.
 
-- **Outcomes**: 3-5 per call, each `must` or `nice`, with a done-criterion and
-  a share of the time. This replaces "order is priority" in the memo.
-- **Phrase bank**: 60-120 short phrases in the call's language(s): 2-3 wordings
-  per open question, grounded answers to the 10-20 most likely questions and
-  objections (each with its source snippet), bridges back to each outcome,
-  summaries, next-step asks, clarifying questions for surprises. Wording follows
-  the user's own past transcripts.
-- **Can-offer list**: what the user may commit to (from the memo or a playbook).
-  Live phrases never promise anything outside it.
-- **Local index**: BM25 (plus local embeddings if the owner accepts them, see
-  Decisions) over the memo sources, CRM records of the attendees and past calls
-  with them. Built once, queried in under 100 ms.
+### 2. Context manager (the slow lane, in the background)
 
-Playbooks per call type (discovery, demo, follow-up; MEETONTRACK-150) give the
-outcome skeleton; users can add their own.
+Decides what context matters now and keeps the pack current:
 
-### 2. During the call: select first, generate only on a miss
+- **At call start**: the memo's goal, its questions and risks turned into 3-5
+  outcomes (`must`/`nice`, a done-criterion), what the user may commit to
+  (can-offer list), the attendees' CRM records and last contact, the most
+  relevant document excerpts, and the style of the user's own past calls.
+- **During the call** (every 60-90 s and on a new topic): the existing analysis
+  with its planners finds documents, mail and CRM facts for the topics now
+  discussed and for questions the other side raised; the new excerpts go into
+  the session as a context update (small) or into the next pack (large).
+- **Rolling call state**: outcomes covered and open, facts learned (numbers,
+  dates, names, commitments), objections heard, open threads. Kept by the
+  analysis and sent with each request in a few lines.
 
-- **Event bus instead of polling**: live segments (provisional and final) go
-  through an in-memory bus; the UI gets them and every teleprompter change over
-  Server-Sent Events.
-- **End-of-turn detector** on the system channel: 500-700 ms of silence after
-  their speech, separate from the 2 s block rule.
-- **Turn understanding**: each of their turns gets an act (question, objection,
-  pain, buying signal, stall, small talk) and a slot (price, timeline,
-  authority, competitor, security, ...) from a small local classifier
-  (prototypes over a bilingual lexicon, embeddings later). Final text only.
-- **Selection**: act + slot + the outcome tracker pick a bank phrase or a fact
-  card in under 100 ms, while they are still talking once the intent is stable
-  (about 6 s into their turn), so the user reads while listening.
-- **Generation fallback**: on a bank miss for a direct question or an
-  unexpected turn, one call to the chosen AI with the stable prefix (outcomes,
-  can-offer list) plus their last turn, about 200 words of state and the
-  retrieved snippets, streamed. Until it arrives the slot shows a banked
-  clarifying question ("Расскажите, что изменилось?").
-- **Slow lane** (the existing analysis, kept): plan updates, fact checks,
-  Google and local search with planners, re-compiling part of the bank when a
-  new topic appears. Never on the hot path.
+### 3. Triggers
 
-### 3. Conversation state and signals
+- End of their turn: 500-700 ms of silence on the system channel after their
+  speech (a detector separate from the 2 s block rule). Not only questions.
+- Speculative: once their turn has run about 6 s and the intent is stable, a
+  request on the partial text; refreshed at the end of the turn, shown only if
+  still valid. The user reads while listening.
+- A signal (below), and the user's hotkey ("what now", "I'm stuck").
+- Never while the user speaks; at most one unprompted phrase per 45 s (their
+  direct questions are exempt).
 
-Detection keys on plan progress and extracted slots, not on topic similarity
-of noisy ASR. Rules for all signals: final segments only, two or more
-independent kinds of evidence, hysteresis, a 5-minute cooldown per signal,
-tuned on replay to at most one false alarm per 30 minutes. A signal shows as a
-quiet chip; the phrase changes only at a turn boundary.
+### 4. What the model decides, and what code decides
 
-| Signal | Fires when | Shows |
-|---|---|---|
-| Stuck | no outcome progress and no new slot (number, date, name, commitment) for 4+ min, plus one of: the same objection twice, their last four turns under 12 words median, two silences over 4 s after the user spoke | a short summary and an open question, or a next-step ask |
-| Drift | 3+ min off every outcome, and less than 4 min left per open must-outcome; not in the first 3-5 min, not while they describe their pain | a bridge to the top open outcome |
-| Unexpected turn | bank miss, and a new entity or a contradiction of a memo assumption ("budget frozen", "we signed with X"); confirmed by one AI call | a clarifying question at once, then a re-planned phrase |
-| Opportunity | budget, timeline, decision-maker, quantified pain, "how would this work for us" (bilingual lexicon plus prototypes) | one deepening question, or the close on a buying signal |
-| Wrap-up | less than 5 min left in the calendar slot and no next step agreed | the next-step ask |
+The model writes the phrase and judges the conversation: each answer carries
+`state` (on track, stuck, drifting, unexpected turn, opportunity, wrap-up) and
+the outcome it serves. Code supplies cues it can measure exactly and the model
+cannot: talk share of the last 3 and 10 minutes, the user's current monologue
+length, silences, minutes left in the calendar slot, minutes since an outcome
+last moved. Code also filters: a `state` other than on track needs a matching
+cue (for example "stuck" needs no outcome progress for 4+ minutes), with a
+5-minute cooldown per state, so one noisy judgement does not flip the screen.
 
-### 4. Pacing: listen more than talk
+### 5. Output contract and grounding
 
-- Empty by default: nothing in the first 2 minutes, nothing while the user
-  speaks, nothing while outcomes progress and the user's talk share is under 40%.
-- At most one unprompted phrase per 45 s and on no more than about 30% of the
-  user's turns; their direct questions are exempt.
+`{move: ask|answer|bridge|redirect|summarize|close|pause, say (<= 15 words),
+cue (<= 5 words), why (<= 6 words), state, outcome, source, show: true|false}`.
+`show: false` is the right answer most of the time ("listen"). A deterministic
+check requires every number, price and date in `say` to appear in the pack, the
+transcript or a cited excerpt; otherwise the phrase becomes "Уточню и пришлю
+письменно". Commitments come only from the can-offer list. The prompt asks for
+one question at a time (the benchmark phrases bundled three).
+
+### 6. Pacing: listen more than talk
+
+- Empty by default: nothing while the user speaks, nothing while outcomes
+  progress and the user's talk share is under 40%.
 - Monologue guard: after 45 s of the user talking, or over 60% talk share in
   3 minutes, only "Пауза. Вопрос."
-- At most 12 words, one clause, spoken register, 2-3 key words in bold. Answers
-  are fact cards ("3 недели · пилот · 2 инженера"), not sentences.
-- A phrase stays until the user's next turn ends, 40 s at most; it fades, is
-  never replaced within 3 s of appearing, and the slot goes blank on any
-  pipeline failure so a stale phrase never shows.
-- Display modes: **Prompter** (the literal phrase) and **Navigator** (the
-  current outcome plus a 3-5 word cue, the phrase on a hotkey). Hotkeys: what
-  now, dismiss, I'm stuck.
+- One clause, spoken register, 2-3 key words in bold. A phrase stays until the
+  user's next turn ends, 40 s at most; never replaced within 3 s of appearing;
+  the slot goes blank on any failure so a stale phrase never shows.
+- Modes: **Prompter** (the phrase, default as asked) and **Navigator** (the
+  outcome and a 3-5 word cue; the phrase on a hotkey).
 
-### 5. Surfaces
+### 7. Transport to the screen
 
-- First: the existing `#call-slot`, larger, with the "why" chip.
-- Then: a separate floating window on the Mac (always on top, directly under
-  the camera, one line, no animation), excluded from screen sharing so it never
-  shows when the user shares the screen. Windows later.
+An in-memory event bus and Server-Sent Events for the Call view instead of the
+2.5 s poll, so a streamed phrase appears word by word. First surface: the
+existing `#call-slot` (larger, with the "why" chip). Then a floating window on
+the Mac under the camera, excluded from screen sharing.
 
-### 6. Output contract
-
-`{move: ask|answer|bridge|redirect|summarize|close|pause, say (<= 12 words),
-cue (<= 5 words), why (<= 6 words), outcome, signal, source, ttl_s}`.
-A deterministic check requires every number, price and date in `say` to appear
-in its `source` snippet; otherwise the phrase becomes "Уточню и пришлю
-письменно". Commitments come only from the can-offer list.
-
-### 7. Latency budget (estimates until the replay harness measures them)
+### 8. Latency budget
 
 | Step | Time |
 |---|---|
 | End-of-turn detection | 0.5-0.7 s |
-| ASR finalising the last words | 0.2-1 s |
-| State, classification, retrieval | 20-80 ms |
-| UI push over SSE | < 50 ms |
-| Bank hit, total | 0.7-1.2 s after they stop, or shown during their turn |
-| Generated via API with prompt cache, streamed | 1.5-3 s (p95 about 3 s+) |
-| Generated via a warm CLI session | 3-6 s |
-| Generated with a CLI process per call | 5-15 s: not usable |
+| Final ASR of the last words | 0.2-1 s |
+| Request with the new lines to the warm session | first token about 1.1 s, phrase about 1.5 s (measured, Codex) |
+| Push to the screen | < 0.1 s |
+| **End of their turn to the phrase** | **about 2.5-3.5 s**; with the speculative request, often at the end of their turn |
 
-### 8. Learning
+Against today: 45-380 s, median about 160 s.
 
-- Used, paraphrased or ignored: the user's next microphone turn is compared
-  with the phrase.
-- After the call the report shows prompts shown and used, and the talk ratio.
-- Reviewed calls (the call-review base) and the owner's corrections improve the
-  playbooks and the bank wording.
+### 9. Learning
+
+Used, paraphrased or ignored (the user's next turn compared with the phrase);
+after the call the report shows prompts shown and used and the talk ratio;
+reviewed calls and the owner's corrections improve the prompts and playbooks
+per call type (MEETONTRACK-150).
 
 ## Privacy
 
-The bank path is local: the transcript stays on the device. The generation
-fallback sends one of their turns plus about 200 words of state and the
-retrieved snippets to the chosen AI, not a continuous tail. A per-call "local
-only" switch turns generation off; an indicator shows when a cloud call ran.
+During the call the chosen AI receives the context pack once, then each new
+transcript line as it is said. This is more than today (excerpts every few
+minutes). The Call view shows that the teleprompter is on; a per-call switch
+turns it off. Audio never leaves the device unless a cloud speech engine is
+chosen.
 
 ## Decisions for the owner
 
-1. **Provider rule.** Keep "one AI choice for every task": the chosen AI
-   compiles before the call and handles the rare fallback over its fastest
-   transport. The app measures its p50 at call start; above 3 s, answers stay
-   fact cards. No "fast model" exception unless generated answers under 2 s on
-   a CLI provider are required.
-2. **Local embeddings** on the hot path: treat the embedding model like the
-   speech model (infrastructure, chosen in settings), or stay with BM25 and a
-   lexicon only.
-3. **Default mode**: Prompter (literal phrase, as asked) or Navigator (cue,
-   phrase on hotkey, less reading off the screen).
+1. **Reasoning effort for live tasks.** The provider and model stay the user's
+   one choice. The teleprompter runs at low effort (the measurement above);
+   medium adds about 2-3 s. Accept "live tasks use low effort of the chosen
+   model", or make it a setting.
+2. **Default mode**: Prompter (as asked) with Navigator as a switch.
+3. **Codex app-server is marked experimental** in codex 0.172. Accept it as the
+   Codex transport (falls back to one process per request if it breaks).
 
 ## First slice (1-2 weeks)
 
-1. Event bus and SSE for the Call view.
-2. Pre-call compile of outcomes, bank and can-offer list for one call type.
-3. Their direct question -> bank or local index -> fact card in `#call-slot`
-   (replaces the slow reply path of MEETONTRACK-195 part 3).
-4. When their turn ran over 20 s and nothing is pending: the next open
-   outcome's question.
-5. The "what now" hotkey.
-6. Replay harness and a latency log.
+1. Warm session adapter for Codex (`app-server`), with the per-request
+   fallback; latency logged per request.
+2. Context pack at call start from the memo, CRM and attendees; outcomes and
+   can-offer list from the memo.
+3. End-of-turn detector on the system channel; request with the new lines;
+   streamed phrase in `#call-slot` over SSE; pacing and grounding rules.
+4. Their direct questions answered first (replaces the slow reply path of
+   MEETONTRACK-195 part 3).
+5. Replay harness: recorded calls fed with their original timing, every
+   phrase and latency logged, for the owner to mark useful or not.
 
-Not in the slice: signals, the floating window, the learning loop.
+Then: states and cues, the floating window, Claude Code and Ollama warm
+adapters, the learning loop.
 
 ## Evaluation
 
-- **Replay harness**: stored live segments with their original timestamps
-  through the pipeline at 1x and 10x; every trigger, signal, phrase and latency
-  logged.
-- **Labels**: the owner marks "wanted a prompt here" and signal moments on 5-10
-  recorded calls.
-- **Metrics**: useful-prompt precision >= 60% on blind review, recall of the
-  labelled moments, false alarms per 30 min per signal, prompts per 10 min
-  (<= 4), latency p50 and p95, bank hit rate, grounding (every number matches
-  its source), and similarity between the phrase and what the user actually
-  said within 60 s on good calls. An AI judge records its model beside each
-  verdict.
+Replay of 5-10 recorded calls; the owner marks "wanted a prompt here" and
+judges each phrase. Metrics: useful-phrase share >= 60%, recall of marked
+moments, prompts per 10 minutes (<= 4), latency p50 and p95 from the end of
+their turn, grounding (every number matches a source), false state alarms per
+30 minutes. An AI judge records its model beside each verdict.
 
 ## Risks
 
 - Invented facts, prices and promises: the grounding check and the can-offer
-  list above.
-- The other side notices reading: gaze shifts and delayed answers; the pacing
-  rules, the camera placement and Navigator mode are the mitigation.
-- Over-reliance: frequency caps, the post-call prompt summary, a blank slot on
-  failure.
-- RU/EN code-switching ASR errors: names from the CRM as vocabulary hints;
-  never trigger on provisional text.
+  list.
+- The other side notices reading: pacing, camera placement, Navigator mode.
+- Over-reliance: frequency caps, the post-call summary, a blank slot on failure.
+- `codex app-server` is experimental; the per-request fallback keeps it working
+  at about 6 s.
+- RU/EN code-switching ASR errors: CRM names as vocabulary hints; requests only
+  on final text, except the speculative one, which is re-checked.
