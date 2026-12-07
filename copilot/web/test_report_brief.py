@@ -70,6 +70,13 @@ class ReportBriefTests(unittest.TestCase):
         self.assertEqual(people, [])
         self.assertEqual(main, "Не определен по записи")
 
+    def test_calendar_invitees_are_listed_as_invited(self):
+        people, main = MeetingArchive._front_participants({
+            "remote_attendees": ["Ana Silva", "ana@example.com"], "transcript": [],
+        })
+        self.assertEqual([(p["name"], p["seen"]) for p in people], [("Ana Silva", {"приглашение в календаре"})])
+        self.assertEqual(main, "Не определен по записи")
+
     def test_audio_loss_preserves_roster_but_does_not_claim_main_speaker(self):
         people, main = MeetingArchive._front_participants({
             "capture_warnings": [{"reason": "system-audio-lost"}],

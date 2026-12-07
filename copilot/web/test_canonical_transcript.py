@@ -43,6 +43,30 @@ class CanonicalTranscriptTests(unittest.TestCase):
             self.assertEqual([s.get("speaker") for s in segments], [None, "Alice Example", None])
             self.assertEqual(segments[1]["speaker_confidence"], "recorder-naming")
 
+    def test_one_invited_person_names_the_one_far_voice(self):
+        from canonical_transcript import canonical_segments
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            started = "2026-10-16T09:00:00Z"
+            (root / "meta.json").write_text(json.dumps({"started": started}))
+
+            def final(far, invited):
+                (root / "transcript.json").write_text(json.dumps({"engine": "parakeet", "segments": [
+                    {"speaker": "me", "start_ms": 0, "end_ms": 1000, "text": "Hello"},
+                    *({"speaker": label, "start_ms": 2000 + i, "end_ms": 3000 + i, "text": "Hi"}
+                      for i, label in enumerate(far))]}))
+                return [s.get("speaker") for s in canonical_segments({
+                    "status": "finished", "started_at": started, "recording_dir": directory,
+                    "segments": [], "remote_attendees": invited})]
+
+            self.assertEqual(final(["them", "them"], ["Alice Example"]), [None, "Alice Example", "Alice Example"])
+            self.assertEqual(final(["them A", "them B"], ["Alice Example"]), [None, None, None])
+            self.assertEqual(final(["them"], ["Alice Example", "Bob Example"]), [None, None])
+            self.assertEqual(final(["them"], ["alice@example.com"]), [None, None])
+            (root / "speakers.json").write_text(json.dumps({"speakers": {
+                "them": {"name": "Carol Example", "source": "manual"}}}))
+            self.assertEqual(final(["them"], ["Alice Example"]), [None, "Carol Example"])
+
     def test_per_track_final_keeps_unambiguous_live_remote_voices(self):
         from canonical_transcript import canonical_segments
         with tempfile.TemporaryDirectory() as directory:
@@ -140,3 +164,28 @@ class CanonicalTranscriptTests(unittest.TestCase):
                         bridge = server.TranscriptState(live)
                         bridge.refresh()
                         self.assertEqual([s["text"] for s in bridge.snapshot()["segments"]], ["Live speech"])
+
+
+class InviteLookupTests(unittest.TestCase):
+    """The live call takes its invitees from the calendar when the recorder sent none (MEETONTRACK-197)."""
+
+    def test_invitees_fill_the_current_call_and_a_failed_read_is_retried(self):
+        from calendar_meetings import CalendarUnavailable
+
+        class Calendar:
+            answer = ["Alice Example"]
+
+            def attendees_at(self, started_at, link):
+                if self.answer is None:
+                    raise CalendarUnavailable()
+                return self.answer
+
+        state = server.TranscriptState()
+        state.meeting_id = "call-1"
+        state._invited["call-1"] = []
+        with patch.object(server.PLANS, "calendar", Calendar()) as calendar:
+            state._invite("call-1", "2026-10-16T09:00:00Z", "")
+            self.assertEqual(state.remote_attendees, ["Alice Example"])
+            calendar.answer = None
+            state._invite("call-2", "2026-10-16T09:00:00Z", "")
+            self.assertNotIn("call-2", state._invited)

@@ -127,6 +127,34 @@ class CalendarMeetings:
             raise answer["error"]
         return answer.get("payload")
 
+    def attendees_at(self, started_at: str, link: str = "") -> list[str]:
+        """The other invitees of the calendar call this recording belongs to (MEETONTRACK-197).
+
+        The event with the same call link, else the only call running at the start
+        (from 15 min before it). Names, or the e-mail when the invite has no name;
+        never you or a room. Raises CalendarUnavailable like for_day.
+        """
+        try:
+            started = datetime.fromisoformat(str(started_at).replace("Z", "+00:00"))
+        except ValueError:
+            return []
+        if started.tzinfo is None:
+            return []
+        running = []
+        for event in self.for_day(started.astimezone().date()):
+            try:
+                if datetime.fromisoformat(event["start"]) - timedelta(minutes=15) <= started <= datetime.fromisoformat(event["end"]):
+                    running.append(event)
+            except (KeyError, TypeError, ValueError):
+                continue
+        link = str(link or "").rstrip("/")
+        same = [event for event in running if link and str(event.get("link") or "").rstrip("/") == link]
+        event = same[0] if same else running[0] if len(running) == 1 else None
+        if event is None:
+            return []
+        return [person.get("name") or person.get("email") for person in event.get("attendees") or []
+                if not person.get("self") and not person.get("resource") and (person.get("name") or person.get("email"))]
+
     def for_day(self, day: date) -> list[dict]:
         if self.enabled is not None and not self.enabled():
             return []

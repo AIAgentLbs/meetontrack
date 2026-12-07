@@ -65,8 +65,21 @@ def _recorder_names(root):
         name = str(entry.get("name") or "").strip()
         if name and len(name) <= 80 and (entry.get("source") == "manual" or
                                          (entry.get("source") == "model" and entry.get("confidence") == "high")):
-            names[label] = name
+            names[label] = (name, "recorder-naming")
     return names
+
+
+def _invited_name(payload, segments):
+    """One other person on the calendar invite and one far-end voice: name that voice (MEETONTRACK-197).
+
+    The person can still be someone else who joined instead; the report shows where
+    the name came from, and a name the recorder gives wins.
+    """
+    invited = [str(name).strip() for name in payload.get("remote_attendees") or [] if str(name).strip()]
+    far = {str(item.get("speaker")) for item in segments if str(item.get("speaker", "")).startswith("them")}
+    if len(invited) != 1 or "@" in invited[0] or len(invited[0]) > 80 or len(far) != 1:
+        return {}
+    return {far.pop(): (invited[0], "calendar-one-on-one")}
 
 
 def canonical_segments(payload):
@@ -88,7 +101,7 @@ def canonical_segments(payload):
             return None
         segments = []
         voices = {}
-        names = _recorder_names(root)
+        names = _recorder_names(root) or _invited_name(payload, final["segments"])
         for item in final["segments"]:
             speaker = item["speaker"]
             if not re.fullmatch(r"(?:me|them)(?: [A-Z]+)?", speaker):
@@ -112,8 +125,7 @@ def canonical_segments(payload):
                 segment["voice_id"] = voices[speaker]
                 segment["speaker_confidence"] = "acoustic-diarization"
             if speaker in names:
-                segment["speaker"] = names[speaker]
-                segment["speaker_confidence"] = "recorder-naming"
+                segment["speaker"], segment["speaker_confidence"] = names[speaker]
             segments.append(segment)
         if segments:
             _retain_live_voices(segments, payload.get("segments", []))

@@ -420,6 +420,8 @@ class MeetingArchive:
             version += f":{(Path(directory) / 'speakers.json').stat().st_mtime_ns}"
         except OSError:
             pass
+        if snapshot.get("remote_attendees"):  # the calendar answers during the call, rarely after it
+            version += f":{len(snapshot['remote_attendees'])}"
         if snapshot.get("final_transcript") == version:
             return False
         if snapshot.get("explicit_boundary"):
@@ -2769,6 +2771,12 @@ class MeetingArchive:
                 if fact_text and source_url.startswith(("https://", "http://")):
                     entry["about"] = {"text": fact_text, "url": source_url}
                     break
+
+        # Invited is not attested: the reason says so (MEETONTRACK-197).
+        for name in detail.get("remote_attendees") or []:
+            name = str(name or "").strip()
+            if "@" not in name and len(name) <= 80 and cls._known_speaker(name):
+                person(name)["seen"].add("приглашение в календаре")
 
         for item in detail.get("transcript", []):
             name = str(item.get("speaker") or "").strip()

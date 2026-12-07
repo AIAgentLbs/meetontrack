@@ -37,7 +37,7 @@ from skip_recording import SkipRecording
 from analysis_rebuild import WINDOW as ANALYSIS_WINDOW, AnalysisRebuilds, chunk_key, transcript_chunks, transcript_signature
 from canonical_transcript import canonical_segments
 from meeting_boundaries import MeetingBoundaries, BoundaryConflict, BoundaryUnavailable
-from calendar_meetings import CalendarMeetings
+from calendar_meetings import CalendarMeetings, CalendarUnavailable
 from google_context import GoogleContext
 import twenty_crm
 from call_plan import CallPlans
@@ -1266,12 +1266,25 @@ class TranscriptState:
         self.mentions_fingerprint = ""
         self.capture_warnings: list[dict] = []
         self.remote_attendees: list[str] = []
+        self._invited: dict[str, list[str]] = {}  # meeting id -> calendar invitees, looked up once
         self.meeting_link = ""
         self.recording_dir = ""
         self.recognition_progress_at = ""
         self.status_reason = ""
         self._input_signature = None
         self.revision = 0
+
+    def _invite(self, meeting_id: str, started_at: str, link: str) -> None:
+        try:
+            invited = PLANS.calendar.attendees_at(started_at, link) if PLANS.calendar else []
+        except CalendarUnavailable:
+            with self.lock:
+                self._invited.pop(meeting_id, None)  # a later update tries again
+            return
+        with self.lock:
+            self._invited[meeting_id] = invited
+            if self.meeting_id == meeting_id and not self.remote_attendees:
+                self.remote_attendees = list(invited)
 
     def physical_snapshot(self) -> dict:
         with self.lock:
@@ -1421,6 +1434,11 @@ class TranscriptState:
                 self.capture_warnings = list(payload.get("capture_warnings") or [])
                 attendees = payload.get("remote_attendees")
                 self.remote_attendees = [name for name in attendees if isinstance(name, str)] if isinstance(attendees, list) else []
+                # The recorder rarely links its calendar event: ask the Google calendar once per call (MEETONTRACK-197).
+                self.remote_attendees = self.remote_attendees or self._invited.get(meeting_id, [])
+                look_up = not self.remote_attendees and meeting_id not in self._invited and bool(self.started_at or payload.get("started_at"))
+                if look_up:
+                    self._invited[meeting_id] = []
                 self.meeting_link = str(payload.get("meeting_link") or "")
                 self.status = status
                 self.started_at = str(payload.get("started_at") or "")
@@ -1432,6 +1450,8 @@ class TranscriptState:
                 self.error = ""
                 self.revision += 1
                 self._input_signature = (input_signature[0], signature(RECOVERED_TRANSCRIPTS_ROOT / f"{meeting_id}.json"), read_final_signature)
+            if look_up:
+                threading.Thread(target=self._invite, args=(meeting_id, self.started_at, self.meeting_link), daemon=True).start()
             mention_text = "\n".join(item["text"] for item in segments)
             mention_fingerprint = hashlib.sha256(
                 f"{meeting_id}\n{mention_text}".encode("utf-8")

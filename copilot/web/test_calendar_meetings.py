@@ -270,3 +270,24 @@ class NamedProfileCalendarTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AttendeesAtTests(unittest.TestCase):
+    """The call a recording belongs to gives its other invitees (MEETONTRACK-197)."""
+
+    def test_running_call_by_link_else_the_only_one(self):
+        people = [{"name": "Owner", "email": "o@example.com", "self": True, "resource": False},
+                  {"name": "", "email": "room@example.com", "self": False, "resource": True},
+                  {"name": "Alice Example", "email": "a@example.com", "self": False, "resource": False},
+                  {"name": "", "email": "bob@example.com", "self": False, "resource": False}]
+        events = [{"start": "2026-10-16T09:00:00+00:00", "end": "2026-10-16T10:00:00+00:00",
+                   "link": "https://meet.google.com/abc-defg-hij", "attendees": people},
+                  {"start": "2026-10-16T09:30:00+00:00", "end": "2026-10-16T10:30:00+00:00",
+                   "link": "https://zoom.us/j/1", "attendees": [people[3]]}]
+        calendar = CalendarMeetings()
+        with mock.patch.object(calendar, "for_day", return_value=events):
+            self.assertEqual(calendar.attendees_at("2026-10-16T08:50:00Z"), ["Alice Example", "bob@example.com"])
+            self.assertEqual(calendar.attendees_at("2026-10-16T09:40:00Z"), [])  # two calls, no link
+            self.assertEqual(calendar.attendees_at("2026-10-16T09:40:00Z", "https://zoom.us/j/1/"), ["bob@example.com"])
+            self.assertEqual(calendar.attendees_at("2026-10-16T11:00:00Z"), [])
+            self.assertEqual(calendar.attendees_at("not a time"), [])
