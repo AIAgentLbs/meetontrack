@@ -10,12 +10,17 @@ summary goes to stderr. The owner marks the answers useful or not (spec: Evaluat
 """
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
 
-import server
+from ai_providers import AIService
 from teleprompter import Teleprompter, _seconds
+
+# The app's own AI choice; importing the server would open the person's archive and plans.
+AI = AIService(Path.home() / ".config/meeting-copilot/config.json",
+               os.environ | ({"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"} if os.name != "nt" else {}))
 
 
 def main() -> None:
@@ -32,7 +37,7 @@ def main() -> None:
         raise SystemExit("no timed segments")
     context = Path(args.context).read_text(encoding="utf-8") if args.context else ""
     clock = [_seconds(segments[0]["timestamp"])]
-    prompter = Teleprompter(server.AI, lambda _: context, clock=lambda: clock[0],
+    prompter = Teleprompter(AI, lambda _: context, clock=lambda: clock[0],
                             log=lambda message: print(message, file=sys.stderr))
     prompter.history_limit = len(segments)
     for index, segment in enumerate(segments):
