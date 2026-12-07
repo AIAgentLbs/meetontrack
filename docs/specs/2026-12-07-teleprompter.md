@@ -172,15 +172,13 @@ minutes). The Call view shows that the teleprompter is on; a per-call switch
 turns it off. Audio never leaves the device unless a cloud speech engine is
 chosen.
 
-## Decisions for the owner
+## Owner decisions (2026-12-08)
 
-1. **Reasoning effort for live tasks.** The provider and model stay the user's
-   one choice. The teleprompter runs at low effort (the measurement above);
-   medium adds about 2-3 s. Accept "live tasks use low effort of the chosen
-   model", or make it a setting.
-2. **Default mode**: Prompter (as asked) with Navigator as a switch.
-3. **Codex app-server is marked experimental** in codex 0.172. Accept it as the
-   Codex transport (falls back to one process per request if it breaks).
+1. Live tasks run at low reasoning effort of the chosen model, as a setting in
+   the app (`ai.live_effort`, default low; the user can raise it).
+2. Default mode: Prompter (the phrase); Navigator is a switch.
+3. Codex runs through the long-lived `app-server`, with the per-request
+   fallback when it fails.
 
 ## First slice (1-2 weeks)
 
