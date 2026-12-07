@@ -3,7 +3,7 @@
 # stdlib-only copilot/web/mcp_server.py, zipped. Prints the SHA-256 that mcp/server.json must carry.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-out="${1:-$root/dist/meetontrack.mcpb}"
+out="$(realpath -m "${1:-$root/dist/meetontrack.mcpb}")"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/server" "$(dirname "$out")"
 cp "$root/mcp/manifest.json" "$tmp/"
