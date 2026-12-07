@@ -30,18 +30,22 @@ def main() -> None:
     parser.add_argument("--speed", type=float, default=0)
     args = parser.parse_args()
     data = json.loads(Path(args.transcript).read_text(encoding="utf-8"))
+    # A final line exists only once it has been said: released at its end, its start when no end is known.
+    done = lambda item: _seconds(item.get("end_timestamp")) or _seconds(item["timestamp"])
     segments = sorted((item for item in data.get("segments") or []
-                       if str(item.get("text") or "").strip() and _seconds(item.get("timestamp")) is not None),
-                      key=lambda item: _seconds(item["timestamp"]))
+                       if str(item.get("text") or "").strip() and _seconds(item.get("timestamp")) is not None), key=done)
+    estimated = sum(not _seconds(item.get("end_timestamp")) for item in segments)
+    if estimated:
+        print(f"{estimated} of {len(segments)} lines have no end time: released at their start", file=sys.stderr)
     if not segments:
         raise SystemExit("no timed segments")
     context = Path(args.context).read_text(encoding="utf-8") if args.context else ""
-    clock = [_seconds(segments[0]["timestamp"])]
+    clock = [done(segments[0])]
     prompter = Teleprompter(AI, lambda _: context, clock=lambda: clock[0],
                             log=lambda message: print(message, file=sys.stderr))
     prompter.history_limit = len(segments)
     for index, segment in enumerate(segments):
-        at = _seconds(segment["timestamp"])
+        at = done(segment)
         if args.speed:
             time.sleep(max(0.0, at - clock[0]) / args.speed)
         clock[0] = at

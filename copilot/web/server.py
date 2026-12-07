@@ -3739,7 +3739,9 @@ class Handler(BaseHTTPRequestHandler):
                 meeting_id = payload.get("meeting_id")
                 if not isinstance(meeting_id, str) or not 0 < len(meeting_id) <= 1024:
                     raise ValueError("bad_meeting_id")
-                TELEPROMPTER.set_enabled(meeting_id, bool(payload.get("enabled")))
+                if not isinstance(payload.get("enabled"), bool):
+                    raise ValueError("enabled must be true or false")
+                TELEPROMPTER.set_enabled(meeting_id, payload["enabled"])
                 self._json({"ok": True, "teleprompter": TELEPROMPTER.snapshot(meeting_id)})
             elif path == "/api/ai/sign-in":
                 # Starts the provider's own sign-in (browser, or a terminal for Antigravity) and returns.

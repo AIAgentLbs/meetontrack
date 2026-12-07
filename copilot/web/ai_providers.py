@@ -185,8 +185,8 @@ def _invoke(argv, prompt, env, timeout, cwd):
 
 class _Lines:
     """A child process spoken to in JSON lines, with one absolute deadline and bounded reads."""
-    def __init__(self, argv, env=None, cwd=None, timeout=None):
-        self.timeout = DISCOVERY_TIMEOUT if timeout is None else timeout
+    def __init__(self, argv, env=None, cwd=None, timeout=None, limit=OUTPUT_LIMIT):
+        self.timeout, self.limit = DISCOVERY_TIMEOUT if timeout is None else timeout, limit
         self.deadline = time.monotonic() + self.timeout
         self.proc = subprocess.Popen([str(part) for part in argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, text=True, env=env, cwd=cwd)
@@ -195,7 +195,7 @@ class _Lines:
 
     def _pump(self):
         total = 0
-        while total < OUTPUT_LIMIT:
+        while total < self.limit:
             line = self.proc.stdout.readline(LINE_LIMIT)  # an oversized line arrives in pieces that fail to parse
             if not line:
                 break
@@ -242,8 +242,21 @@ class _CodexLive:
     def __init__(self, choice, rules, *, executable, env, timeout=60):
         workdir = _workdir()
         self.choice, self.ids = choice, itertools.count(1)
-        self.session = _Lines([os.path.realpath(executable), *CODEX_ISOLATION, "app-server"], env=env, cwd=workdir,
-                              timeout=timeout)
+        argv = [os.path.realpath(executable), *CODEX_ISOLATION]
+        # app-server has no --ignore-user-config: the person's own MCP servers are read, then each is
+        # turned off by name (`-c mcp_servers={}` does not remove them; checked with codex 0.174).
+        self.session = _Lines([*argv, "app-server"], env=env, cwd=workdir, timeout=timeout)
+        try:
+            self._request("initialize", {"clientInfo": {"name": "meetontrack", "version": "0"}})
+            servers = (self._request("config/read", {}).get("config") or {}).get("mcp_servers") or {}
+        finally:
+            self.session.close()
+        if any(not re.fullmatch(r"[A-Za-z0-9_-]+", name) for name in servers):
+            raise RuntimeError("an MCP server name cannot be turned off for the live session")
+        for name in servers:
+            argv += ["-c", f"mcp_servers.{name}.enabled=false"]
+        self.ids = itertools.count(1)
+        self.session = _Lines([*argv, "app-server"], env=env, cwd=workdir, timeout=timeout, limit=float("inf"))
         try:
             self._request("initialize", {"clientInfo": {"name": "meetontrack", "version": "0"}})
             self.session.send({"method": "initialized"})

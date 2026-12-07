@@ -1223,7 +1223,8 @@ for line in sys.stdin:
     log.write(line); log.flush()
     method, mid = msg.get("method"), msg.get("id")
     if mid is None: continue
-    result = {"thread": {"id": "th1"}} if method == "thread/start" else {}
+    result = ({"thread": {"id": "th1"}} if method == "thread/start" else
+              {"config": {"mcp_servers": {"crm-tool": {"command": "x"}}}} if method == "config/read" else {})
     print(json.dumps({"id": mid, "result": result}), flush=True)
     if method == "turn/start":
         text = msg["params"]["input"][0]["text"]
@@ -1249,10 +1250,13 @@ class LiveSessionTests(unittest.TestCase):
                     live.ask("fail", timeout=5)
             finally:
                 live.close()
-            lines = (Path(tmp) / "codex.py.log").read_text().splitlines()
-            self.assertIn("shell_tool", json.loads(lines[0]))
-            self.assertEqual(json.loads(lines[0])[-1], "app-server")
-            sent = [json.loads(line) for line in lines[1:]]
+            lines = [json.loads(line) for line in (Path(tmp) / "codex.py.log").read_text().splitlines()]
+            starts = [line for line in lines if isinstance(line, list)]
+            self.assertEqual(len(starts), 2)  # one to read the config, the live one with its MCP servers off
+            self.assertIn("shell_tool", starts[1])
+            self.assertEqual(starts[1][-1], "app-server")
+            self.assertIn("mcp_servers.crm-tool.enabled=false", starts[1])
+            sent = [line for line in lines if isinstance(line, dict)]
             start = next(m["params"] for m in sent if m.get("method") == "thread/start")
             self.assertEqual((start["model"], start["serviceTier"], start["sandbox"], start["developerInstructions"],
                               start["ephemeral"]), ("fixture-a", "tier-x", "read-only", "RULES", True))

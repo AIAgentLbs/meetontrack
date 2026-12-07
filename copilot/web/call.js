@@ -301,6 +301,10 @@ function callSlot(state, current, now, stopped = null) {
     return { type: "answer", key: callHintKey(current), label: t("call.answer"), at: current.at, asks: callAsks(current.speaker), asked: current.question,
       text: current.text, full: current.full, source: current.source, detail: current.detail };
   }
+  // The teleprompter phrase answers their newest line, a heard question included: it is not "waiting".
+  if (current?.kind === "prompt") {
+    return { type: "hint", key: callHintKey(current), label: current.label, at: current.at, text: current.text, full: current.full, source: current.source, detail: current.detail };
+  }
   const heard = state?.heard_question;
   if (heard?.text) {
     const speaker = String(heard.speaker || "").trim();
