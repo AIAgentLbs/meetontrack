@@ -1,6 +1,6 @@
 # Teleprompter mode: architecture (2026-12-07, v2)
 
-Status: proposal, not started. Tracker: MEETONTRACK-234. Related: MEETONTRACK-195
+Status: first slice in main 2026-12-08, not released. Tracker: MEETONTRACK-234. Related: MEETONTRACK-195
 (slow live hints), MEETONTRACK-150 (review checklists per call type),
 MEETONTRACK-197 (who is on the call). Inputs: the owner's request, a map of the
 live-call code, a market scan (kept in the private website repository), a
