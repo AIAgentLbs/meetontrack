@@ -82,6 +82,10 @@ function callParts(raw, item) {
 
 function hintCandidates(state) {
   const hints = [];
+  // The teleprompter's phrase to say now (MEETONTRACK-234): first after the answer to the person's own question.
+  const prompt = state?.teleprompter?.phrase;
+  if (prompt?.say) hints.push({ kind: "prompt", tier: 0.5, at: prompt.at * 1000, label: t("call.prompt"), question: "",
+    text: String(prompt.say), source: String(prompt.why || ""), detail: [] });
   const messages = state?.copilot?.messages || [];
   const own = messages.findLastIndex((message, index) => message.role === "assistant" && messages[index - 1]?.role === "user");
   if (own > 0) {
@@ -146,11 +150,13 @@ function hintCandidates(state) {
 function pickHint(state, now) {
   const hints = hintCandidates(state);
   const events = hints.filter(hint => hint.kind !== "memo" && hint.at !== null).sort((a, b) => b.at - a.at);
-  const fresh = events.filter(hint => now - hint.at <= (hint.kind === "own" ? OWN_FRESH_MS : HINT_FRESH_MS));
+  // The server keeps the teleprompter phrase only while it is current; it is not analysis either.
+  const own = hint => hint.kind === "own" || hint.kind === "prompt";
+  const fresh = events.filter(hint => now - hint.at <= (own(hint) ? OWN_FRESH_MS : HINT_FRESH_MS));
   // The slot picks among the latest analysis only, so the current hint is never older than what Earlier lists (L2).
   // The answer to the person's own question is not analysis: it keeps its own freshness (P5).
-  const analysis = fresh.filter(hint => hint.kind !== "own");
-  const latest = fresh.filter(hint => hint.kind === "own" || analysis[0].at - hint.at <= CALL_ANALYSIS_MS);
+  const analysis = fresh.filter(hint => !own(hint));
+  const latest = fresh.filter(hint => own(hint) || analysis[0].at - hint.at <= CALL_ANALYSIS_MS);
   const event = latest.sort((a, b) => a.tier - b.tier)[0];
   const memo = hints.find(hint => hint.kind === "memo");
   // The memo question stands as of the latest analysis that found nothing newer: never older than Earlier either.
@@ -443,6 +449,13 @@ function renderCall(state) {
   callPart("call-note", note, note => note.check
     ? [`${note.text} `, callButton("ql", t("call.check_ai"), () => $("getting-started-open").click())]
     : [note.text, ...(note.kept ? [note.text ? " " : "", callButton("ql", t("call.return_question"), callReturnKept)] : [])]);
+  // The teleprompter sends each line to the AI while recording: say so, with the per-call switch (MEETONTRACK-234).
+  const prompter = state?.teleprompter, recording = state?.transcript?.status === "recording";
+  callPart("call-prompter", prompter && recording ? { on: prompter.enabled, id: state.transcript.meeting_id } : null, item => [
+    `${t(item.on ? "call.prompter_on" : "call.prompter_off")} `,
+    callButton("ql", t(item.on ? "call.prompter_turn_off" : "call.prompter_turn_on"), async () => {
+      try { await post("/api/teleprompter", { meeting_id: item.id, enabled: !item.on }); } catch (error) { console.warn(error); }
+    })]);
 
   // A heard question says who asked, in quotes; our answer sits under its own label, so it never reads as hers (B6).
   const earlier = pick.earlier.map(hint => (hint.kind === "answer"

@@ -42,6 +42,7 @@ from google_context import GoogleContext
 import twenty_crm
 from call_plan import CallPlans
 from live_translation import LiveTranslation, helper_path
+from teleprompter import Teleprompter
 from frame_relevance import frame_relevance
 from chat_import import parse_chat_export, normalize_chat_times
 from interface_preferences import interface_preferences, save_preferences
@@ -3246,6 +3247,32 @@ def annotated_snapshot():
     return ANNOTATED_CACHE.snapshot()
 
 
+def teleprompter_context(transcript: dict) -> str:
+    """The context pack the teleprompter session gets once per call: memo, open items, people, CRM."""
+    plan = PLANS.snapshot(transcript) or {}
+    attendees = list(transcript.get("remote_attendees") or [])
+    title = str(plan.get("title") or transcript.get("meeting") or "")
+    parts = [f"Встреча: {title}", str(plan.get("intro") or ""),
+             "Открытые пункты плана:\n" + "\n".join(f"- {item['kind']}: {item['text']}" for item in plan.get("items", [])
+                                                   if item.get("status") != "resolved"),
+             str(plan.get("memo_markdown") or "")[:6000], str(plan.get("talk_track_markdown") or "")[:3000],
+             "Участники: " + ", ".join(attendees) if attendees else "",
+             TWENTY_CONTEXT.augment(str(transcript.get("meeting_id") or ""), attendees, title)]
+    return "\n\n".join(part.strip() for part in parts if part.strip())
+
+
+TELEPROMPTER = Teleprompter(AI, teleprompter_context)
+
+
+def teleprompter_loop() -> None:
+    """About once a second: a phrase is asked for right after their turn ends, not at the next page poll."""
+    while not TRANSCRIPT.stop.wait(1):
+        try:
+            TELEPROMPTER.observe(annotated_snapshot())
+        except Exception as exc:
+            print(f"teleprompter failed: {exc}", flush=True)
+
+
 def archive_loop() -> None:
     """Persist live state and finalize reports even when no browser is open."""
     last_history_check = 0.0
@@ -3593,6 +3620,7 @@ class Handler(BaseHTTPRequestHandler):
                                                      analysed_until=COPILOT.analysed_until,
                                                      busy=COPILOT.busy, now=time.time()),
                     "fact_checks": fact_check_state(transcript),
+                    "teleprompter": TELEPROMPTER.snapshot(transcript["meeting_id"]),
                     "meeting_chat": MEETING_CHAT.snapshot(transcript["meeting_id"]),
                     "repositories": repository_count(),
                     "all_repositories": repository_count(MANIFEST_FILE),
@@ -3706,6 +3734,13 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Choose an effort level")
                 AI.settings.set_live_effort(effort)
                 self._json({"ok": True, "status": AI.status("teleprompter")})
+            elif path == "/api/teleprompter":
+                # The per-call switch: off, no transcript line goes to the AI for phrases.
+                meeting_id = payload.get("meeting_id")
+                if not isinstance(meeting_id, str) or not 0 < len(meeting_id) <= 1024:
+                    raise ValueError("bad_meeting_id")
+                TELEPROMPTER.set_enabled(meeting_id, bool(payload.get("enabled")))
+                self._json({"ok": True, "teleprompter": TELEPROMPTER.snapshot(meeting_id)})
             elif path == "/api/ai/sign-in":
                 # Starts the provider's own sign-in (browser, or a terminal for Antigravity) and returns.
                 if SIGN_INS.start(str(payload.get("provider") or "")):
@@ -4404,6 +4439,7 @@ def main() -> None:
         target=FRAMES.loop, name="meeting-frame-capture", daemon=True
     )
     frame_poller.start()
+    threading.Thread(target=teleprompter_loop, name="teleprompter", daemon=True).start()
     archiver = threading.Thread(target=archive_loop, name="meeting-archive", daemon=True)
     archiver.start()
     delivery_worker = threading.Thread(target=delivery_loop, name="meeting-delivery", daemon=True)
