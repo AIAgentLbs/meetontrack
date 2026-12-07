@@ -209,7 +209,7 @@ class CallPlans:
 
     @staticmethod
     def _generic_capture(transcript: dict) -> bool:
-        if transcript.get("remote_attendees") or transcript.get("meeting_link"):
+        if transcript.get("meeting_link"):  # invitees may come from the calendar itself (MEETONTRACK-197)
             return False
         title = _normal(str(transcript.get("meeting") or ""))
         return not title or any(generic in title for generic in ("chrome helper", "meeting", "telemost", "zoom"))

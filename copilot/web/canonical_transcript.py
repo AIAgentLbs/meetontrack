@@ -101,7 +101,8 @@ def canonical_segments(payload):
             return None
         segments = []
         voices = {}
-        names = _recorder_names(root) or _invited_name(payload, final["segments"])
+        names = _recorder_names(root)
+        invited = {} if names else _invited_name(payload, final["segments"])
         for item in final["segments"]:
             speaker = item["speaker"]
             if not re.fullmatch(r"(?:me|them)(?: [A-Z]+)?", speaker):
@@ -129,6 +130,12 @@ def canonical_segments(payload):
             segments.append(segment)
         if segments:
             _retain_live_voices(segments, payload.get("segments", []))
+        # Two live voices on one far-end track are two people: no invitee name then.
+        if invited and len({s.get("voice_id") for s in segments if s["source"] == "system"} - {None}) <= 1:
+            label, (name, confidence) = next(iter(invited.items()))
+            for segment, item in zip(segments, [i for i in final["segments"] if i["text"].strip()]):
+                if item["speaker"] == label:
+                    segment["speaker"], segment["speaker_confidence"] = name, confidence
         return sorted(segments, key=lambda s: s["timestamp"]) or None
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
         return None

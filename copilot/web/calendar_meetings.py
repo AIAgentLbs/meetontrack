@@ -32,6 +32,18 @@ def join_link(text: str) -> str:
     return ""
 
 
+def _call_key(url) -> str:
+    """Host and path of a join link: ?pwd=, ?authuser= and a Zoom vanity subdomain do not make another call."""
+    try:
+        parts = urlsplit(str(url or "").strip())
+    except ValueError:
+        return ""
+    host = (parts.hostname or "").removeprefix("www.")
+    if host.endswith(".zoom.us"):
+        host = "zoom.us"  # ponytail: other providers' regional subdomains still differ
+    return f"{host}{parts.path.rstrip('/')}" if host and parts.path.strip("/") else ""
+
+
 def is_call(raw: dict, *, has_link: bool) -> bool:
     """Out-of-office, focus time and working-location blocks are never calls, and neither is an event marked
     "free" with no call link, such as a visit at home (MEETONTRACK-212). A free event with a call link stays a call;
@@ -147,11 +159,13 @@ class CalendarMeetings:
                     running.append(event)
             except (KeyError, TypeError, ValueError):
                 continue
-        link = str(link or "").rstrip("/")
-        same = [event for event in running if link and str(event.get("link") or "").rstrip("/") == link]
-        event = same[0] if same else running[0] if len(running) == 1 else None
-        if event is None:
+        link = _call_key(link)
+        if link:  # a known call link picks its own event; a call under another link is not this one
+            same = [event for event in running if _call_key(event.get("link")) == link]
+            running = same or [event for event in running if not event.get("link")]
+        if len(running) != 1:
             return []
+        event = running[0]
         return [person.get("name") or person.get("email") for person in event.get("attendees") or []
                 if not person.get("self") and not person.get("resource") and (person.get("name") or person.get("email"))]
 

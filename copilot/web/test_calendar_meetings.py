@@ -290,4 +290,8 @@ class AttendeesAtTests(unittest.TestCase):
             self.assertEqual(calendar.attendees_at("2026-10-16T09:40:00Z"), [])  # two calls, no link
             self.assertEqual(calendar.attendees_at("2026-10-16T09:40:00Z", "https://zoom.us/j/1/"), ["bob@example.com"])
             self.assertEqual(calendar.attendees_at("2026-10-16T11:00:00Z"), [])
+            # Another call's link: the only call running is not this one.
+            self.assertEqual(calendar.attendees_at("2026-10-16T08:50:00Z", "https://zoom.us/j/9"), [])
+            self.assertEqual(calendar.attendees_at("2026-10-16T09:40:00Z", "https://us02web.zoom.us/j/1?pwd=x"),
+                             ["bob@example.com"])
             self.assertEqual(calendar.attendees_at("not a time"), [])

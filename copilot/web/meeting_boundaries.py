@@ -218,7 +218,9 @@ class MeetingBoundaries:
                            "started_at": part["start"], "ended_at": part["end"] or "",
                            "status": "finished" if part["end"] else physical.get("status"),
                            "latest_at": segments[-1].get("timestamp", "") if segments else "",
-                           "segments": segments, "boundary_revision": self.revision})
+                           "segments": segments, "boundary_revision": self.revision,
+                           # Invitees belong to the call the recording started with (MEETONTRACK-197).
+                           "remote_attendees": physical.get("remote_attendees", []) if index == 0 else []})
         return result
 
     def physical_id(self, logical_id):

@@ -63,6 +63,17 @@ class CanonicalTranscriptTests(unittest.TestCase):
             self.assertEqual(final(["them A", "them B"], ["Alice Example"]), [None, None, None])
             self.assertEqual(final(["them"], ["Alice Example", "Bob Example"]), [None, None])
             self.assertEqual(final(["them"], ["alice@example.com"]), [None, None])
+            # One far-end track, but the live transcript heard two voices: two people.
+            (root / "transcript.json").write_text(json.dumps({"engine": "parakeet", "segments": [
+                {"speaker": "them", "start_ms": 2000, "end_ms": 4000, "text": "First"},
+                {"speaker": "them", "start_ms": 6000, "end_ms": 8000, "text": "Second"}]}))
+            two = canonical_segments({"status": "finished", "started_at": started, "recording_dir": directory,
+                                      "remote_attendees": ["Alice Example"], "segments": [
+                                          {"source": "system", "timestamp": "2026-10-16T09:00:01Z",
+                                           "end_timestamp": "2026-10-16T09:00:05Z", "voice_id": "remote-1"},
+                                          {"source": "system", "timestamp": "2026-10-16T09:00:05Z",
+                                           "end_timestamp": "2026-10-16T09:00:09Z", "voice_id": "remote-2"}]})
+            self.assertEqual([s.get("speaker") for s in two], [None, None])
             (root / "speakers.json").write_text(json.dumps({"speakers": {
                 "them": {"name": "Carol Example", "source": "manual"}}}))
             self.assertEqual(final(["them"], ["Alice Example"]), [None, "Carol Example"])

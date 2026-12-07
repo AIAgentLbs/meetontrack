@@ -1275,13 +1275,15 @@ class TranscriptState:
         self.revision = 0
 
     def _invite(self, meeting_id: str, started_at: str, link: str) -> None:
+        generation = GOOGLE_CONTEXT._generation
         try:
             invited = PLANS.calendar.attendees_at(started_at, link) if PLANS.calendar else []
         except CalendarUnavailable:
-            with self.lock:
-                self._invited.pop(meeting_id, None)  # a later update tries again
-            return
+            invited = None
         with self.lock:
+            if invited is None or generation != GOOGLE_CONTEXT._generation:
+                self._invited.pop(meeting_id, None)  # a later update tries again, with the current sign-in
+                return
             self._invited[meeting_id] = invited
             if self.meeting_id == meeting_id and not self.remote_attendees:
                 self.remote_attendees = list(invited)

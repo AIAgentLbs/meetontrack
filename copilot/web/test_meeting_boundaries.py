@@ -33,6 +33,12 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual([p["meeting_id"] for p in store.project(self.physical)], ["p1", result["meeting_id"]])
         self.assertNotIn("segments", self.path.read_text())
 
+    def test_invitees_stay_with_the_first_call(self):
+        store = self.store()
+        self.split(store)
+        parts = store.project({**self.physical, "remote_attendees": ["Alice Example"]})
+        self.assertEqual([p["remote_attendees"] for p in parts], [["Alice Example"], []])
+
     def test_three_boundaries_are_independent(self):
         store = self.store()
         identity = "p1"

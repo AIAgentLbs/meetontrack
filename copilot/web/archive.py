@@ -421,7 +421,7 @@ class MeetingArchive:
         except OSError:
             pass
         if snapshot.get("remote_attendees"):  # the calendar answers during the call, rarely after it
-            version += f":{len(snapshot['remote_attendees'])}"
+            version += ":" + hashlib.sha256("\n".join(map(str, snapshot["remote_attendees"])).encode()).hexdigest()[:12]
         if snapshot.get("final_transcript") == version:
             return False
         if snapshot.get("explicit_boundary"):
@@ -435,8 +435,11 @@ class MeetingArchive:
         live = list(snapshot.get("segments") or [])
         if _lines(final) == _lines(live):
             # Already imported by the live file: keep its names, add the recorder's where none.
-            final = [line if line.get("speaker") or not named.get("speaker") else
-                     {**line, "speaker": named["speaker"], "speaker_confidence": named["speaker_confidence"]}
+            # A trusted recorder name also replaces a calendar guess.
+            final = [{**line, "speaker": named["speaker"], "speaker_confidence": named["speaker_confidence"]}
+                     if named.get("speaker") and (not line.get("speaker") or (
+                         line.get("speaker_confidence") == "calendar-one-on-one"
+                         and named.get("speaker_confidence") == "recorder-naming")) else line
                      for line, named in zip(live, final)]
             if final == live:
                 final = live
@@ -2032,6 +2035,8 @@ class MeetingArchive:
             material["fact_checks"] = settled
         if detail.get("after_edits"):  # likewise: unedited reports keep their signature
             material["after"] = detail["after_edits"]
+        if detail.get("remote_attendees"):  # the roster shows invitees (MEETONTRACK-197); absent keeps old signatures
+            material["remote_attendees"] = detail["remote_attendees"]
         return hashlib.sha256(
             json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")
         ).hexdigest()
