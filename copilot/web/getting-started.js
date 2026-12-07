@@ -79,7 +79,8 @@
     speaker_names: ["Speaker names", "Имена спикеров"],
     fact_check: ["Fact checking", "Проверка фактов"],
     memo: ["Pre-call memo", "Мемо перед звонком"],
-    memo_check: ["Memo check", "Сверка с мемо"]
+    memo_check: ["Memo check", "Сверка с мемо"],
+    teleprompter: ["Teleprompter", "Телесуфлер"]
   };
   let aiState = {providers: [], purposes: {}}, draft = null, edited = false;  // edited: the person changed the draft
   const options = {};
@@ -139,6 +140,14 @@
       : status.choice ? word("Choice is not complete: ", "Выбор не закончен: ") + status.reason
       : word("Not chosen yet. AI does not run until you choose.", "Еще не выбрано. ИИ не работает, пока вы не выберете.");
     const line = node("p", state); line.setAttribute("role", "status"); box.append(line);
+    // Live tasks run the same model at their own effort: low by default, for speed (MEETONTRACK-234).
+    const saved = status.state === "ready" ? options[status.choice.provider]?.models?.find(item => item.id === status.choice.model) : null;
+    if (saved?.efforts.length) box.append(picker(word("Effort for live prompts during a call", "Уровень рассуждений для подсказок во время звонка"),
+      [["", word("low (default, fastest)", "low (по умолчанию, быстрее всего)")], ...saved.efforts.filter(item => item !== "low").map(item => [item, item])],
+      aiState.live_effort === "low" ? "" : aiState.live_effort || "", async value => {
+        try {await api("/api/ai/live_effort", {effort: value}); await loadAI(false);}
+        catch (error) {$("ai-choice-message").textContent = plainError(error);}
+      }));
     // Only tasks that cannot work or work with a limit, with the reason; the rest say nothing.
     const tasks = node("ul");
     for (const [purpose, names] of Object.entries(purposes)) {

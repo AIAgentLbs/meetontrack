@@ -3555,7 +3555,8 @@ class Handler(BaseHTTPRequestHandler):
             # The one choice, each task's state with it (a task the choice cannot do is
             # unavailable with its reason) and the last Check AI result per task.
             self._json({"ok": True, "providers": AI.providers(), "choice": AI.status(),
-                        "purposes": AI.status_all(), "check": AI_READINESS.snapshot(), "sign_in": SIGN_INS.state()})
+                        "purposes": AI.status_all(), "check": AI_READINESS.snapshot(), "sign_in": SIGN_INS.state(),
+                        "live_effort": AI.settings.live_effort()})
         elif path == "/api/ai/options":
             query = parse_qs(urlparse(self.path).query)
             self._json({"ok": True, "options": AI.options(query.get("provider", [""])[0],
@@ -3698,6 +3699,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "ai": ready})
             elif path == "/api/ai/choice":
                 self._json({"ok": True, "status": AI.save(payload.get("choice"))})
+            elif path == "/api/ai/live_effort":
+                # Live tasks (the teleprompter) run the chosen model at this effort; '' means low (MEETONTRACK-234).
+                effort = payload.get("effort")
+                if not isinstance(effort, str) or len(effort) > 40:
+                    raise ValueError("Choose an effort level")
+                AI.settings.set_live_effort(effort)
+                self._json({"ok": True, "status": AI.status("teleprompter")})
             elif path == "/api/ai/sign-in":
                 # Starts the provider's own sign-in (browser, or a terminal for Antigravity) and returns.
                 if SIGN_INS.start(str(payload.get("provider") or "")):

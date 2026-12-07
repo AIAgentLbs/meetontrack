@@ -39,7 +39,8 @@ from private_dirs import private_dir
 
 # The AI tasks. summary and speaker_names run in the Swift recorder; Python lists and checks them.
 PURPOSES = ("live_analysis", "live_translation", "frame_relevance", "summary_rewrite", "summary", "speaker_names",
-            "fact_check", "memo", "memo_check")
+            "fact_check", "memo", "memo_check", "teleprompter")
+LIVE_PURPOSES = {"teleprompter"}  # run at `ai.live_effort` (owner 2026-12-08, MEETONTRACK-234)
 NEEDS_IMAGE = {"frame_relevance"}
 RECORDER_TASKS = {"summary", "speaker_names"}  # run by the Swift recorder (Summary/LLMBackend.swift)
 CHOICE_KEYS = ("provider", "model", "effort", "speed")
@@ -234,6 +235,58 @@ class _Lines:
             pass
 
 
+class _CodexLive:
+    """One warm `codex app-server` thread for a call (MEETONTRACK-234): the context goes in with the
+    first turn, each later turn sends only what changed, so a phrase takes about 1.5 s instead of
+    the 6 s a new `codex exec` costs. No tools, read-only, ephemeral."""
+    def __init__(self, choice, rules, *, executable, env, timeout=60):
+        workdir = _workdir()
+        self.choice, self.ids = choice, itertools.count(1)
+        self.session = _Lines([os.path.realpath(executable), *CODEX_ISOLATION, "app-server"], env=env, cwd=workdir,
+                              timeout=timeout)
+        try:
+            self._request("initialize", {"clientInfo": {"name": "meetontrack", "version": "0"}})
+            self.session.send({"method": "initialized"})
+            params = {"model": choice["model"], "cwd": workdir, "approvalPolicy": "never", "sandbox": "read-only",
+                      "developerInstructions": rules or None, "ephemeral": True}
+            if choice["speed"] not in ("", STANDARD):
+                params["serviceTier"] = choice["speed"]
+            self.thread = self._request("thread/start", params)["thread"]["id"]
+        except BaseException:
+            self.session.close()
+            raise
+
+    def _request(self, method, params):
+        identity = next(self.ids)
+        self.session.send({"id": identity, "method": method, "params": params})
+        reply = self.session.until(lambda message: message.get("id") == identity)
+        if reply.get("error"):
+            raise RuntimeError(ai_failure(str(reply["error"].get("message") or reply["error"])))
+        return reply.get("result") or {}
+
+    def ask(self, text, *, timeout, schema=None):
+        """One turn; the answer text. Raises on failure, after which the session is not reused."""
+        self.session.timeout, self.session.deadline = timeout, time.monotonic() + timeout
+        params = {"threadId": self.thread, "input": [{"type": "text", "text": text}]}
+        params.update({"effort": self.choice["effort"]} if self.choice["effort"] else {})
+        params.update({"outputSchema": schema} if schema else {})
+        self._request("turn/start", params)
+        answers = []
+
+        def done(message):
+            item = (message.get("params") or {}).get("item") or {}
+            if message.get("method") == "item/completed" and item.get("type") == "agentMessage" and item.get("text"):
+                answers.append(item["text"].strip())
+            return message.get("method") == "turn/completed"
+        turn = self.session.until(done)["params"]["turn"]
+        if turn.get("status") != "completed" or not answers:
+            raise RuntimeError(ai_failure(str((turn.get("error") or {}).get("message") or turn.get("status"))))
+        return answers[-1]
+
+    def close(self):
+        self.session.close()
+
+
 def _discovery(adapter, body):
     """Run one discovery; every failure becomes `unavailable` with a reason."""
     binary = adapter.binary()
@@ -357,6 +410,10 @@ class CodexAdapter:
             return []
         mode = windows.get("sandbox") if isinstance(windows, dict) else None
         return ["-c", f"windows.sandbox={_toml(mode)}"] if isinstance(mode, str) and mode else []
+
+    @staticmethod
+    def open_live(choice, rules, *, executable, env):
+        return _CodexLive(choice, rules, executable=executable, env=env)
 
     def call(self, choice, prompt, *, executable, env, timeout, roots=(), image=None, resume="", keep_session=False,
              web=False):
@@ -852,6 +909,18 @@ class AISettings:
     def set_choice(self, choice):
         self._update(lambda section: section.__setitem__("choice", choice))
 
+    def live_effort(self):
+        """`ai.live_effort`: the effort live tasks use with the chosen model; '' when not set."""
+        try:
+            section = json.loads(self.path.read_text(encoding="utf-8")).get("ai")
+        except (OSError, ValueError, AttributeError):
+            return ""
+        value = section.get("live_effort") if isinstance(section, dict) else None
+        return value if isinstance(value, str) else ""
+
+    def set_live_effort(self, effort):
+        self._update(lambda section: section.__setitem__("live_effort", effort))
+
     def _update(self, change):
         """Read-modify-replace of `ai` under config.json.lock: missing file = empty, malformed =
         refuse, result written 0600 to a temp file in the same directory, then renamed over.
@@ -951,6 +1020,14 @@ def choice_problem(found, choice, purpose=""):
     return "ready", ""
 
 
+def live_effort(found, choice, wanted):
+    """The effort live tasks run at: the saved `ai.live_effort`, else low, else the choice's own,
+    whichever the model offers first (owner 2026-12-08)."""
+    model = next((item for item in found.get("models", []) if item["id"] == choice["model"]), None)
+    efforts = model["efforts"] if model else []
+    return next((effort for effort in (wanted, "low") if effort and effort in efforts), choice["effort"])
+
+
 class AIService:
     PURPOSES = PURPOSES
 
@@ -990,6 +1067,8 @@ class AIService:
             return Ticket(purpose, "needs_choice", "Finish the AI choice (effort and speed) in Getting "
                           "started." if partial else NO_CHOICE, stored, "", "")
         found = self.options(choice["provider"])
+        if purpose in LIVE_PURPOSES:
+            choice = {**choice, "effort": live_effort(found, choice, self.settings.live_effort())}
         state, reason = choice_problem(found, choice, purpose)
         recorder = getattr(self.adapters[choice["provider"]], "recorder", True) if state == "ready" else True
         if purpose in RECORDER_TASKS and not recorder:
@@ -1050,6 +1129,16 @@ class AIService:
         elif rules:
             prompt = rules + prompt
         return adapter.call(ticket.choice, prompt, executable=ticket.executable, **options)
+
+    def open_live(self, ticket, rules=""):
+        """A warm session for live turns (`ask(text, timeout=, schema=)`, `close()`), or None when the
+        provider has none; callers then use `run` per request."""
+        if ticket.state != "ready":
+            raise AIChoiceError(ticket.state, ticket.reason)
+        adapter = self.adapters[ticket.choice["provider"]]
+        if not hasattr(adapter, "open_live"):
+            return None
+        return adapter.open_live(ticket.choice, rules, executable=ticket.executable, env=self.env)
 
     def needs_sign_in(self, provider):
         """True when the last discovery of `provider` found it installed but not signed in. Cache only."""

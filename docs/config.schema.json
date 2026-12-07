@@ -12,6 +12,10 @@
       "additionalProperties": true,
       "properties": {
         "choice": { "$ref": "#/$defs/choice" },
+        "live_effort": {
+          "type": "string",
+          "description": "Effort level live tasks (the teleprompter) use with the chosen model. Empty or not offered by the model: low when offered, else the choice's own effort (owner decision 2026-12-08, MEETONTRACK-234: low by default, a setting in the app)."
+        },
         "purposes": {
           "type": "object",
           "description": "Superseded 2026-10-21 by choice. Read once: when choice is absent, the complete per-task choices are carried over (all identical, or only one: that one; several differ: live_analysis if complete, else none), and without any, the old summary.backend / speaker_names.backend by the same rule. Never read once choice exists; left in the file untouched.",
@@ -52,7 +56,7 @@
   "$defs": {
     "task": {
       "description": "The AI tasks, all run on ai.choice. Python runs the first four, fact_check, memo and memo_check; Swift runs summary and speaker_names. fact_check searches the web only through a provider that can (Codex, Claude Code); with any other it checks the connected knowledge base only. memo writes the pre-call memo from connected sources, offline (no web search). memo_check compares a finished call with its memo, offline. A task the choice cannot do (frame_relevance needs a model discovery reports as accepting images; live_analysis with selected repositories needs Codex or Claude Code) is unavailable with its reason; no other task is affected and nothing falls back to another model.",
-      "enum": ["live_analysis", "live_translation", "frame_relevance", "summary_rewrite", "summary", "speaker_names", "fact_check", "memo", "memo_check"]
+      "enum": ["live_analysis", "live_translation", "frame_relevance", "summary_rewrite", "summary", "speaker_names", "fact_check", "memo", "memo_check", "teleprompter"]
     },
     "sttChoice": {
       "type": "object",

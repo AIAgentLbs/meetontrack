@@ -1212,3 +1212,69 @@ class SignInTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
+
+FAKE_APP_SERVER = r'''
+import json, sys
+log = open(sys.argv[0] + ".log", "a")
+log.write(json.dumps(sys.argv[1:]) + "\n"); log.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    log.write(line); log.flush()
+    method, mid = msg.get("method"), msg.get("id")
+    if mid is None: continue
+    result = {"thread": {"id": "th1"}} if method == "thread/start" else {}
+    print(json.dumps({"id": mid, "result": result}), flush=True)
+    if method == "turn/start":
+        text = msg["params"]["input"][0]["text"]
+        print(json.dumps({"method": "item/agentMessage/delta", "params": {"delta": "x"}}), flush=True)
+        print(json.dumps({"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": "re:" + text}}}), flush=True)
+        status = "failed" if text == "fail" else "completed"
+        print(json.dumps({"method": "turn/completed", "params": {"turn": {"status": status, "error": {"message": "boom"} if status == "failed" else None}}}), flush=True)
+'''
+
+
+class LiveSessionTests(unittest.TestCase):
+    """MEETONTRACK-234: one warm Codex app-server thread per call, at the live effort."""
+    def test_warm_session_keeps_one_thread_and_sends_effort_per_turn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = fake_cli(tmp, "codex", FAKE_APP_SERVER)
+            live = CodexAdapter(lambda: binary).open_live(
+                {"provider": "codex", "model": "fixture-a", "effort": "low", "speed": "tier-x"}, "RULES",
+                executable=str(binary), env=None)
+            try:
+                self.assertEqual(live.ask("pack", timeout=5, schema={"type": "object"}), "re:pack")
+                self.assertEqual(live.ask("delta", timeout=5), "re:delta")
+                with self.assertRaises(RuntimeError):
+                    live.ask("fail", timeout=5)
+            finally:
+                live.close()
+            lines = (Path(tmp) / "codex.py.log").read_text().splitlines()
+            self.assertIn("shell_tool", json.loads(lines[0]))
+            self.assertEqual(json.loads(lines[0])[-1], "app-server")
+            sent = [json.loads(line) for line in lines[1:]]
+            start = next(m["params"] for m in sent if m.get("method") == "thread/start")
+            self.assertEqual((start["model"], start["serviceTier"], start["sandbox"], start["developerInstructions"],
+                              start["ephemeral"]), ("fixture-a", "tier-x", "read-only", "RULES", True))
+            turns = [m["params"] for m in sent if m.get("method") == "turn/start"]
+            self.assertEqual([t["threadId"] for t in turns], ["th1"] * 3)
+            self.assertEqual({t["effort"] for t in turns}, {"low"})
+            self.assertEqual(turns[0]["outputSchema"], {"type": "object"})
+            self.assertNotIn("outputSchema", turns[1])
+
+    def test_live_tasks_run_at_the_live_effort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            service = AIService(path, {}, adapters=[FakeAdapter()])
+            service.save(M1)  # effort y; the model offers x and y, no "low"
+            self.assertEqual(service.resolve("teleprompter").choice["effort"], "y")
+            service.settings.set_live_effort("x")
+            self.assertEqual(service.resolve("teleprompter").choice["effort"], "x")
+            self.assertEqual(service.resolve("summary").choice["effort"], "y")
+            service.settings.set_live_effort("unknown")
+            self.assertEqual(service.resolve("teleprompter").choice["effort"], "y")
+            self.assertEqual(json.loads(path.read_text())["ai"]["choice"]["effort"], "y")
+        found = {"models": [ai_providers._model("m", "M", ["minimal", "low", "medium"], [])]}
+        self.assertEqual(ai_providers.live_effort(found, {"model": "m", "effort": "medium"}, ""), "low")
+        self.assertIsNone(AIService(Path("/nonexistent/c.json"), {}, adapters=[FakeAdapter()]).open_live(
+            ai_providers.Ticket("teleprompter", "ready", "", M1, "k", "/fake")))
