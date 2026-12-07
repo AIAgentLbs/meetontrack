@@ -102,7 +102,7 @@ class Teleprompter:
         # ponytail: lines are counted by position; a line edited after it was sent is not resent.
         self.session, self.session_key, self.sent, self.cold_key = None, "", 0, ""
         self.phrase, self.shown_at, self.error, self.latencies, self.history = None, 0.0, "", [], []
-        self.history_limit = 200
+        self.history_limit, self.last_say = 200, ""
         self.off: set[str] = set()  # meetings the person turned it off for
 
     def observe(self, transcript: dict) -> None:
@@ -127,7 +127,7 @@ class Teleprompter:
 
     def _reset(self, meeting_id: str) -> None:
         self.meeting_id, self.asked_for, self.phrase, self.shown_at, self.error = meeting_id, "", None, 0.0, ""
-        self.history = []
+        self.history, self.last_say = [], ""
         self.pool.submit(self._drop)
 
     def _drop(self) -> None:
@@ -136,9 +136,14 @@ class Teleprompter:
         self.session, self.session_key, self.sent = None, "", 0
 
     def _request(self, segments: list[dict], question: bool, now: float) -> str:
-        cues = (f"Сигналы: моя доля речи за 3 минуты {round(100 * talk_share(segments, now))}%"
-                + ("; их последняя реплика это вопрос, ответь на него." if question else "."))
-        return cues + " Что мне сказать сейчас? Если лучше слушать, show=false."
+        cues = f"Сигналы: моя доля речи за 3 минуты {round(100 * talk_share(segments, now))}%"
+        with self.lock:
+            last, at = self.last_say, self.shown_at
+        if last:  # replay showed the same question five times in 15 minutes without this
+            cues += f"; прошлая подсказка {round(now - at)} с назад: «{last}», не повторяй ее мысль"
+        cues += "; их последняя реплика это вопрос, ответь на него." if question else "."
+        return cues + (" Что мне сказать сейчас? Пока они рассказывают, слушай: show=false. "
+                       "Подсказка не чаще раза в 2-3 минуты, кроме их прямого вопроса.")
 
     def _work(self, meeting_id: str, transcript: dict, segments: list[dict], question: bool) -> None:
         started, timer, mode = self.clock(), time.monotonic(), "warm"
@@ -191,7 +196,7 @@ class Teleprompter:
                 if value.get("show") and say:
                     self.phrase = {key: str(value.get(key) or "")[:200] for key in SCHEMA["required"] if key != "show"}
                     self.phrase.update(at=self.clock(), latency=latency, mode=mode, question=question)
-                    self.shown_at = self.clock()
+                    self.shown_at, self.last_say = self.clock(), self.phrase["say"]
             self.log(f"teleprompter: {mode} {latency} s show={bool(value.get('show'))}")
         except Exception as exc:
             self.log(f"teleprompter failed: {exc}")
