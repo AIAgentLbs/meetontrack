@@ -416,6 +416,10 @@ class MeetingArchive:
         except OSError:
             return False
         version = f"{stat.st_size}:{stat.st_mtime_ns}"
+        try:  # The recorder names speakers after the transcript: re-read when it does (MEETONTRACK-197).
+            version += f":{(Path(directory) / 'speakers.json').stat().st_mtime_ns}"
+        except OSError:
+            pass
         if snapshot.get("final_transcript") == version:
             return False
         if snapshot.get("explicit_boundary"):
@@ -428,7 +432,12 @@ class MeetingArchive:
             return False
         live = list(snapshot.get("segments") or [])
         if _lines(final) == _lines(live):
-            final = live  # Already imported by the live file: keep its names.
+            # Already imported by the live file: keep its names, add the recorder's where none.
+            final = [line if line.get("speaker") or not named.get("speaker") else
+                     {**line, "speaker": named["speaker"], "speaker_confidence": named["speaker_confidence"]}
+                     for line, named in zip(live, final)]
+            if final == live:
+                final = live
         finish = _date(snapshot.get("ended_at") or snapshot.get("updated_at"))
         warnings = [narrowed for warning in snapshot.get("capture_warnings") or []
                     if (narrowed := self._narrow_warning(warning, final, finish))]
@@ -2661,6 +2670,12 @@ class MeetingArchive:
                      *(str(p.get("email") or p.get("name") or "") for p in detail.get("participants") or []
                        if isinstance(p, dict))]
         names = [str(p.get("name") or "") for p in detail.get("participants") or [] if isinstance(p, dict)]
+        # Names the recorder put to far-end voices also find the CRM record (MEETONTRACK-197).
+        # A full name finds the person only when exactly one record has it (twenty_crm._people).
+        heard = list(dict.fromkeys(str(item.get("speaker")) for item in detail.get("transcript") or []
+                                   if item.get("speaker_confidence") == "recorder-naming" and item.get("speaker")))
+        attendees += [name for name in heard if name not in attendees]
+        names += heard
         return twenty_crm.deliver(
             client, meeting_id=detail["meeting_id"], title=str(detail.get("title") or ""),
             texts=[str(detail.get("source_title") or ""), *names],

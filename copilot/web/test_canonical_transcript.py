@@ -24,6 +24,25 @@ class CanonicalTranscriptTests(unittest.TestCase):
             self.assertNotIn("voice_id", segments[0])
             self.assertNotIn("voice_id", segments[1])
 
+    def test_recorder_names_reach_far_end_lines(self):
+        from canonical_transcript import canonical_segments
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            started = "2026-10-16T09:00:00Z"
+            (root / "meta.json").write_text(json.dumps({"started": started}))
+            (root / "transcript.json").write_text(json.dumps({"engine": "parakeet", "segments": [
+                {"speaker": "me", "start_ms": 0, "end_ms": 1000, "text": "Hello"},
+                {"speaker": "them A", "start_ms": 2000, "end_ms": 3000, "text": "Hi"},
+                {"speaker": "them B", "start_ms": 4000, "end_ms": 5000, "text": "Hey"}]}))
+            (root / "speakers.json").write_text(json.dumps({"speakers": {
+                "me": {"name": "Owner", "source": "config"},
+                "them A": {"name": "Alice Example", "source": "model", "confidence": "high"},
+                "them B": {"name": "Bob Guess", "source": "model", "confidence": "medium"}}}))
+            payload = {"status": "finished", "started_at": started, "recording_dir": directory, "segments": []}
+            segments = canonical_segments(payload)
+            self.assertEqual([s.get("speaker") for s in segments], [None, "Alice Example", None])
+            self.assertEqual(segments[1]["speaker_confidence"], "recorder-naming")
+
     def test_per_track_final_keeps_unambiguous_live_remote_voices(self):
         from canonical_transcript import canonical_segments
         with tempfile.TemporaryDirectory() as directory:

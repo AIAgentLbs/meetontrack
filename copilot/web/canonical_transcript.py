@@ -48,6 +48,27 @@ def _retain_live_voices(segments, live):
             segment["speaker_confidence"] = "acoustic-diarization"
 
 
+def _recorder_names(root):
+    """Far-end names the recorder's naming pass wrote to speakers.json (MEETONTRACK-197).
+
+    Only what the recorder itself applies: a name typed by a person, or a model
+    name at high confidence. The microphone is the local user by channel.
+    """
+    try:
+        speakers = json.loads((root / "speakers.json").read_text(encoding="utf-8-sig")).get("speakers") or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+    names = {}
+    for label, entry in speakers.items():
+        if not (isinstance(entry, dict) and str(label).startswith("them")):
+            continue
+        name = str(entry.get("name") or "").strip()
+        if name and len(name) <= 80 and (entry.get("source") == "manual" or
+                                         (entry.get("source") == "model" and entry.get("confidence") == "high")):
+            names[label] = name
+    return names
+
+
 def canonical_segments(payload):
     """None means use live/recovery, not an empty replacement on read failure."""
     if payload.get("status") != "finished" or not payload.get("recording_dir"):
@@ -67,6 +88,7 @@ def canonical_segments(payload):
             return None
         segments = []
         voices = {}
+        names = _recorder_names(root)
         for item in final["segments"]:
             speaker = item["speaker"]
             if not re.fullmatch(r"(?:me|them)(?: [A-Z]+)?", speaker):
@@ -89,6 +111,9 @@ def canonical_segments(payload):
                 voices.setdefault(speaker, f"remote-{len(voices) + 1}")
                 segment["voice_id"] = voices[speaker]
                 segment["speaker_confidence"] = "acoustic-diarization"
+            if speaker in names:
+                segment["speaker"] = names[speaker]
+                segment["speaker_confidence"] = "recorder-naming"
             segments.append(segment)
         if segments:
             _retain_live_voices(segments, payload.get("segments", []))
