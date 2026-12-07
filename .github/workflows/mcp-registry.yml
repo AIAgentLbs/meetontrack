@@ -1,0 +1,31 @@
+# Publish the MCP server to the Official MCP Registry (MEETONTRACK-233). Manual: bump the version in
+# mcp/manifest.json and mcp/server.json, then run this workflow. The release is never marked latest,
+# so the app's update check (releases/latest) is unaffected.
+name: mcp-registry
+on: workflow_dispatch
+permissions:
+  contents: write
+  id-token: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, release and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version mcp/manifest.json)
+          test "$version" = "$(jq -r .version mcp/server.json)"
+          sha=$(scripts/build-mcpb.sh dist/meetontrack.mcpb)
+          tag="mcp-v$version"
+          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" dist/meetontrack.mcpb \
+            --title "MeetOnTrack MCP server $version" --latest=false \
+            --notes "MCP bundle for the Official MCP Registry. Needs the MeetOnTrack app running and Settings > AI apps turned on. SHA-256: $sha"
+          jq --arg s "$sha" '.packages[0].fileSha256=$s' mcp/server.json > server.json
+          gh release download -R modelcontextprotocol/registry -p 'mcp-publisher_linux_amd64.tar.gz'
+          tar xzf mcp-publisher_linux_amd64.tar.gz mcp-publisher
+          ./mcp-publisher validate server.json
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish server.json

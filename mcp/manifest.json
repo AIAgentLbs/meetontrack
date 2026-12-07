@@ -1,0 +1,26 @@
+{
+  "manifest_version": "0.3",
+  "name": "meetontrack",
+  "display_name": "MeetOnTrack",
+  "version": "1.0.0",
+  "description": "Read your MeetOnTrack meetings, transcripts and summaries, and ask across them. Read-only and local; needs the MeetOnTrack app running.",
+  "long_description": "MeetOnTrack is a free, open-source meeting copilot for Mac and Windows that records calls on your own computer, with no bot in the call. This server lets an AI app on the same computer list meetings, read one meeting with its summary, decisions and commitments, read the transcript, and ask a question across meetings with numbered sources.\n\nIt talks only to the MeetOnTrack app on this computer (loopback) and is read-only. It works only while the app is running and after you turn on Settings > AI apps > Let AI apps read your meetings. The AI app you connect may send what it reads to its own online model.",
+  "author": {"name": "AI Agent Labs", "url": "https://meetontrack.com/"},
+  "homepage": "https://meetontrack.com/",
+  "repository": {"type": "git", "url": "https://github.com/AIAgentLbs/meetontrack"},
+  "support": "https://github.com/AIAgentLbs/meetontrack/issues",
+  "license": "MIT",
+  "keywords": ["meetings", "transcripts", "meeting notes", "local", "privacy"],
+  "server": {
+    "type": "python",
+    "entry_point": "server/mcp_server.py",
+    "mcp_config": {"command": "python3", "args": ["${__dirname}/server/mcp_server.py"]}
+  },
+  "tools": [
+    {"name": "list_meetings", "description": "Meetings recorded in MeetOnTrack, newest first, optionally filtered by words"},
+    {"name": "get_meeting", "description": "One meeting: participants, summary, decisions and commitments"},
+    {"name": "get_transcript", "description": "What was said in a meeting, line by line"},
+    {"name": "ask", "description": "Answer a question from your meetings with numbered sources"}
+  ],
+  "compatibility": {"platforms": ["darwin", "win32"], "runtimes": {"python": ">=3.9,<4"}}
+}
