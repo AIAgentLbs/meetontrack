@@ -41,6 +41,9 @@ from after_state import AfterState
 from respell import original_segments, respell_segments
 
 
+ZOOM_ROOM = re.compile(r"^(.{2,80}?)['’]s Personal Meeting Room\b")
+
+
 def _json(path: Path, fallback: Any) -> Any:
     try:  # utf-8-sig: recorder files written on Windows may start with a byte order mark.
         return json.loads(path.read_text(encoding="utf-8-sig"))
@@ -1222,7 +1225,30 @@ class MeetingArchive:
         canonical["journal"] = [item for item in canonical["journal"] if f"journal:{item.get('id')}" not in removed]
         canonical["fact_checks"] = [item for item in canonical["fact_checks"] if f"fact:{item.get('id')}" not in removed]
         canonical["after_edits"] = {key: after[key] for key in ("summary", "next_steps", "removed") if after[key]}
+        self._name_zoom_host(canonical)
         return canonical
+
+    @staticmethod
+    def _name_zoom_host(detail: dict) -> None:
+        """Zoom on the web titles its tab "<host>'s Personal Meeting Room". With one unnamed far voice and a
+        host who is not the user (the recorder's "me" name), that host names the voice (MEETONTRACK-197 d).
+
+        The host may have sent someone else; the report says where the name came from."""
+        hosts = {match.group(1).strip() for frame in detail.get("frames", [])
+                 if (match := ZOOM_ROOM.match(str(frame.get("window_title") or "").replace("🔊", "").strip()))}
+        far = [item for item in detail.get("transcript", []) if item.get("source") == "system"]
+        if len(hosts) != 1 or not far or any(item.get("speaker") for item in far) \
+                or len({item.get("voice_id") for item in far if item.get("voice_id")}) > 1:
+            return
+        host = hosts.pop()
+        speakers = _json(Path(str(detail.get("recording_dir") or "")) / "speakers.json", {})
+        me = str(((speakers.get("speakers") or {}).get("me") or {}).get("name") or "") if isinstance(speakers, dict) else ""
+        mine = {me, *(str(item.get("speaker") or "") for item in detail.get("transcript", [])
+                      if item.get("source") == "microphone")}
+        if any(name and name.split()[0].casefold() == host.split()[0].casefold() for name in mine):
+            return
+        detail["transcript"] = [{**item, "speaker": host, "speaker_confidence": "zoom-room-host"}
+                                if item.get("source") == "system" else item for item in detail["transcript"]]
 
     @staticmethod
     def _audio_file(recording: dict | None) -> str:
@@ -2828,7 +2854,8 @@ class MeetingArchive:
             if cls._known_speaker(name):
                 entry = person(name)
                 entry["speech"] += len(str(item.get("text") or ""))
-                entry["seen"].add("стенограмма")
+                entry["seen"].add("хозяин комнаты Zoom по заголовку окна"
+                                  if item.get("speaker_confidence") == "zoom-room-host" else "стенограмма")
 
         meet_label_counts: Counter[str] = Counter()
         for item in detail.get("frames", []):

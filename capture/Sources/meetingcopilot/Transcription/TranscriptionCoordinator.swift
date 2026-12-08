@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Post-recording pipeline: a serial queue of session folders to transcribe.
 ///
@@ -14,6 +15,10 @@ import Foundation
 /// just retries on next run. Failures append to the session's transcribe.log
 /// and never block later jobs.
 actor TranscriptionCoordinator {
+    /// A call is recording right now (set by the app). The finished call's transcription then runs at
+    /// background priority, which macOS keeps on the efficiency cores, so it does not slow the next
+    /// call (MEETONTRACK-236).
+    static let recordingLive = OSAllocatedUnfairLock(initialState: false)
     enum Status: Sendable {
         case idle
         case transcribing(session: String, queued: Int)
@@ -202,7 +207,11 @@ actor TranscriptionCoordinator {
     /// hook that say it happened.
     private func transcribeAndAnnounce(_ dir: URL, override: STTChoice? = nil) async throws {
         do {
-            try await transcribe(dir, override: override)
+            let background = Self.recordingLive.withLock { $0 }
+            if background { log(dir, "a call is recording: transcribing at background priority") }
+            try await Task(priority: background ? .background : .utility) {
+                try await self.transcribe(dir, override: override)
+            }.value
         } catch let error where engineIsCloud() && Self.looksLikeNetworkTrouble(error) {
             // No network is a wait, not a failure: the session keeps its
             // attempts and goes when the network is back. Another engine is
@@ -374,7 +383,7 @@ actor TranscriptionCoordinator {
             let reference = OfflineEchoAudio.Source(
                 url: dir.appendingPathComponent(system.file), channel: system.channel ?? 0, offsetMs: system.offsetMs)
             log(dir, "removing acoustic echo from a microphone copy before transcription")
-            let worker = Task.detached(priority: .utility) {
+            let worker = Task.detached(priority: Task.currentPriority) {
                 try OfflineEchoAudio.prepare(microphone: microphone, system: reference, in: dir)
             }
             let prepared = try await withTaskCancellationHandler {
@@ -506,7 +515,7 @@ actor TranscriptionCoordinator {
             }
             log(dir, "aligning tracks → \(Self.multichannelFile)")
             do {
-                try await Task.detached(priority: .utility) {
+                try await Task.detached(priority: Task.currentPriority) {
                     _ = try TrackCompressor.encodeStereo(
                         mic: mic, system: system, to: temporary)
                     try? FileManager.default.removeItem(at: audio)
@@ -541,7 +550,7 @@ actor TranscriptionCoordinator {
                 let extracted = FileManager.default.temporaryDirectory
                     .appendingPathComponent("meetingcopilot-\(UUID().uuidString)-channel-\(channel).m4a")
                 do {
-                    try await Task.detached(priority: .utility) {
+                    try await Task.detached(priority: Task.currentPriority) {
                         try AudioChannelExtractor.extract(
                             channel: channel, from: storedAudio, to: extracted)
                     }.value

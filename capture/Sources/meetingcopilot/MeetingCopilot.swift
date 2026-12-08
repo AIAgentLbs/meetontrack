@@ -493,7 +493,9 @@ final class AppController {
     private let liveTranscriptExporter = LiveTranscriptExporter()
     private let calendar: CalendarWatcher?
     private let autoRecord: AutoRecordController
-    private var session: RecordingSession?
+    private var session: RecordingSession? {
+        didSet { TranscriptionCoordinator.recordingLive.withLock { $0 = session != nil } }
+    }
     /// The meeting_id this recording publishes in the live file: the session `record --session` names.
     private var liveSessionID: String?
     /// Whether a meeting is being recorded. The session itself stays private —
