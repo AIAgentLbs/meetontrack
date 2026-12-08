@@ -77,6 +77,19 @@ WARM = answer(show=False)
 
 
 class TeleprompterTests(unittest.TestCase):
+    def setUp(self):  # these tests are about a call with the switch on; the default is off
+        original = teleprompter.ON_BY_DEFAULT
+        teleprompter.ON_BY_DEFAULT = True
+        self.addCleanup(setattr, teleprompter, "ON_BY_DEFAULT", original)
+
+    def test_a_call_starts_switched_off(self):
+        teleprompter.ON_BY_DEFAULT = False
+        prompter = Teleprompter(FakeAI(), lambda _: "")
+        self.assertFalse(prompter.enabled("call"))
+        self.assertTrue(prompter._excluded("call", {"timestamp": "2026-12-08T10:00:00Z"}))
+        prompter.set_enabled("call", True)
+        self.assertTrue(prompter.enabled("call"))
+
     def test_warms_at_call_start_then_asks_once_per_turn_with_only_new_lines(self):
         session = FakeSession([WARM, answer(), answer()])
         tp, clock = prompter(FakeAI(session))

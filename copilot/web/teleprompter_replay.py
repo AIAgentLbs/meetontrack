@@ -16,7 +16,10 @@ import time
 from pathlib import Path
 
 from ai_providers import AIService
+import teleprompter
 from teleprompter import Teleprompter, _seconds
+
+teleprompter.ON_BY_DEFAULT = True  # a replay measures the teleprompter switched on
 
 # The app's own AI choice; importing the server would open the person's archive and plans.
 AI = AIService(Path.home() / ".config/meeting-copilot/config.json",

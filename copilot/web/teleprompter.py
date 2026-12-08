@@ -110,6 +110,8 @@ def parse(text: str) -> dict:
     return value
 
 
+ON_BY_DEFAULT = False  # the per-call switch in the Call view turns it on
+
 class Teleprompter:
     def __init__(self, ai, context, clock=time.time, log=print) -> None:
         self.ai, self.context, self.clock, self.log = ai, context, clock, log
@@ -126,13 +128,17 @@ class Teleprompter:
         # ponytail: in memory; a server restart mid-call turns a switched-off call back on.
         self.off: dict[str, list[list]] = {}  # meeting -> [start, end or None] while switched off
 
+    def _ranges(self, meeting_id: str) -> list[list]:
+        # Off by default (owner 2026-12-08, release 0.1.43): a call starts switched off, from its very start.
+        return self.off.setdefault(meeting_id, [] if ON_BY_DEFAULT else [[0, None]])
+
     def _excluded(self, meeting_id: str, segment: dict) -> bool:
         at = _seconds(segment.get("timestamp"))
-        return any(at is None or (start <= at and (end is None or at <= end)) for start, end in self.off.get(meeting_id, []))
+        return any(at is None or (start <= at and (end is None or at <= end)) for start, end in self._ranges(meeting_id))
 
     def enabled(self, meeting_id: str) -> bool:
-        ranges = self.off.get(meeting_id) or [[0, 0]]
-        return ranges[-1][1] is not None
+        ranges = self._ranges(meeting_id)
+        return not ranges or ranges[-1][1] is not None
 
     def observe(self, transcript: dict) -> None:
         """Called about once a second with the live transcript: starts one request when their turn ended."""
@@ -279,7 +285,7 @@ class Teleprompter:
     def set_enabled(self, meeting_id: str, enabled: bool) -> None:
         """The per-call switch. Lines spoken while it is off are never sent, also after it is on again."""
         with self.lock:
-            ranges = self.off.setdefault(meeting_id, [])
+            ranges = self._ranges(meeting_id)
             if enabled and ranges and ranges[-1][1] is None:
                 ranges[-1][1] = self.clock()
             elif not enabled and (not ranges or ranges[-1][1] is not None):
