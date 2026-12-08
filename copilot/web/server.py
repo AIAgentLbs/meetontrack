@@ -2654,6 +2654,14 @@ def _archive_events(detail: dict) -> list[dict]:
 
 
 ARCHIVE.call_events = _archive_events
+
+
+def knowledge_roots() -> list[tuple[str, str]]:
+    """Folders MeetOnTrack may write a call outcome into: the repositories it knows and the connected folders."""
+    roots = [(item["name"], item["path"]) for item in REPOSITORIES.catalog().get("repositories", [])]
+    roots += [(Path(str(row.get("path"))).name, str(row.get("path"))) for row in LOCAL_CONTEXT.snapshot()
+              if isinstance(row, dict) and row.get("path")]
+    return roots
 ARCHIVE.memo_checker = lambda detail: memo_check.check(
     detail, ARCHIVE.memo_plan(detail),
     lambda prompt: AI.run("memo_check", prompt, web=False, timeout=memo_check.TIMEOUT))
@@ -3420,6 +3428,8 @@ def delivery_loop() -> None:
             if last_full is None or time.monotonic() - last_full >= 60:
                 last_full = time.monotonic()
                 ARCHIVE.retry_pending_deliveries()
+                # Old calls waiting for a CRM pick, and call outcomes for the hub the memo names (MEETONTRACK-204, -242).
+                ARCHIVE.sync_call_outcomes(knowledge_roots())
                 # A finished call still without its final transcript: make it
                 # again, as `meetingcopilot process` does (MEETONTRACK-189 step 7).
                 running = {job["session"] for job in STT.jobs() if job["state"] == "running"}

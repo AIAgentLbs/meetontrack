@@ -180,6 +180,8 @@ FINAL_WAIT_ATTENTION_SECONDS = 3600
 # transcript is made again automatically, a failed delivery is sent again,
 # each up to this many times; only then does the person see the problem.
 AUTO_ATTEMPTS = 3
+# Bumped when the CRM match learns new sources: old calls waiting for a pick are matched once more (MEETONTRACK-204).
+TWENTY_REMATCH = "204"
 # Minutes to wait after automatic attempt n (1-based) before the next one,
 # and after the last before saying it failed.
 FINAL_RETRY_BACKOFF_MINUTES = (15, 60, 60)
@@ -2727,6 +2729,92 @@ class MeetingArchive:
             twenty_crm.memory_keys([str(a) for a in detail.get("remote_attendees") or []],
                                    str(detail.get("source_title") or detail.get("title") or "")), choice)
 
+    def _call_context(self, detail: dict) -> tuple[list[dict], str]:
+        """The call's calendar events (and the internal notes beside it) and the text of those and its memo."""
+        def read(source, default):
+            try:
+                return source(detail) or default
+            except Exception:  # an unreadable calendar or memo never blocks a delivery
+                return default
+        events = read(self.call_events, [])
+        plan = read(self.memo_plan, {})
+        text = "\n".join([*(str(event.get("description") or "") for event in events),
+                          *(str(plan.get(key) or "") for key in ("memo_markdown", "intro", "title"))])
+        return events, text
+
+    def outcome_markdown(self, detail: dict) -> str:
+        """The call's outcome for the client's hub (MEETONTRACK-242): the report's own lines, no new summary."""
+        subject, header = self.mail_identity(detail)
+        journal = detail.get("journal") or []
+        def lines(*categories):
+            return list(dict.fromkeys(filter(None, (self._brief_line(item.get("text")) for item in journal
+                                                    if item.get("category") in categories))))[:12]
+        report = _json(self.reports_root / _safe(str(detail.get("meeting_id") or "")) / "report.json", {})
+        parts = [f"# {subject.removesuffix(' · MeetOnTrack')}", "", *(f"- {line}" for line in header)]
+        if report.get("drive_folder_url"):
+            parts.append(f"- Отчет: {report['drive_folder_url']}")
+        for heading, items in (("Суть", self.report_summary(detail)), ("Решения", lines("DECISION")),
+                               ("Обязательства", lines("COMMITMENT")), ("Открытые вопросы", lines("OPEN_QUESTION")),
+                               ("Следующие шаги", self.report_next_steps(detail))):
+            if items:
+                parts += ["", f"## {heading}", *(f"- {item}" for item in items)]
+        return "\n".join(parts) + "\n\nЗаписано MeetOnTrack.\n"
+
+    def sync_call_outcomes(self, roots: list[tuple[str, str]], *, limit: int = 3, days: int = 14) -> int:
+        """Background pass (MEETONTRACK-204, -242): old calls waiting for a CRM pick are matched once more with
+        the event, guest and note links, and a delivered call's outcome goes to the hub its memo names."""
+        import knowledge_hub
+        settings = self.delivery_settings.read()
+        now = datetime.now().astimezone()
+        done = 0
+        for path in sorted(self.reports_root.glob("*/report.json"), key=lambda item: item.stat().st_mtime, reverse=True):
+            if done >= limit:
+                break
+            meta = _json(path, {})
+            rematch = (meta.get("twenty_status") == "needs_choice" and not meta.get("twenty_choice")
+                       and meta.get("twenty_rematch") != TWENTY_REMATCH and delivery_enabled(settings, "twenty"))
+            outcome = not meta.get("kb_status")
+            if not (rematch or outcome):
+                continue
+            identity = path.parent.name
+            gate = self.report_gate(identity)
+            if not gate.acquire(blocking=False):
+                continue
+            try:
+                detail = self.report_detail(identity)
+                if not detail or not self._ready_for_delivery(detail):
+                    continue
+                changes: dict = {}
+                if rematch:
+                    pdf = self.report_path(identity, "meeting-report.pdf")
+                    delivery = self.deliver(detail, {**meta, "pdf_path": str(pdf or "")}, previous=dict(meta),
+                                            channels={"twenty"}, manual=True)
+                    changes.update({key: value for key, value in delivery.items() if key.startswith("twenty_")},
+                                   twenty_rematch=TWENTY_REMATCH)
+                started = _date(detail.get("started_at"))
+                if outcome and (not started or (now - started).days > days):
+                    changes["kb_status"] = "too_old"  # a call from before this feature: not written back now
+                elif outcome:
+                    _, text = self._call_context(detail)
+                    found = knowledge_hub.find_hub(text, roots)
+                    if found:
+                        title = re.sub(r"\s+", " ", str(detail.get("title") or ""))[:80]
+                        changes.update(knowledge_hub.write(found[0], found[1], identity, started.strftime("%Y-%m-%d"),
+                                                           title, self.outcome_markdown(detail)))
+                    else:
+                        changes["kb_status"] = "no_hub"
+                with self.lock:
+                    current = _json(path, {})
+                    if current:
+                        current.update(changes)
+                        _atomic_json(path, current)
+                done += 1
+            except Exception as exc:  # one call must not stop the others
+                print(f"call outcome sync failed: {type(exc).__name__}", flush=True)
+            finally:
+                gate.release()
+        return done
+
     def _deliver_twenty(self, detail: dict, settings: dict, choice: dict | None, before_write) -> dict:
         """One CRM note per meeting (MEETONTRACK-146); the full transcript stays here."""
         import twenty_crm
@@ -2755,13 +2843,7 @@ class MeetingArchive:
         names += heard
         # MEETONTRACK-204: the call's own calendar event and memo, read again now, not only what the live
         # state caught: the invitees' e-mails, and CRM record links written in the memo or the event.
-        def read(source, default):
-            try:
-                return source(detail) or default
-            except Exception:  # an unreadable calendar or memo never blocks the note
-                return default
-        events = read(self.call_events, [])
-        plan = read(self.memo_plan, {})
+        events, linked = self._call_context(detail)
         calls = [event for event in events if not event.get("note")]  # notes: internal events next to the call
         if len(calls) == 1:
             for person in calls[0].get("attendees") or []:
@@ -2769,8 +2851,6 @@ class MeetingArchive:
                     attendees += [value for value in (person.get("email"), person.get("name")) if value and value not in attendees]
             names.append(str(calls[0].get("title") or ""))
         if not choice:
-            linked = " ".join([*(str(event.get("description") or "") for event in events),
-                               *(str(plan.get(key) or "") for key in ("memo_markdown", "intro", "title"))])
             choice = twenty_crm.linked_record(linked, str(settings.get("twenty_url") or ""))
         return twenty_crm.deliver(
             client, meeting_id=detail["meeting_id"], title=str(detail.get("title") or ""),

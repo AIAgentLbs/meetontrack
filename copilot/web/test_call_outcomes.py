@@ -1,0 +1,80 @@
+"""MEETONTRACK-242 and -204: a call's outcome reaches the hub its memo names; old CRM picks are matched again."""
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import knowledge_hub
+from archive import MeetingArchive, TWENTY_REMATCH
+
+MEMO = ("Профиль: sales/clients/oleg/PROFILE.md\nhttps://git.example.com/me/sales/-/blob/main/clients/oleg/PROFILE.md\n"
+        "Мемо: sales/clients/oleg/2026-12-08-call-prep.md")
+
+
+def git(root, *args):
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=True).stdout
+
+
+class CallOutcomeTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.repo = self.base / "code" / "sales"
+        (self.repo / "clients/oleg").mkdir(parents=True)
+        (self.repo / "clients/oleg/PROFILE.md").write_text("# Олег\n")
+        (self.repo / "clients/oleg/2026-12-08-call-prep.md").write_text("prep\n")
+        (self.repo / "other.md").write_text("draft\n")
+        git(self.repo, "init", "-q")
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "add", ".")
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init")
+        (self.repo / "other.md").write_text("the owner's unfinished edit\n")
+        self.roots = [("sales", str(self.repo)), ("unrelated", str(self.base / "code" / "other"))]
+
+    def test_hub_is_found_written_and_only_its_files_committed(self):
+        root, hub = knowledge_hub.find_hub(MEMO, self.roots)
+        self.assertEqual(hub, (self.repo / "clients/oleg/PROFILE.md").resolve())
+        self.assertIsNone(knowledge_hub.find_hub("no hub here", self.roots))
+        self.assertIsNone(knowledge_hub.find_hub("../../etc/passwd.md", self.roots))
+        with patch.dict("os.environ", {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                                       "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}):
+            result = knowledge_hub.write(root, hub, "MEETING-12345678", "2026-12-08", "Олег: SaaS", "# Итоги\n- Решили")
+            again = knowledge_hub.write(root, hub, "MEETING-12345678", "2026-12-08", "Олег: SaaS", "# Итоги\n- Решили")
+        self.assertEqual(result, {"kb_status": "committed", "kb_path": "clients/oleg/2026-12-08-call.md"})
+        self.assertEqual(again["kb_path"], "clients/oleg/2026-12-08-call.md", "the same call rewrites its own file")
+        self.assertIn("<!-- meetontrack:MEETING-12345678 -->", (self.repo / "clients/oleg/2026-12-08-call.md").read_text())
+        self.assertEqual(sum("2026-12-08-call.md" in line for line in (self.repo / "clients/oleg/PROFILE.md").read_text().splitlines()), 1)
+        self.assertEqual(git(self.repo, "show", "--name-only", "--format=", "HEAD").split(),
+                         ["clients/oleg/2026-12-08-call.md", "clients/oleg/PROFILE.md"])
+        self.assertIn("other.md", git(self.repo, "status", "--short"), "the owner's edit stays uncommitted")
+
+    def test_background_pass_rematches_once_and_writes_the_outcome(self):
+        archive = MeetingArchive(self.base / "recordings", self.base / "archive", self.base / "reports", self.base / "config")
+        folder = self.base / "reports" / "m-1"
+        folder.mkdir(parents=True)
+        (folder / "report.json").write_text(json.dumps({"twenty_status": "needs_choice", "twenty_candidates": []}))
+        detail = {"meeting_id": "m-1", "title": "Олег / Михаил", "started_at": "2026-12-08T14:03:42Z",
+                  "journal": [{"category": "DECISION", "text": "Созвониться в пятницу"}], "transcript": []}
+        archive.memo_plan = lambda d: {"memo_markdown": MEMO}
+        sent = []
+        with patch.object(archive, "report_detail", return_value=detail), \
+                patch.object(archive, "_ready_for_delivery", return_value=True), \
+                patch.object(archive.delivery_settings, "read", return_value={"twenty_enabled": True, "twenty_key_saved": True}), \
+                patch("archive.delivery_enabled", return_value=True), \
+                patch.object(archive, "deliver", side_effect=lambda *a, **k: sent.append(k["channels"]) or
+                             {"twenty_status": "sent", "twenty_note_id": "n-1", "mail_status": "sent"}), \
+                patch("knowledge_hub.write", return_value={"kb_status": "pushed", "kb_path": "clients/oleg/x.md"}) as wrote:
+            self.assertEqual(archive.sync_call_outcomes(self.roots), 1)
+            self.assertEqual(archive.sync_call_outcomes(self.roots), 0, "done once")
+        report = json.loads((folder / "report.json").read_text())
+        self.assertEqual(sent, [{"twenty"}])
+        self.assertEqual((report["twenty_status"], report["twenty_rematch"], report["kb_status"]),
+                         ("sent", TWENTY_REMATCH, "pushed"))
+        self.assertNotIn("mail_status", report, "only the CRM channel's fields are taken")
+        self.assertIn("Созвониться в пятницу", wrote.call_args.args[5])
+
+
+if __name__ == "__main__":
+    unittest.main()
