@@ -494,7 +494,10 @@ final class AppController {
     private let calendar: CalendarWatcher?
     private let autoRecord: AutoRecordController
     private var session: RecordingSession? {
-        didSet { TranscriptionCoordinator.recordingLive.withLock { $0 = session != nil } }
+        didSet {
+            let live = session != nil
+            TranscriptionCoordinator.recordingLive.withLock { $0 = live }
+        }
     }
     /// The meeting_id this recording publishes in the live file: the session `record --session` names.
     private var liveSessionID: String?
