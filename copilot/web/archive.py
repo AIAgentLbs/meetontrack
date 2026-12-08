@@ -2502,10 +2502,14 @@ class MeetingArchive:
             mail_error.clear()
             mail_unread = None
             receipt({"mail_status": None, "gmail_message_id": None}, before=True)
-            subject = f"{self.product_name}: {detail['title']} — {stamp}"
+            subject, header = self.mail_identity(detail)
+            gist_lines = [f"- {line}" for line in self.report_summary(detail)]
+            step_lines = [f"- {line}" for line in self.report_next_steps(detail)]
             body = (
-                f"Отчет по встрече «{detail['title']}» от {stamp}.\n\n"
-                f"Сформирован {self.product_name}.\n"
+                "\n".join(header) + "\n\n"
+                + ("Суть звонка:\n" + "\n".join(gist_lines) + "\n\n" if gist_lines else "")
+                + ("Следующие шаги:\n" + "\n".join(step_lines) + "\n\n" if step_lines else "")
+                + f"Отчет сформирован {self.product_name}.\n"
                 + (("HTML и PDF сохранены в Google Drive. " if drive_status == "uploaded"
                     else "Google Drive пока недоступен; PDF сохранен локально. ")
                    + "PDF приложен к письму." if has_pdf else
@@ -2613,7 +2617,7 @@ class MeetingArchive:
             links = [(label, drive_links.get(key)) for label, key in
                      (("Папка", "drive_folder_url"), ("HTML", "drive_html_url"), ("PDF", "drive_pdf_url"))]
             caption = "\n".join(filter(None, [
-                f"MeetOnTrack: {detail['title']}", stamp, " ".join(capture_problem_lines(detail)),
+                self.mail_identity(detail)[0], " ".join(capture_problem_lines(detail)),
                 "" if has_pdf else "PDF создать не удалось; отчет приложен как HTML-файл.",
                 *(f"{label}: {url}" for label, url in links if url)]))
             receipt({"telegram_status": None, "telegram_message_id": None}, before=True)
@@ -3038,6 +3042,38 @@ class MeetingArchive:
                                            for item in (note[3] if len(note) > 3 else []) if item.startswith("- "))
                          if line]
         return followups[:5]
+
+    def mail_identity(self, detail: dict) -> tuple[str, list[str]]:
+        """Subject and body header of a report message: who, about what, when (MEETONTRACK-241).
+
+        The window title ("Claude Code") says nothing about the call; names and the gist do."""
+        speakers = _json(Path(str(detail.get("recording_dir") or "")) / "speakers.json", {})
+        me = str(((speakers.get("speakers") or {}).get("me") or {}).get("name") or "") if isinstance(speakers, dict) else ""
+        mine = {name.split()[0].casefold() for name in (me, *(str(item.get("speaker") or "") for item in
+                detail.get("transcript", []) if item.get("source") == "microphone")) if name.strip()}
+        ranked, _ = self._front_participants(detail)
+        people = [item["name"] for item in ranked if item["name"].split()[0].casefold() not in mine][:3]
+        note = self._recorder_note(detail)
+        about = " ".join(note[0]) if note else ""
+        gist = re.split(r"(?<=[.!?])\s", about.strip(), maxsplit=1)[0] or next(iter(self.report_summary(detail)), "")
+        gist = re.sub(r"\s+", " ", gist).strip().rstrip(".")
+        if len(gist) > 70:
+            gist = gist[:70].rsplit(" ", 1)[0].rstrip(",;:—-") + "…"
+        started, ended = _date(detail.get("started_at")), _date(detail.get("ended_at"))
+        when = started.strftime("%d.%m.%Y %H:%M") if started else ""
+        who = ", ".join(people) or "собеседник не определен"
+        subject = " · ".join(filter(None, [who, gist, when])) + " · MeetOnTrack"
+        minutes = round((detail.get("duration_seconds") or 0) / 60)
+        header = [
+            f"С кем: {who}",
+            f"О чем: {gist or 'не определено'}",
+            "Когда: " + " ".join(filter(None, [when, f"– {ended.strftime('%H:%M')}" if ended else "",
+                                               started.strftime("(%Z)") if started and started.tzname() else ""])),
+            f"Длительность: {minutes} мин" if minutes else "",
+            f"Окно звонка: {detail.get('title') or 'неизвестно'}",
+            f"ID встречи: {detail.get('meeting_id', '')}",
+        ]
+        return subject, [line for line in header if line]
 
     def _report_html(self, detail: dict, frames: list[dict]) -> str:
         esc = lambda value: html.escape(str(value or ""))
