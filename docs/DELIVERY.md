@@ -158,12 +158,18 @@ as rejection: it requires an explicit retry with confirmation.
 
 Newly enabled channels do not automatically backfill old meetings. Their reports
 can be sent explicitly from the library. Automatic retries retain the existing
-recent-report window. Existing Telegram setup is toggled here; this patch does
-not add new Telegram account onboarding. Telegram sends the local PDF even if
-Drive is disabled or unavailable. It uses the same Python as the server, with
-hash-locked pure-Python dependencies bundled by both platform packagers.
-`telegram_delivery.py --check --config <path> --account <label>` verifies existing
-authorization without sending a message or initiating a login.
+recent-report window.
+
+Telegram (MEETONTRACK-135) goes to the user's own bot: in @BotFather `/newbot`,
+paste the token in Settings, Connect Telegram, open the bot and press Start, then
+Check. The token stays in the OS credential store (Keychain, Windows DPAPI); the
+chat is the private chat that pressed Start. Delivery calls the Bot API
+(`telegram_bot.py`, standard library only, the same on macOS and Windows) and
+sends the local PDF with the title, date and any Drive links, even if Drive is
+off. A timeout during the upload is "unknown" and not retried automatically; a
+revoked token is "auth_required". The older Telethon setup (`telegram_account`
+and `telegram_config` in delivery.json, `telegram_delivery.py`) still works for
+installations that have it.
 
 ## Attachment regression
 

@@ -51,7 +51,13 @@ def enabled(settings, channel):
     # Preserve pre-existing, owner-configured installations; new installs are off.
     return bool(settings.get("email_to") if channel == "email" else
                 settings.get("drive_folder_id") or settings.get("drive_remote") or settings.get("drive_local_path")
-                if channel == "drive" else settings.get("telegram_account") and settings.get("telegram_config"))
+                if channel == "drive" else telegram_ready(settings))
+
+
+def telegram_ready(settings):
+    """The user's own bot with a chat that pressed Start, or a legacy Telethon setup (MEETONTRACK-135)."""
+    return bool(settings.get("telegram_bot") and settings.get("telegram_chat_id")
+                or settings.get("telegram_account") and settings.get("telegram_config"))
 
 
 def email(value, optional=False):
@@ -189,6 +195,8 @@ class DeliverySettings:
         self.passwords = PasswordStore(root)
         from twenty_crm import KEY_SERVICE, KEY_FILE
         self.twenty_keys = PasswordStore(root, KEY_SERVICE, KEY_FILE)
+        from telegram_bot import KEY_SERVICE as TG_SERVICE, KEY_FILE as TG_FILE
+        self.telegram_tokens = PasswordStore(root, TG_SERVICE, TG_FILE)
         self.twenty_changed = lambda: None  # The server clears cached CRM context.
         from google_oauth import GoogleOAuth
         store_id = hashlib.sha256(str(self.root.resolve()).encode()).hexdigest()[:16]
@@ -287,7 +295,7 @@ class DeliverySettings:
                 "smtp_password_saved": raw.get("smtp_password_saved", False),
                 "login_pending": self.login is not None and self.login.poll() is None,
                 "own_google": self.own_google_status(),
-                "telegram_configured": bool(raw.get("telegram_account") and raw.get("telegram_config")),
+                "telegram_configured": telegram_ready(raw), "telegram_bot": raw.get("telegram_bot", ""),
                 "twenty_enabled": enabled(raw, "twenty"), "twenty_url": raw.get("twenty_url", ""),
                 "twenty_key_saved": raw.get("twenty_key_saved") is True,
                 "twenty_money_filter": raw.get("twenty_money_filter") is not False,
@@ -410,6 +418,45 @@ class DeliverySettings:
             write_json(self.path, raw)
             if twenty_before != (raw.get("twenty_url"), enabled(raw, "twenty")) or twenty_key:
                 self.twenty_changed()
+            return self.snapshot()
+
+    def telegram_connect(self, payload=None):
+        """Save a pasted bot token, then find the chat that pressed Start; Check repeats the search."""
+        from telegram_bot import TOKEN, TelegramError, bot_name, find_chat
+        token = str((payload or {}).get("token") or "").strip()
+        with self._edit():
+            raw = self.read()
+            if token and not TOKEN.fullmatch(token):
+                return {"state": "telegram_invalid_token"}
+            try:
+                token = token or self.telegram_tokens.get()
+                if not token:
+                    return {"state": "telegram_token_required"}
+                name = bot_name(token)
+                chat = find_chat(token)
+            except TelegramError as error:
+                return {"state": "telegram_" + str(error)}
+            if (payload or {}).get("token"):
+                self.telegram_tokens.set(token)
+            if raw.get("telegram_bot") != name:
+                raw.pop("telegram_chat_id", None)
+            raw["telegram_bot"] = name
+            if chat is not None:
+                raw["telegram_chat_id"] = chat
+            write_json(self.path, raw)
+            if not raw.get("telegram_chat_id"):
+                return {"state": "telegram_start_needed", "bot": name, "link": f"https://t.me/{name}"}
+            return {"state": "connected", "bot": name}
+
+    def telegram_disconnect(self):
+        with self._edit():
+            raw = self.read()
+            for key in ("telegram_bot", "telegram_chat_id"):
+                raw.pop(key, None)
+            if not telegram_ready(raw):
+                raw["telegram_enabled"] = False
+            write_json(self.path, raw)
+            self.telegram_tokens.delete()
             return self.snapshot()
 
     def twenty_client(self, payload=None):

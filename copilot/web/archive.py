@@ -2565,7 +2565,31 @@ class MeetingArchive:
         telegram_account = str(settings.get("telegram_account") or "").strip()
         telegram_target = str(settings.get("telegram_target") or "me").strip()
         telegram_helper = Path(__file__).with_name("telegram_delivery.py")
-        if (allowed("telegram") and telegram_status not in {"sent", "unknown"} and telegram_account
+        telegram_chat = settings.get("telegram_chat_id")
+        if (allowed("telegram") and telegram_status not in {"sent", "unknown"} and settings.get("telegram_bot")
+                and isinstance(telegram_chat, int)):
+            # The user's own bot (MEETONTRACK-135): the Bot API, no Telegram session or extra library.
+            from telegram_bot import TelegramError, send_document
+            links = [(label, drive_links.get(key)) for label, key in
+                     (("Папка", "drive_folder_url"), ("HTML", "drive_html_url"), ("PDF", "drive_pdf_url"))]
+            caption = "\n".join(filter(None, [
+                f"MeetOnTrack: {detail['title']}", stamp, " ".join(capture_problem_lines(detail)),
+                "" if has_pdf else "PDF создать не удалось; отчет приложен как HTML-файл.",
+                *(f"{label}: {url}" for label, url in links if url)]))
+            receipt({"telegram_status": None, "telegram_message_id": None}, before=True)
+            try:
+                telegram_message_id = send_document(self.delivery_settings.telegram_tokens.get(), telegram_chat,
+                                                    attachment, caption)
+                telegram_status = "sent"
+            except TelegramError as error:
+                telegram_status = {"unauthorized": "auth_required", "timeout": "unknown"}.get(str(error), "failed")
+            except (ValueError, OSError):
+                telegram_status = "failed"
+            receipt({"telegram_status": telegram_status,
+                     "telegram_message_id": telegram_message_id if telegram_status == "sent" else None})
+            if telegram_status == "sent":
+                telegram_to = "@" + str(settings["telegram_bot"])
+        elif (allowed("telegram") and telegram_status not in {"sent", "unknown"} and telegram_account
                 and telegram_config.is_file()):
             command = [
                 sys.executable, str(telegram_helper),

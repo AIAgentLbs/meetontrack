@@ -181,6 +181,18 @@
               <legend>Telegram</legend>
               <label class="switch-label"><input type="checkbox" id="delivery-telegram-enabled"><span data-delivery-text="autoTelegram">Отправлять в подключенный Telegram</span></label>
               <p id="delivery-telegram-help"></p>
+              <ol id="delivery-telegram-steps">
+                <li data-delivery-text="telegramStep1">В Telegram откройте @BotFather, отправьте /newbot и скопируйте токен бота.</li>
+                <li data-delivery-text="telegramStep2">Вставьте токен ниже и нажмите «Подключить Telegram».</li>
+                <li data-delivery-text="telegramStep3">Откройте своего бота по ссылке, нажмите «Start», затем «Проверить».</li>
+              </ol>
+              <label for="delivery-telegram-token" data-delivery-text="telegramToken">Токен бота</label>
+              <input id="delivery-telegram-token" type="password" maxlength="100" autocomplete="off" spellcheck="false">
+              <button type="button" class="quiet-button" id="delivery-telegram-connect" data-delivery-text="telegramConnect">Подключить Telegram</button>
+              <button type="button" class="quiet-button" id="delivery-telegram-check" data-delivery-text="twentyCheck">Проверить</button>
+              <button type="button" class="quiet-button" id="delivery-telegram-disconnect" data-delivery-text="telegramDisconnect">Отключить Telegram</button>
+              <p id="delivery-telegram-status" role="status"></p>
+              <a id="delivery-telegram-link" target="_blank" rel="noopener noreferrer" hidden></a>
             </fieldset>
             <fieldset id="delivery-twenty">
               <legend>Twenty CRM</legend>

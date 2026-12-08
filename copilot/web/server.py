@@ -3914,6 +3914,10 @@ class Handler(BaseHTTPRequestHandler):
                 settings = ARCHIVE.delivery_settings.disconnect()
                 GOOGLE_CONTEXT.disconnect()
                 self._json({"ok": True, "settings": settings})
+            elif path == "/api/delivery/telegram/connect":
+                self._json({"ok": True, "account": ARCHIVE.delivery_settings.telegram_connect(payload)})
+            elif path == "/api/delivery/telegram/disconnect":
+                self._json({"ok": True, "settings": ARCHIVE.delivery_settings.telegram_disconnect()})
             elif path == "/api/delivery/twenty/check":
                 self._json({"ok": True, "account": ARCHIVE.delivery_settings.twenty_check(payload)})
             elif path == "/api/crm/twenty":

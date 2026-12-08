@@ -52,7 +52,12 @@
     passwordSaved:["Password saved in the OS credential store. Leave blank to keep it.","Пароль сохранен в защищенном хранилище ОС. Оставьте поле пустым, чтобы сохранить его."],
     passwordHelp:["Stored in macOS Keychain / Windows DPAPI, not in settings or logs.","Хранится в macOS Keychain / Windows DPAPI, не в настройках или журналах."],
     telegramReady:["Uses the existing Telegram connection.","Используется существующее подключение Telegram."],
-    telegramMissing:["Telegram is not connected on this computer. Email and local reports work independently.","Telegram не подключен на этом компьютере. Почта и локальные отчеты работают независимо."],
+    telegramMissing:["Telegram is not connected yet. Reports go to your own bot, three steps:","Telegram пока не подключен. Отчеты придут в вашего собственного бота, три шага:"],
+    telegramStep1:["In Telegram open @BotFather, send /newbot and copy the bot token.","В Telegram откройте @BotFather, отправьте /newbot и скопируйте токен бота."],
+    telegramStep2:["Paste the token below and click Connect Telegram.","Вставьте токен ниже и нажмите «Подключить Telegram»."],
+    telegramStep3:["Open your bot from the link, press Start, then click Check.","Откройте своего бота по ссылке, нажмите «Start», затем «Проверить»."],
+    telegramToken:["Bot token","Токен бота"], telegramConnect:["Connect Telegram","Подключить Telegram"],
+    telegramDisconnect:["Disconnect Telegram","Отключить Telegram"],
     googleMissing:["Google is not set up on this computer. See the setup details below, or use SMTP without Google Cloud.","Google на этом компьютере не настроен. Раскройте инструкцию ниже или используйте SMTP без Google Cloud."],
     twentyHelp:["Optional. After each meeting a short note (decisions, agreements, open questions) is added to the matching CRM record. Before a call, the AI sees the record of the people you meet. The full transcript stays on this computer.","Необязательно. После встречи в подходящую запись CRM добавляется короткая заметка: решения, договоренности, открытые вопросы. Перед звонком ИИ видит карточку собеседников. Полная стенограмма остается на компьютере."],
     twentyUrl:["CRM address","Адрес CRM"], twentyKey:["API key","API-ключ"], twentyCheck:["Check","Проверить"],
@@ -106,6 +111,14 @@
     timeout_outcome_unknown:words.unknown, invalid_response:words.unknown,
     missing_send_acknowledgement:words.unknown, smtp_outcome_unknown:words.unknown,
     connected_twenty:["CRM connected.","CRM подключена."],
+    connected_telegram:["Telegram connected: reports go to your bot's chat.","Telegram подключен: отчеты придут в чат с вашим ботом."],
+    telegram_start_needed:["Bot found. Open it, press Start, then click Check.","Бот найден. Откройте его, нажмите «Start», затем «Проверить»."],
+    telegram_invalid_token:["This does not look like a bot token. Copy it from @BotFather again.","Это не похоже на токен бота. Скопируйте его из @BotFather еще раз."],
+    telegram_token_required:["Paste the bot token first.","Сначала вставьте токен бота."],
+    telegram_unauthorized:["Telegram rejected the token. Create a new one in @BotFather.","Telegram не принял токен. Создайте новый в @BotFather."],
+    telegram_unreachable:["Telegram is unreachable from this computer.","Telegram недоступен с этого компьютера."],
+    telegram_timeout:["Telegram did not answer in time. Try again.","Telegram не ответил вовремя. Повторите."],
+    telegram_failed:["Telegram returned an error. Try again.","Telegram вернул ошибку. Повторите."],
     twenty_settings_required:["Enter the CRM address and API key.","Укажите адрес CRM и API-ключ."],
     invalid_twenty_url:["Enter the CRM address starting with https://","Введите адрес CRM, начиная с https://"],
     invalid_twenty_key:["The API key looks incomplete. Copy it again.","API-ключ выглядит неполным. Скопируйте его еще раз."],
@@ -128,7 +141,10 @@
   function labels() {
     document.querySelectorAll("[data-delivery-text]").forEach(node => node.textContent = text(node.dataset.deliveryText));
     $("delivery-password-help").textContent = text(state.smtp_password_saved ? "passwordSaved" : "passwordHelp");
-    $("delivery-telegram-help").textContent = text(state.telegram_configured ? "telegramReady" : "telegramMissing");
+    $("delivery-telegram-help").textContent = state.telegram_bot && state.telegram_configured
+      ? text("connected_telegram") + " @" + state.telegram_bot : text(state.telegram_configured ? "telegramReady" : "telegramMissing");
+    $("delivery-telegram-steps").hidden = Boolean(state.telegram_configured);
+    $("delivery-telegram-disconnect").hidden = !state.telegram_bot;
     $("delivery-twenty-key-help").textContent = text(state.twenty_key_saved ? "twentyKeySaved" : "twentyKeyHelp");
     const emptyAccount = $("delivery-profile").querySelector('option[value=""]');
     if(emptyAccount) emptyAccount.textContent = text("noAccount");
@@ -214,6 +230,22 @@
   }));
   $("delivery-google-disconnect").addEventListener("click", event => void action(event.currentTarget, async () => {render((await api("/api/delivery/google/disconnect", {})).settings); $("delivery-account-status").textContent=text("noAccount");}));
   $("delivery-smtp-check").addEventListener("click", event => void action(event.currentTarget, async () => {const draft=payload(); const data=await api("/api/delivery/smtp/check", {smtp:draft.smtp,smtp_password:draft.smtp_password}); $("delivery-settings-status").textContent=text(data.account.state);}));
+  for(const operation of ["connect","check"]) $("delivery-telegram-"+operation).addEventListener("click", event => void action(event.currentTarget, async () => {
+    const input=$("delivery-telegram-token");
+    const data=await api("/api/delivery/telegram/connect", operation === "connect" ? {token:input.value.trim()} : {});
+    const account=data.account;
+    if(account.bot) input.value="";
+    $("delivery-telegram-status").textContent=text(account.state === "connected" ? "connected_telegram" : account.state);
+    const link=$("delivery-telegram-link");
+    link.hidden=!account.link;
+    if(account.link) {link.href=account.link; link.textContent=account.link;}
+    if(account.state === "connected") render((await api("/api/delivery/settings")).settings);
+  }));
+  $("delivery-telegram-disconnect").addEventListener("click", event => void action(event.currentTarget, async () => {
+    render((await api("/api/delivery/telegram/disconnect", {})).settings);
+    $("delivery-telegram-status").textContent="";
+    $("delivery-telegram-link").hidden=true;
+  }));
   $("delivery-twenty-check").addEventListener("click", event => void action(event.currentTarget, async () => {
     const data=await api("/api/delivery/twenty/check", {twenty_url:$("delivery-twenty-url").value, twenty_key:$("delivery-twenty-key").value.trim()});
     $("delivery-settings-status").textContent=text(data.account.state === "connected" ? "connected_twenty" : data.account.state);
