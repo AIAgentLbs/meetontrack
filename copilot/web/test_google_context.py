@@ -219,3 +219,40 @@ class GoogleProfileStatusTests(unittest.TestCase):
         self.assertEqual(self.status("")["profile"], "")
         self.assertEqual(self.status("work")["profile"], "work")
         self.assertFalse(self.status("")["client_configured"])
+
+
+class OwnClientContextTests(unittest.TestCase):
+    """Own OAuth client signed in for mail and Drive only: Connect asks Google for reading too, then search turns on."""
+
+    def test_connect_adds_the_context_permission_and_turns_search_on_after_consent(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        own = {"client_configured": True, "state": "connected", "account": "owner@example.test",
+               "permissions": ["drive", "mail"], "login_pending": False}
+
+        class OAuth:
+            started = None
+
+            def status(self):
+                return dict(own)
+
+            def start(self, account, permissions):
+                OAuth.started = (account, permissions)
+                return {"authorization_url": "https://accounts.google.com/o/oauth2/auth?x=1"}
+
+        class Settings:
+            oauth = OAuth()
+
+            def profile(self):
+                return "custom"
+
+        provider = GoogleContext(Path(tmp.name) / "settings.json", "/fake/gws")
+        provider.delivery_settings = Settings()
+        self.assertEqual(provider.status()["auth"], "permission_missing")
+        result = provider.connect()
+        self.assertEqual(OAuth.started, ("owner@example.test", ["context", "drive", "mail"]))
+        self.assertTrue(result["authorization_url"].startswith("https://accounts.google.com/"))
+        self.assertFalse(provider.connected())
+        own["permissions"] = ["context", "drive", "mail"]
+        self.assertTrue(provider.status()["connected"])
+        self.assertTrue(provider.connected())

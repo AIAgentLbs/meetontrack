@@ -59,7 +59,6 @@
     twentyKeySaved:["Key saved in the OS credential store. Leave blank to keep it.","Ключ сохранен в защищенном хранилище ОС. Оставьте поле пустым, чтобы сохранить его."],
     twentyKeyHelp:["Create a key in Twenty: Settings → APIs & Webhooks. It is kept in macOS Keychain / Windows DPAPI.","Создайте ключ в Twenty: Settings → APIs & Webhooks. Он хранится в macOS Keychain / Windows DPAPI."],
     twentyEnable:["Add a meeting note to the CRM","Добавлять заметку о встрече в CRM"],
-    twentyMoney:["Keep money and contract terms out of the CRM","Не передавать в CRM суммы и условия договора"],
     twenty:["Twenty CRM","Twenty CRM"], twentySent:["Note added to","Заметка добавлена в"],
     twentyWithheld:["lines with money or contract terms were not sent","строк с суммами или условиями договора не отправлено"],
     twentyChoose:["Choose a CRM record for this meeting","Выберите запись CRM для этой встречи"],
@@ -155,7 +154,6 @@
     $("delivery-twenty-url").value = data.twenty_url || "";
     $("delivery-twenty-key").value = "";
     $("delivery-twenty-enabled").checked = Boolean(data.twenty_enabled);
-    $("delivery-twenty-money").checked = data.twenty_money_filter !== false;
     // MEETONTRACK-146: the CRM options appear only once a URL and key are saved.
     $("delivery-twenty-options").hidden = !(data.twenty_url && data.twenty_key_saved);
     $("delivery-provider").value = data.email_provider || "smtp";
@@ -171,7 +169,7 @@
   function payload() {
     return {email_enabled:$("delivery-email-enabled").checked, drive_enabled:$("delivery-drive-enabled").checked,
       telegram_enabled:$("delivery-telegram-enabled").checked, twenty_url:$("delivery-twenty-url").value,
-      twenty_key:$("delivery-twenty-key").value.trim(), twenty_money_filter:$("delivery-twenty-money").checked,
+      twenty_key:$("delivery-twenty-key").value.trim(),
       ...($("delivery-twenty-options").hidden ? {} : {twenty_enabled:$("delivery-twenty-enabled").checked}), email_to:$("delivery-recipient").value,
       email_provider:$("delivery-provider").value, google_profile:$("delivery-profile").value,
       drive_folder_id:$("delivery-drive-folder").value, smtp_password:$("delivery-smtp-password").value,

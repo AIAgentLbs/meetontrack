@@ -191,6 +191,25 @@
   };
   async function load() {try {current = await api("/api/getting-started"); render(); void loadAI();} catch(error) {$("startup-message").textContent = plainError(error);}}
   $("getting-started-open").onclick = show;
+  // Settings promises AI and speech recognition: both are chosen in Getting started, so Settings links there first.
+  const settingsLabels = {
+    "ai-settings-heading": ["AI model and speech recognition", "Модель ИИ и распознавание речи"],
+    "ai-settings-help": ["Which AI writes hints and reports, its reasoning level, and the speech engine.", "Какой ИИ пишет подсказки и отчеты, уровень рассуждений и движок распознавания речи."],
+    "ai-settings-model": ["Choose AI model", "Выбрать модель ИИ"],
+    "ai-settings-speech": ["Speech recognition", "Распознавание речи"]
+  };
+  const aiSettings = node("section");
+  aiSettings.id = "ai-settings";
+  for (const [id, tag, step] of [["ai-settings-heading", "h3"], ["ai-settings-help", "p"],
+    ["ai-settings-model", "button", "startup-ai-heading"], ["ai-settings-speech", "button", "speech-step"]]) {
+    const item = node(tag); item.id = id;
+    if (step) {item.type = "button"; item.className = "quiet-button"; item.onclick = () => {$("settings-close").click(); openStep(step);};}
+    aiSettings.append(item, " ");
+  }
+  $("settings-content").prepend(aiSettings);
+  const settingsText = () => {for (const [id, texts] of Object.entries(settingsLabels)) $(id).textContent = texts[en() ? 0 : 1];};
+  settingsText();
+  $("interface-language").addEventListener("change", () => setTimeout(settingsText));
   $("getting-started-close").onclick = () => {$("getting-started").hidden = true; $("getting-started-open").setAttribute("aria-expanded","false"); localStorage.setItem("meetontrack-started", "1");};
   $("startup-context").onclick = () => $("repo-button").click();
   $("startup-google").onclick = () => {$("settings-open").click(); $("google-context-settings").open = true; $("google-context-settings").scrollIntoView({block:"nearest"});};

@@ -127,9 +127,9 @@ the app.
   Stages and the `nextStep` field come from the data model when the key may read
   it, otherwise from the workspace's OpenAPI schema (`/rest/open-api/core`), so a
   key without settings access still gets stage suggestions.
-- **Money and contract terms** stay out by default: lines with amounts, prices,
-  budgets, payment, contract, NDA or licence terms are dropped and the note says
-  how many were withheld.
+- **Money and contract terms** go into the note like any other line: the CRM is
+  the user's own and deal amounts belong there (owner 2026-12-08; the earlier
+  filter and its switch are removed).
 - Like the other channels it only covers meetings that start after it is
   turned on, keeps a receipt before writing (no duplicate note after a crash)
   and never deletes CRM data. An expired or revoked key shows "The CRM key

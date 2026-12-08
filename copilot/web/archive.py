@@ -2689,7 +2689,7 @@ class MeetingArchive:
             memory_title=str(detail.get("source_title") or detail.get("title") or ""),
             memory=twenty_crm.Memory(self.config_root / "twenty-records.json"),
             started=_date(detail.get("started_at")) or datetime.now().astimezone(), attendees=attendees,
-            sections=sections, choice=choice, money_filter=settings.get("twenty_money_filter") is not False,
+            sections=sections, choice=choice, money_filter=False,  # the CRM is the owner's own: deal amounts belong there (owner 2026-12-08)
             before_write=before_write)
 
     def report_path(self, meeting_id: str, relative: str) -> Path | None:

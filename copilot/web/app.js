@@ -4336,6 +4336,7 @@ for (const action of ["connect", "disconnect"]) document.querySelector(`#google-
     googleConnected = data.connected === true;
     googleResults.replaceChildren();
     googleMessage.textContent = data.login_pending ? t("google.pending") : action === "disconnect" ? t("google.disconnected") : "";
+    if (data.authorization_url && new URL(data.authorization_url).origin === "https://accounts.google.com") window.open(data.authorization_url, "_blank", "noopener,noreferrer");
   } catch (error) { googleMessage.textContent = plainError(error); }
   finally { googleControls(false); await loadGoogleContext(); }
 });

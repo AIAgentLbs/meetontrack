@@ -487,7 +487,7 @@ class TwentyChannelTests(unittest.TestCase):
             result = self.archive.deliver(self.detail, {"pdf_path": ""})
             self.assertEqual(seen, ["unknown"])  # on disk before the write
             self.assertEqual(result["twenty_status"], "sent")
-            self.assertEqual(result["twenty_withheld"], 1)
+            self.assertEqual(result["twenty_withheld"], 0)  # amounts reach the CRM (owner 2026-12-08)
             # A restart that lost report.json still finds the receipt: no second note.
             self.archive.deliver(self.detail, {"pdf_path": ""})
         self.assertEqual(len(fake.methods("POST", "/notes")), 1)

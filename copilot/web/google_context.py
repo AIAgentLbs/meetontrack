@@ -42,6 +42,7 @@ class GoogleContext:
         self._search_lock = threading.Lock()
         self._generation = 0
         self._login = None
+        self._native_wanted = False  # Connect asked for search; turn it on once Google grants reading
         self._results: dict[str, tuple[float, dict]] = {}
         self.delivery_settings = None
 
@@ -122,8 +123,16 @@ class GoogleContext:
         if status["auth"] == "connected":
             self._set_connected(True)
             return self.status()
-        if self._native() is not None:
-            raise ValueError("Connect your own Google account in Report storage and delivery first")
+        native = self._native()
+        if native is not None:
+            own = native.status()
+            if not own["account"]:
+                raise ValueError("Connect your own Google account in Report storage and delivery first")
+            # Signed in for mail or Drive only: ask Google for the read permission too; the next status
+            # after consent switches search on, as this click asked.
+            self._native_wanted = True
+            started = native.start(own["account"], sorted({*own["permissions"], "context"}))
+            return {**self.status(), "login_pending": True, "authorization_url": started.get("authorization_url", "")}
         if not self.executable:
             raise ValueError("Install gws before connecting Google")
         if not status.get("client_configured"):
@@ -148,6 +157,7 @@ class GoogleContext:
 
     def disconnect(self) -> dict:
         with self._lock:
+            self._native_wanted = False
             self._set_connected(False)
             if self._login is not None and self._login.poll() is None:
                 self._login.terminate()
@@ -187,6 +197,11 @@ class GoogleContext:
         native = self._native()
         if native is not None:
             own = native.status()
+            if (self._native_wanted and own["state"] == "connected"
+                    and "context" in own["permissions"]):
+                self._native_wanted = False
+                self._set_connected(True)
+                result["connected"] = True
             return {**result, "auth": ("permission_missing" if own["state"] == "connected"
                     and "context" not in own["permissions"] else own["state"]),
                     "account": own["account"], "client_configured": own["client_configured"],
