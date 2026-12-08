@@ -101,7 +101,11 @@ enum EchoCancellationError: Error, CustomStringConvertible {
 /// machine-specific binary. `make localvqe` creates the universal dylib that
 /// `make app` embeds and signs beside Sparkle.
 private final class LocalVQEBackend: EchoCancellationBackend {
-    private typealias New = @convention(c) (UnsafePointer<CChar>?) -> UInt
+    private typealias OptionsNew = @convention(c) () -> UInt
+    private typealias OptionsFree = @convention(c) (UInt) -> Void
+    private typealias OptionsSetPath = @convention(c) (UInt, UnsafePointer<CChar>?) -> Int32
+    private typealias OptionsSetThreads = @convention(c) (UInt, Int32) -> Int32
+    private typealias NewWithOptions = @convention(c) (UInt) -> UInt
     private typealias Free = @convention(c) (UInt) -> Void
     private typealias Process = @convention(c) (
         UInt, UnsafePointer<Float>?, UnsafePointer<Float>?, Int32,
@@ -146,7 +150,14 @@ private final class LocalVQEBackend: EchoCancellationBackend {
         }
 
         do {
-            let newContext = unsafeBitCast(try symbol("localvqe_new"), to: New.self)
+            let optionsNew = unsafeBitCast(try symbol("localvqe_options_new"), to: OptionsNew.self)
+            let optionsFree = unsafeBitCast(try symbol("localvqe_options_free"), to: OptionsFree.self)
+            let setModelPath = unsafeBitCast(
+                try symbol("localvqe_options_set_model_path"), to: OptionsSetPath.self)
+            let setThreads = unsafeBitCast(
+                try symbol("localvqe_options_set_threads"), to: OptionsSetThreads.self)
+            let newContext = unsafeBitCast(
+                try symbol("localvqe_new_with_options"), to: NewWithOptions.self)
             freeContext = unsafeBitCast(try symbol("localvqe_free"), to: Free.self)
             processFrame = unsafeBitCast(
                 try symbol("localvqe_process_frame_f32"), to: Process.self)
@@ -159,7 +170,19 @@ private final class LocalVQEBackend: EchoCancellationBackend {
             let setNoiseGate = unsafeBitCast(
                 try symbol("localvqe_set_noise_gate"), to: SetNoiseGate.self)
 
-            context = modelURL.path.withCString { newContext($0) }
+            // One thread (MEETONTRACK-236). The library's default of 4 spins ggml workers between
+            // 16 ms frames: on an M2 it ran at 3.6x real time on 2.25 cores, one thread at 5.5x on
+            // 0.84 of a core, and this runs after a call, often during the next one.
+            let options = optionsNew()
+            guard options != 0 else {
+                throw EchoCancellationError.modelLoad("native loader returned no options")
+            }
+            defer { optionsFree(options) }
+            guard modelURL.path.withCString({ setModelPath(options, $0) }) == 0,
+                  setThreads(options, 1) == 0 else {
+                throw EchoCancellationError.modelLoad("native loader refused its options")
+            }
+            context = newContext(options)
             guard context != 0 else {
                 throw EchoCancellationError.modelLoad("native loader returned an empty context")
             }
