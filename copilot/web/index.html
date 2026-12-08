@@ -184,7 +184,7 @@
               <ol id="delivery-telegram-steps">
                 <li data-delivery-text="telegramStep1">В Telegram откройте @BotFather, отправьте /newbot и скопируйте токен бота.</li>
                 <li data-delivery-text="telegramStep2">Вставьте токен ниже и нажмите «Подключить Telegram».</li>
-                <li data-delivery-text="telegramStep3">Откройте своего бота по ссылке, нажмите «Start», затем «Проверить».</li>
+                <li data-delivery-text="telegramStep3">Откройте бота по ссылке ниже (не через поиск), нажмите «Start», затем «Проверить» и подтвердите свое имя.</li>
               </ol>
               <label for="delivery-telegram-token" data-delivery-text="telegramToken">Токен бота</label>
               <input id="delivery-telegram-token" type="password" maxlength="100" autocomplete="off" spellcheck="false">
@@ -192,6 +192,7 @@
               <button type="button" class="quiet-button" id="delivery-telegram-check" data-delivery-text="twentyCheck">Проверить</button>
               <button type="button" class="quiet-button" id="delivery-telegram-disconnect" data-delivery-text="telegramDisconnect">Отключить Telegram</button>
               <p id="delivery-telegram-status" role="status"></p>
+              <button type="button" class="quiet-button" id="delivery-telegram-confirm" hidden></button>
               <a id="delivery-telegram-link" target="_blank" rel="noopener noreferrer" hidden></a>
             </fieldset>
             <fieldset id="delivery-twenty">

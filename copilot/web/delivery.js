@@ -55,7 +55,10 @@
     telegramMissing:["Telegram is not connected yet. Reports go to your own bot, three steps:","Telegram пока не подключен. Отчеты придут в вашего собственного бота, три шага:"],
     telegramStep1:["In Telegram open @BotFather, send /newbot and copy the bot token.","В Telegram откройте @BotFather, отправьте /newbot и скопируйте токен бота."],
     telegramStep2:["Paste the token below and click Connect Telegram.","Вставьте токен ниже и нажмите «Подключить Telegram»."],
-    telegramStep3:["Open your bot from the link, press Start, then click Check.","Откройте своего бота по ссылке, нажмите «Start», затем «Проверить»."],
+    telegramStep3:["Open the bot from the link below (not from search), press Start, then click Check and confirm your name.","Откройте бота по ссылке ниже (не через поиск), нажмите «Start», затем «Проверить» и подтвердите свое имя."],
+    telegramConfirm:["Send reports to: ","Отправлять отчеты: "],
+    telegram_confirm:["Is this you? Reports will go only to this chat.","Это вы? Отчеты будут приходить только в этот чат."],
+    telegram_confirm_missing:["Click Check again, then confirm.","Нажмите «Проверить» еще раз и подтвердите."],
     telegramToken:["Bot token","Токен бота"], telegramConnect:["Connect Telegram","Подключить Telegram"],
     telegramDisconnect:["Disconnect Telegram","Отключить Telegram"],
     googleMissing:["Google is not set up on this computer. See the setup details below, or use SMTP without Google Cloud.","Google на этом компьютере не настроен. Раскройте инструкцию ниже или используйте SMTP без Google Cloud."],
@@ -112,7 +115,7 @@
     missing_send_acknowledgement:words.unknown, smtp_outcome_unknown:words.unknown,
     connected_twenty:["CRM connected.","CRM подключена."],
     connected_telegram:["Telegram connected: reports go to your bot's chat.","Telegram подключен: отчеты придут в чат с вашим ботом."],
-    telegram_start_needed:["Bot found. Open it, press Start, then click Check.","Бот найден. Откройте его, нажмите «Start», затем «Проверить»."],
+    telegram_start_needed:["Bot found. Open it from the link below, press Start, then click Check.","Бот найден. Откройте его по ссылке ниже, нажмите «Start», затем «Проверить»."],
     telegram_invalid_token:["This does not look like a bot token. Copy it from @BotFather again.","Это не похоже на токен бота. Скопируйте его из @BotFather еще раз."],
     telegram_token_required:["Paste the bot token first.","Сначала вставьте токен бота."],
     telegram_unauthorized:["Telegram rejected the token. Create a new one in @BotFather.","Telegram не принял токен. Создайте новый в @BotFather."],
@@ -142,7 +145,7 @@
     document.querySelectorAll("[data-delivery-text]").forEach(node => node.textContent = text(node.dataset.deliveryText));
     $("delivery-password-help").textContent = text(state.smtp_password_saved ? "passwordSaved" : "passwordHelp");
     $("delivery-telegram-help").textContent = state.telegram_bot && state.telegram_configured
-      ? text("connected_telegram") + " @" + state.telegram_bot : text(state.telegram_configured ? "telegramReady" : "telegramMissing");
+      ? text("connected_telegram") + " @" + state.telegram_bot + (state.telegram_chat_name ? " → " + state.telegram_chat_name : "") : text(state.telegram_configured ? "telegramReady" : "telegramMissing");
     $("delivery-telegram-steps").hidden = Boolean(state.telegram_configured);
     $("delivery-telegram-disconnect").hidden = !state.telegram_bot;
     $("delivery-twenty-key-help").textContent = text(state.twenty_key_saved ? "twentyKeySaved" : "twentyKeyHelp");
@@ -239,12 +242,21 @@
     const link=$("delivery-telegram-link");
     link.hidden=!account.link;
     if(account.link) {link.href=account.link; link.textContent=account.link;}
+    const confirm=$("delivery-telegram-confirm");
+    confirm.hidden=account.state !== "telegram_confirm";
+    if(!confirm.hidden) {confirm.textContent=text("telegramConfirm") + account.chat; confirm.dataset.chat=String(account.chat_id);}
     if(account.state === "connected") render((await api("/api/delivery/settings")).settings);
+  }));
+  $("delivery-telegram-confirm").addEventListener("click", event => void action(event.currentTarget, async () => {
+    const button=$("delivery-telegram-confirm");
+    render((await api("/api/delivery/telegram/confirm", {chat_id:Number(button.dataset.chat)})).settings);
+    button.hidden=true; $("delivery-telegram-link").hidden=true;
+    $("delivery-telegram-status").textContent=text("connected_telegram");
   }));
   $("delivery-telegram-disconnect").addEventListener("click", event => void action(event.currentTarget, async () => {
     render((await api("/api/delivery/telegram/disconnect", {})).settings);
     $("delivery-telegram-status").textContent="";
-    $("delivery-telegram-link").hidden=true;
+    $("delivery-telegram-link").hidden=true; $("delivery-telegram-confirm").hidden=true;
   }));
   $("delivery-twenty-check").addEventListener("click", event => void action(event.currentTarget, async () => {
     const data=await api("/api/delivery/twenty/check", {twenty_url:$("delivery-twenty-url").value, twenty_key:$("delivery-twenty-key").value.trim()});

@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import secrets
 import os
 import re
 import shutil
@@ -296,6 +297,7 @@ class DeliverySettings:
                 "login_pending": self.login is not None and self.login.poll() is None,
                 "own_google": self.own_google_status(),
                 "telegram_configured": telegram_ready(raw), "telegram_bot": raw.get("telegram_bot", ""),
+                "telegram_chat_name": raw.get("telegram_chat_name", "") if telegram_ready(raw) else "",
                 "twenty_enabled": enabled(raw, "twenty"), "twenty_url": raw.get("twenty_url", ""),
                 "twenty_key_saved": raw.get("twenty_key_saved") is True,
                 "twenty_money_filter": raw.get("twenty_money_filter") is not False,
@@ -421,7 +423,11 @@ class DeliverySettings:
             return self.snapshot()
 
     def telegram_connect(self, payload=None):
-        """Save a pasted bot token, then find the chat that pressed Start; Check repeats the search."""
+        """Pair the user's bot with their own chat; nothing is sent until the user confirms who it is.
+
+        A pasted token starts a pairing: a one-time code goes in the bot link, and only the chat that opens
+        the bot with that code is offered, by name, for confirmation. Check repeats the search; once
+        confirmed the recipient never changes without a new token (MEETONTRACK-135)."""
         from telegram_bot import TOKEN, TelegramError, bot_name, find_chat
         token = str((payload or {}).get("token") or "").strip()
         with self._edit():
@@ -433,25 +439,51 @@ class DeliverySettings:
                 if not token:
                     return {"state": "telegram_token_required"}
                 name = bot_name(token)
-                chat = find_chat(token)
+                if (payload or {}).get("token"):
+                    self.telegram_tokens.set(token)
+                    for key in ("telegram_chat_id", "telegram_chat_name", "telegram_pending"):
+                        raw.pop(key, None)
+                    raw["telegram_pairing"] = secrets.token_urlsafe(12)
+                raw["telegram_bot"] = name
+                if raw.get("telegram_chat_id"):
+                    write_json(self.path, raw)
+                    return {"state": "connected", "bot": name, "chat": raw.get("telegram_chat_name", "")}
+                code = raw.get("telegram_pairing") or ""
+                if not code:
+                    return {"state": "telegram_token_required"}
+                chat = find_chat(token, code)
             except TelegramError as error:
                 return {"state": "telegram_" + str(error)}
-            if (payload or {}).get("token"):
-                self.telegram_tokens.set(token)
-            if raw.get("telegram_bot") != name:
-                raw.pop("telegram_chat_id", None)
-            raw["telegram_bot"] = name
-            if chat is not None:
-                raw["telegram_chat_id"] = chat
+            link = f"https://t.me/{name}?start={code}"
+            if chat is None:
+                write_json(self.path, raw)
+                return {"state": "telegram_start_needed", "bot": name, "link": link}
+            raw["telegram_pending"] = chat
             write_json(self.path, raw)
-            if not raw.get("telegram_chat_id"):
-                return {"state": "telegram_start_needed", "bot": name, "link": f"https://t.me/{name}"}
-            return {"state": "connected", "bot": name}
+            label = chat["name"] + (f" (@{chat['username']})" if chat["username"] else "")
+            return {"state": "telegram_confirm", "bot": name, "chat": label or str(chat["id"]), "chat_id": chat["id"],
+                    "link": link}
+
+    def telegram_confirm(self, payload=None):
+        """The user confirmed the chat shown by name; only now may reports go there."""
+        with self._edit():
+            raw = self.read()
+            pending = raw.get("telegram_pending")
+            if not isinstance(pending, dict) or not isinstance(pending.get("id"), int):
+                raise ValueError("telegram_confirm_missing")
+            if (payload or {}).get("chat_id") != pending["id"]:
+                raise ValueError("telegram_confirm_missing")
+            raw["telegram_chat_id"] = pending["id"]
+            raw["telegram_chat_name"] = pending.get("name", "")
+            for key in ("telegram_pending", "telegram_pairing"):
+                raw.pop(key, None)
+            write_json(self.path, raw)
+            return self.snapshot()
 
     def telegram_disconnect(self):
         with self._edit():
             raw = self.read()
-            for key in ("telegram_bot", "telegram_chat_id"):
+            for key in ("telegram_bot", "telegram_chat_id", "telegram_chat_name", "telegram_pending", "telegram_pairing"):
                 raw.pop(key, None)
             if not telegram_ready(raw):
                 raw["telegram_enabled"] = False

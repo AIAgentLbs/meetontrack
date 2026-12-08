@@ -3916,6 +3916,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "settings": settings})
             elif path == "/api/delivery/telegram/connect":
                 self._json({"ok": True, "account": ARCHIVE.delivery_settings.telegram_connect(payload)})
+            elif path == "/api/delivery/telegram/confirm":
+                self._json({"ok": True, "settings": ARCHIVE.delivery_settings.telegram_confirm(payload)})
             elif path == "/api/delivery/telegram/disconnect":
                 self._json({"ok": True, "settings": ARCHIVE.delivery_settings.telegram_disconnect()})
             elif path == "/api/delivery/twenty/check":

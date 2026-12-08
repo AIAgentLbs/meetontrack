@@ -162,8 +162,13 @@ recent-report window.
 
 Telegram (MEETONTRACK-135) goes to the user's own bot: in @BotFather `/newbot`,
 paste the token in Settings, Connect Telegram, open the bot and press Start, then
-Check. The token stays in the OS credential store (Keychain, Windows DPAPI); the
-chat is the private chat that pressed Start. Delivery calls the Bot API
+Check, confirm the name shown. The token stays in the OS credential store
+(Keychain, Windows DPAPI). Bot names are public, so the recipient is paired, not
+guessed: the link carries a one-time code for this install, only the private chat
+that opened the bot with that code is offered, by name, and nothing is sent until
+the user confirms it. After that Check never changes the recipient; a new token
+starts a new pairing. Requests go only to https://api.telegram.org (an opener
+with no other scheme handlers). Delivery calls the Bot API
 (`telegram_bot.py`, standard library only, the same on macOS and Windows) and
 sends the local PDF with the title, date and any Drive links, even if Drive is
 off. A timeout during the upload is "unknown" and not retried automatically; a
