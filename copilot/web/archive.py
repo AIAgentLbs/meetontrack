@@ -253,6 +253,8 @@ class MeetingArchive:
         self.analysis_pending: Callable[[str], bool] = lambda meeting_id: False
         # The memo check (MEETONTRACK-163): the server wires the meeting's plan and the check on ai.choice.
         self.memo_plan: Callable[[dict], dict | None] = lambda detail: None
+        # The calendar events a meeting may belong to (calendar_meetings.events_at); the server wires it (MEETONTRACK-204).
+        self.call_events: Callable[[dict], list[dict]] = lambda detail: []
         self.memo_checker: Callable[[dict], dict | None] | None = None
         # meeting_id -> (meeting.json, report.json) versions already found up to date.
         self._history_checked: dict[str, tuple] = {}
@@ -2751,6 +2753,25 @@ class MeetingArchive:
                                    if item.get("speaker_confidence") == "recorder-naming" and item.get("speaker")))
         attendees += [name for name in heard if name not in attendees]
         names += heard
+        # MEETONTRACK-204: the call's own calendar event and memo, read again now, not only what the live
+        # state caught: the invitees' e-mails, and CRM record links written in the memo or the event.
+        def read(source, default):
+            try:
+                return source(detail) or default
+            except Exception:  # an unreadable calendar or memo never blocks the note
+                return default
+        events = read(self.call_events, [])
+        plan = read(self.memo_plan, {})
+        calls = [event for event in events if not event.get("note")]  # notes: internal events next to the call
+        if len(calls) == 1:
+            for person in calls[0].get("attendees") or []:
+                if isinstance(person, dict) and not person.get("self") and not person.get("resource"):
+                    attendees += [value for value in (person.get("email"), person.get("name")) if value and value not in attendees]
+            names.append(str(calls[0].get("title") or ""))
+        if not choice:
+            linked = " ".join([*(str(event.get("description") or "") for event in events),
+                               *(str(plan.get(key) or "") for key in ("memo_markdown", "intro", "title"))])
+            choice = twenty_crm.linked_record(linked, str(settings.get("twenty_url") or ""))
         return twenty_crm.deliver(
             client, meeting_id=detail["meeting_id"], title=str(detail.get("title") or ""),
             texts=[str(detail.get("source_title") or ""), *names],

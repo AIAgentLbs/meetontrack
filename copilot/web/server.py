@@ -2637,6 +2637,23 @@ def _archive_plan(detail: dict) -> dict | None:
 
 # The memo check (MEETONTRACK-163): offline only, on the one AI choice.
 ARCHIVE.memo_plan = _archive_plan
+
+
+def _archive_events(detail: dict) -> list[dict]:
+    """The call's calendar event(s), read again at delivery, plus the non-call notes beside it (MEETONTRACK-204)."""
+    calendar = PLANS.calendar
+    if calendar is None:
+        return []
+    plan = _archive_plan(detail) or {}
+    started = str(detail.get("started_at") or "")
+    try:
+        return [*calendar.events_at(started, str(detail.get("meeting_link") or ""), str(plan.get("event_id") or "")),
+                *calendar.notes_at(started)]
+    except CalendarUnavailable:
+        return []
+
+
+ARCHIVE.call_events = _archive_events
 ARCHIVE.memo_checker = lambda detail: memo_check.check(
     detail, ARCHIVE.memo_plan(detail),
     lambda prompt: AI.run("memo_check", prompt, web=False, timeout=memo_check.TIMEOUT))

@@ -44,6 +44,12 @@ def _call_key(url) -> str:
     return f"{host}{parts.path.rstrip('/')}" if host and parts.path.strip("/") else ""
 
 
+def _guests(event: dict) -> list[dict]:
+    """The invitees other than you and rooms."""
+    return [person for person in event.get("attendees") or [] if isinstance(person, dict)
+            and not person.get("self") and not person.get("resource") and (person.get("name") or person.get("email"))]
+
+
 def is_call(raw: dict, *, has_link: bool) -> bool:
     """Out-of-office, focus time and working-location blocks are never calls, and neither is an event marked
     "free" with no call link, such as a visit at home (MEETONTRACK-212). A free event with a call link stays a call;
@@ -139,12 +145,13 @@ class CalendarMeetings:
             raise answer["error"]
         return answer.get("payload")
 
-    def attendees_at(self, started_at: str, link: str = "") -> list[str]:
-        """The other invitees of the calendar call this recording belongs to (MEETONTRACK-197).
+    def events_at(self, started_at: str, link: str = "", event_id: str = "") -> list[dict]:
+        """The calendar events this recording may belong to; one item means it is known (MEETONTRACK-197, 204).
 
-        The event with the same call link, else the only call running at the start
-        (from 15 min before it). Names, or the e-mail when the invite has no name;
-        never you or a room. Raises CalendarUnavailable like for_day.
+        The event its memo is bound to; else the event with the same call link, else the calls running at the
+        start (from 15 min before it). Of several, an event with no other guest is not a call with someone
+        (a 15:00-19:00 block); two calls with guests stay two: never a guess.
+        Raises CalendarUnavailable like for_day.
         """
         try:
             started = datetime.fromisoformat(str(started_at).replace("Z", "+00:00"))
@@ -152,8 +159,11 @@ class CalendarMeetings:
             return []
         if started.tzinfo is None:
             return []
+        events = self.for_day(started.astimezone().date())
+        if event_id and (bound := [event for event in events if event.get("id") == event_id]):
+            return bound[:1]
         running = []
-        for event in self.for_day(started.astimezone().date()):
+        for event in events:
             try:
                 if datetime.fromisoformat(event["start"]) - timedelta(minutes=15) <= started <= datetime.fromisoformat(event["end"]):
                     running.append(event)
@@ -163,13 +173,34 @@ class CalendarMeetings:
         if link:  # a known call link picks its own event; a call under another link is not this one
             same = [event for event in running if _call_key(event.get("link")) == link]
             running = same or [event for event in running if not event.get("link")]
+        if len(running) > 1:
+            running = [event for event in running if _guests(event)] or running
+        return running
+
+    def attendees_at(self, started_at: str, link: str = "", event_id: str = "") -> list[str]:
+        """The other invitees of the calendar call this recording belongs to: names, or the e-mail when the
+        invite has no name; never you or a room. Nothing unless exactly one event is known."""
+        running = self.events_at(started_at, link, event_id)
         if len(running) != 1:
             return []
-        event = running[0]
-        return [person.get("name") or person.get("email") for person in event.get("attendees") or []
-                if not person.get("self") and not person.get("resource") and (person.get("name") or person.get("email"))]
+        return [person.get("name") or person.get("email") for person in _guests(running[0])]
 
     def for_day(self, day: date) -> list[dict]:
+        return [event for event in self._day(day) if not event.get("note")]
+
+    def notes_at(self, started_at: str) -> list[dict]:
+        """Non-call events (an internal "[внутр.]" note with CRM links, a memo) around the recording's start."""
+        try:
+            started = datetime.fromisoformat(str(started_at).replace("Z", "+00:00"))
+        except ValueError:
+            return []
+        if started.tzinfo is None:
+            return []
+        return [event for event in self._day(started.astimezone().date()) if event.get("note")
+                and datetime.fromisoformat(event["start"]) - timedelta(minutes=15) <= started
+                <= datetime.fromisoformat(event["end"])]
+
+    def _day(self, day: date) -> list[dict]:
         if self.enabled is not None and not self.enabled():
             return []
         busy_key = "busy|" + day.isoformat()
@@ -240,14 +271,17 @@ class CalendarMeetings:
                                  if isinstance(point, dict) and point.get("entryPointType") == "video")
                 link = join_link(video) or next((uri for uri in URL_IN_TEXT_RE.findall(video)), "") \
                     or join_link(" ".join(str(raw.get(k) or "") for k in ("hangoutLink", "location", "description")))
-                if not is_call(raw, has_link=bool(link)):
-                    continue
+                if (raw.get("eventType") or "default") != "default":
+                    continue  # out of office, focus time, working location: neither a call nor a note about one
                 organizer = raw.get("organizer") if isinstance(raw.get("organizer"), dict) else {}
                 events.append({
                     "id": str(raw.get("id") or "")[:1024],
                     "title": str(raw.get("summary") or "")[:250],
                     "start": event_start.isoformat(), "end": event_end.isoformat(),
                     "link": link,
+                    # Not a call: a "free" event with no call link, such as an internal note next to a call
+                    # (MEETONTRACK-204). Kept only for notes_at; for_day never returns it.
+                    "note": not is_call(raw, has_link=bool(link)),
                     # In memory only: the memo of a call nobody's sources know is written from the invite (MEETONTRACK-213).
                     "description": str(raw.get("description") or "")[:2000],
                     "organizer": {"email": str(organizer.get("email") or "")[:200],

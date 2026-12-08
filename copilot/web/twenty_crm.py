@@ -408,6 +408,25 @@ def _name_hits(client: TwentyClient, texts: list[str]) -> list[tuple[str, dict]]
     return hits
 
 
+def linked_record(text: str, base_url: str) -> dict | None:
+    """The record a memo or invite links to on this workspace (".../object/opportunity/<id>"), MEETONTRACK-204.
+
+    A link the owner wrote is a choice, not a guess: a deal first, then a person, then a company; two different
+    links of one kind say nothing."""
+    host = urllib.parse.urlsplit(normalize_url(base_url) if base_url else "").netloc
+    if not host:
+        return None
+    found: dict[str, set[str]] = {}
+    for kind, identity in re.findall(rf"https?://{re.escape(host)}/object/(opportunity|person|company)/"
+                                     r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
+                                     str(text or "")):
+        found.setdefault(kind, set()).add(identity.lower())
+    for kind in ("opportunity", "person", "company"):
+        if len(found.get(kind, ())) == 1:
+            return {"object": kind, "id": next(iter(found[kind])), "name": ""}
+    return None
+
+
 def match(client: TwentyClient, attendees: list[str], *, texts: list[str] = (), memory: Memory | None = None,
           title: str = "") -> dict:
     """Pick one record to attach the note to, or ask the person. Never guesses.
