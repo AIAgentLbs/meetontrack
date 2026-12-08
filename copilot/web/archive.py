@@ -585,7 +585,8 @@ class MeetingArchive:
         snapshot = _json(self.archive_root / _safe(meeting_id) / "meeting.json", {})
         closed = bool(snapshot.get("explicit_boundary") and snapshot.get("logical_interval", {}).get("end"))
         detail = self.report_detail(meeting_id)
-        return bool(detail and (closed or not self._capture_active()) and self._ready_for_delivery(detail))
+        return bool(detail and (closed or not self._capture_active(_date(str(detail.get("ended_at") or ""))))
+                    and self._ready_for_delivery(detail))
 
     def _report_failed_recently(self, meeting_id: str) -> bool:
         """Automatic attempts after a failure wait 30 minutes; the person's button never waits."""
@@ -608,8 +609,9 @@ class MeetingArchive:
                     imported.append((path, _date(snapshot.get("updated_at"))))
             except Exception as exc:  # One broken meeting must not stop the others.
                 print(f"meeting history import failed: {type(exc).__name__}", flush=True)
-        if self._capture_active():
-            return  # Reports wait for the current call to end.
+        # Reports of earlier calls go now; needs_report holds only one the live capture may continue.
+        # A report held for that reason is looked at again once the capture stops (the cache key).
+        capturing = self._capture_active()
         now = datetime.now().astimezone()
         known = {path for path, _ in imported}
         for marker in sorted(self.reports_root.glob(f"*/{REPORT_FAILURE}")):
@@ -621,7 +623,8 @@ class MeetingArchive:
             try:
                 # A finished analysis rebuild changes no file of the meeting, yet its report may go now.
                 version = (path.stat().st_mtime_ns, _mtime(self.reports_root / meeting_id / "report.json"),
-                           self.analysis_pending(meeting_id), _mtime(self.reports_root / meeting_id / "after.json"))
+                           self.analysis_pending(meeting_id), _mtime(self.reports_root / meeting_id / "after.json"),
+                           capturing, self._summary_wait(_json(path, {})))
                 if self._history_checked.get(meeting_id) == version:
                     continue
                 # Remember "nothing to do" only once the 2-minute settling time is long over.
@@ -2045,10 +2048,17 @@ class MeetingArchive:
         return (self.recording_locations.markers() if self.recording_locations
                 else list(self.recordings_root.glob("*/.recording.json")))
 
-    def _capture_active(self) -> bool:
+    def _capture_active(self, ended: datetime | None = None) -> bool:
         # A marker whose owner is dead, or that is older than any recording,
         # no longer holds every report back; the health check names it (MEETONTRACK-189 P1-11).
-        return bool(live_markers(self._markers()))
+        # Given the call's end, only a capture that could be its next chunk holds it: one that began
+        # within the chain gap (or at an unknown time). Back-to-back calls no longer wait for the
+        # last one to end (MEETONTRACK-237).
+        for path in live_markers(self._markers()):
+            started = _date(str(_json(path, {}).get("started") or ""))
+            if ended is None or started is None or (started - ended).total_seconds() <= 90:
+                return True
+        return False
 
     @_shared_indexes
     def needs_report(self, meeting_id: str) -> bool:
@@ -2056,7 +2066,8 @@ class MeetingArchive:
         # deferred, as before; check the marker before scanning the full history.
         snapshot = _json(self.archive_root / _safe(meeting_id) / "meeting.json", {})
         closed_interval = bool(snapshot.get("explicit_boundary") and snapshot.get("logical_interval", {}).get("end"))
-        if self._capture_active() and not closed_interval:
+        if self._capture_active(_date(str(snapshot.get("ended_at") or snapshot.get("updated_at") or ""))) \
+                and not closed_interval:
             return False
         detail = self.report_detail(meeting_id)
         if not detail or not self._ready_for_delivery(detail):
@@ -2080,9 +2091,12 @@ class MeetingArchive:
             return False
         # Long calls may be split into chunks. An active capture marker means
         # no chunk is final even if its exporter says "finished".
-        if self._capture_active() and not (detail.get("explicit_boundary") and detail.get("logical_interval", {}).get("end")):
+        if self._capture_active(_date(str(detail.get("ended_at") or ""))) \
+                and not (detail.get("explicit_boundary") and detail.get("logical_interval", {}).get("end")):
             return False
         if detail.get("status") not in {"finished", "complete", "completed", "stopped", "idle"}:
+            return False
+        if self._summary_wait(detail):
             return False
         chain = self._continuous_chain(detail)
         if chain and detail.get("meeting_id") != chain[-1].get("meeting_id"):
@@ -2926,6 +2940,39 @@ class MeetingArchive:
             groups.setdefault(str(item.get("category") or "OTHER"), []).append(item)
         return groups
 
+    @staticmethod
+    def _recorder_note(detail: dict) -> list[list[str]]:
+        """The recorder's summary.md as its sections in order: about, key points, decisions, action items,
+        open questions (capture Summarizer.swift; headings are translated, so only the order is known).
+
+        Used when the live journal holds nothing for the report's opening (MEETONTRACK-238). A call in
+        several chunks gets the last chunk's note: ponytail, merge the chunks' notes if that matters."""
+        path = Path(str(detail.get("recording_dir") or "")) / "summary.md"
+        try:
+            text = path.read_text(encoding="utf-8") if detail.get("recording_dir") else ""
+        except (OSError, UnicodeError):
+            return []
+        sections: list[list[str]] = []
+        for line in text.splitlines():
+            if line.startswith("## "):
+                sections.append([])
+            elif sections and line.strip():
+                sections[-1].append(re.sub(r"\*\*(.+?)\*\*", r"\1", line.strip()))
+        return sections
+
+    def _summary_wait(self, detail: dict) -> bool:
+        """The recorder is writing summary.md right now (its transcribe.log says "summarizing with" and
+        nothing after): wait for it, at most 3 minutes. No summarizer, no wait."""
+        log = Path(str(detail.get("recording_dir") or "")) / "transcribe.log"
+        try:
+            if not detail.get("recording_dir") or time.time() - log.stat().st_mtime >= 180:
+                return False
+            last = [line for line in log.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+                    if "summar" in line]
+        except OSError:
+            return False
+        return bool(last) and "summarizing with" in last[-1]
+
     def report_summary(self, detail: dict) -> list[str]:
         """The report's "Суть звонка" lines; the After screen shows these same lines (MEETONTRACK-163)."""
         edited = self._edited_lines(detail, "summary")
@@ -2940,6 +2987,11 @@ class MeetingArchive:
                 line = self._brief_line(item.get("text"), 240)
                 if line and line not in brief:
                     brief.append(line)
+        if not brief:
+            note = self._recorder_note(detail)
+            about = " ".join(note[0]) if note else ""
+            decisions = [line[2:] for line in (note[2] if len(note) > 2 else []) if line.startswith("- ")]
+            brief = [line for line in (self._brief_line(text, 240) for text in [about, *decisions]) if line]
         return brief[:3]
 
     def report_next_steps(self, detail: dict) -> list[str]:
@@ -2953,6 +3005,11 @@ class MeetingArchive:
             line = self._brief_line(self._followup_sentence(item.get("text")), 220)
             if line and line not in followups:
                 followups.append(line)
+        if not followups:
+            note = self._recorder_note(detail)
+            followups = [line for line in (self._brief_line(item[2:], 220)
+                                           for item in (note[3] if len(note) > 3 else []) if item.startswith("- "))
+                         if line]
         return followups[:5]
 
     def _report_html(self, detail: dict, frames: list[dict]) -> str:
@@ -3060,7 +3117,10 @@ class MeetingArchive:
                 continue
             rows = "".join(
                 f'<article class="note"><div class="time">{esc(item.get("timecode") or "")}</div>'
-                f'<p>{esc(item.get("text"))}</p></article>' for item in items
+                f'<p>{esc(item.get("text"))}</p>'
+                # Read off the screen (OCR), not necessarily said: a dashboard's service list (MEETONTRACK-238).
+                f'{"<small class=\"provenance\">Показано на экране</small>" if item.get("source") == "screen" else ""}'
+                f'</article>' for item in items
             )
             notes_sections.append(f'<h3>{esc(labels.get(category, category))}</h3>{rows}')
 

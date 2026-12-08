@@ -533,7 +533,9 @@ class RepositoryScope:
         repositories = {
             item.get("name", ""): item
             for item in config.get("repositories", [])
-            if item.get("name") and item.get("path")
+            # A repository moved or deleted after it was chosen is not offered to the AI, which
+            # otherwise wrote "path sg is missing" into the report (MEETONTRACK-238).
+            if item.get("name") and item.get("path") and Path(str(item["path"])).expanduser().is_dir()
         }
         selection = self.selection(meeting_id)
         choice = next((item for item in self.choices() if item["value"] == selection), None)

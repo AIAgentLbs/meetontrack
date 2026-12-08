@@ -19,6 +19,25 @@ def _read(path: Path) -> dict:
         return {}
 
 
+_FILES: dict[Path, tuple[tuple[int, int], dict]] = {}
+
+
+def _read_unchanged(path: Path) -> dict:
+    """_read for files this module only reads, parsed again only when they change: the
+    interface polls delivery health every 2.5 s over every report (MEETONTRACK-236). Never mutate."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return {}
+    key = (stat.st_mtime_ns, stat.st_size)
+    cached = _FILES.get(path)
+    if cached and cached[0] == key:
+        return cached[1]
+    value = _read(path)
+    _FILES[path] = (key, value)
+    return value
+
+
 def _date(value: object) -> datetime | None:
     try:
         date = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
@@ -80,7 +99,7 @@ class DeliveryHealth:
         with self.lock:
             tracked_meetings = {item.get("meeting_id") for item in _read(self.state_file).get("issues", {}).values()}
         for path in sorted(self.reports_root.glob("*/report.json")):
-            report = _read(path)
+            report = _read_unchanged(path)
             generated = _date(report.get("generated_at"))
             # The retry window runs from the first send, not from a later
             # refresh of the report (MEETONTRACK-99). An old meeting's report
@@ -115,7 +134,7 @@ class DeliveryHealth:
                 # channel was turned on; such a report is not a failed delivery.
                 boundary = _date(settings.get(("email" if channel == "gmail" else channel) + "_enabled_at"))
                 if boundary and raw in {None, "not_configured"} and not report.get("report_missing"):
-                    meeting_start = _date(_read(self.archive_root / path.parent.name / "meeting.json").get("started_at"))
+                    meeting_start = _date(_read_unchanged(self.archive_root / path.parent.name / "meeting.json").get("started_at"))
                     if (meeting_start or started or generated or boundary) < boundary:
                         continue
                 if expired and raw in {None, "not_configured"} and not report.get("report_missing"):

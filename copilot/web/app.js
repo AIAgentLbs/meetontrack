@@ -4437,7 +4437,15 @@ setInterval(() => {
     window.renderShell?.();
   }
 }, 1000);
-setInterval(() => void state(), 2500);
+// A hidden window polls every 15 s, not 2.5 s: the server still sees the poll it binds work to,
+// and a 670 KB snapshot no longer costs the Mac a core while nobody looks (MEETONTRACK-236).
+let lastStatePoll = 0;
+setInterval(() => {
+  if (document.hidden && Date.now() - lastStatePoll < 15000) return;
+  lastStatePoll = Date.now();
+  void state();
+}, 2500);
+document.addEventListener("visibilitychange", () => document.hidden || void state());
 window.addEventListener("online", () => void state());
 window.matchMedia("(max-width: 600px)").addEventListener("change", () => {
   deliverySignature = "";

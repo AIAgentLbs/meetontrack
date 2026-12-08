@@ -127,6 +127,16 @@ class FinalTranscriptAfterNextCallTests(unittest.TestCase):
         self.assertNotIn("delivery_on_request", report)
         self.assertEqual(len(self.stored("NEXT-CALL")["segments"]), 1, "The next call is left alone")
 
+    def test_back_to_back_call_does_not_hold_the_previous_report(self):
+        # MEETONTRACK-237: the next call began 124 s after this one ended, past the 90 s chunk gap.
+        (self.second / ".recording.json").write_text(json.dumps({"started": iso(self.next_start)}))
+        self.finalize()
+        self.assertTrue((self.root / "reports/FIRST-CALL/report.json").exists())
+        # One that began within the gap may be the same call's next chunk: held.
+        (self.second / ".recording.json").write_text(json.dumps({"started": iso(self.end + timedelta(seconds=60))}))
+        self.assertTrue(self.archive._capture_active(self.end))
+        self.assertFalse(self.archive._capture_active(self.end - timedelta(seconds=200)))
+
     def test_a_call_left_paused_is_finished_from_the_recording_and_reported(self):
         """2026-12-03: paused, stopped, and the next call took the live file 8 s later, so the
         archive's last word for the call was "paused": no final transcript, no report."""
