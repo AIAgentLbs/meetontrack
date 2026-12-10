@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+import archive
 from archive import MeetingArchive
 
 
@@ -219,3 +220,21 @@ class DeliveryLoopTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AtomicWriteRetryTests(unittest.TestCase):
+    def test_a_briefly_held_target_is_retried_not_lost(self):
+        """User report 2026-12-10: Windows WinError 5 on rename lost an analysis pass."""
+        import pathlib
+        from unittest import mock
+        real, calls = pathlib.Path.replace, []
+
+        def held(self, target):
+            calls.append(target)
+            if len(calls) < 3:
+                raise PermissionError(5, "Access is denied")
+            return real(self, target)
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(pathlib.Path, "replace", held):
+            archive._atomic_json(Path(directory) / "x.json", {"a": 1})
+            self.assertEqual(json.loads((Path(directory) / "x.json").read_text()), {"a": 1})
+        self.assertEqual(len(calls), 3)

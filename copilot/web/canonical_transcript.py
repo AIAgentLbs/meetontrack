@@ -103,13 +103,15 @@ def canonical_segments(payload):
         voices = {}
         names = _recorder_names(root)
         invited = {} if names else _invited_name(payload, final["segments"])
+        skipped, kept = 0, []  # (recorder item, segment) of every line used
         for item in final["segments"]:
-            speaker = item["speaker"]
-            if not re.fullmatch(r"(?:me|them)(?: [A-Z]+)?", speaker):
-                return None
-            start, end = item["start_ms"], item["end_ms"]
-            if not (isinstance(start, int) and isinstance(end, int) and 0 <= start <= end):
-                return None
+            speaker, start, end = item.get("speaker"), item.get("start_ms"), item.get("end_ms")
+            # One line with an unknown speaker or no usable timing is skipped, not the whole transcript.
+            if not (isinstance(speaker, str) and re.fullmatch(r"(?:me|them)(?: [A-Z]+)?", speaker)
+                    and isinstance(start, int) and isinstance(end, int) and 0 <= start <= end
+                    and isinstance(item.get("text"), str)):
+                skipped += 1
+                continue
             text = item["text"].strip()
             if not text:
                 continue
@@ -128,12 +130,15 @@ def canonical_segments(payload):
             if speaker in names:
                 segment["speaker"], segment["speaker_confidence"] = names[speaker]
             segments.append(segment)
+            kept.append((item, segment))
+        if skipped > max(50, len(final["segments"]) // 20):
+            return None  # more than 5 % malformed: not a transcript this app reads
         if segments:
             _retain_live_voices(segments, payload.get("segments", []))
         # Two live voices on one far-end track are two people: no invitee name then.
         if invited and len({s.get("voice_id") for s in segments if s["source"] == "system"} - {None}) <= 1:
             label, (name, confidence) = next(iter(invited.items()))
-            for segment, item in zip(segments, [i for i in final["segments"] if i["text"].strip()]):
+            for item, segment in kept:
                 if item["speaker"] == label:
                     segment["speaker"], segment["speaker_confidence"] = name, confidence
         return sorted(segments, key=lambda s: s["timestamp"]) or None

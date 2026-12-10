@@ -134,6 +134,10 @@ class GoogleContext:
             started = native.start(own["account"], sorted({*own["permissions"], "context"}))
             return {**self.status(), "login_pending": True, "authorization_url": started.get("authorization_url", "")}
         if not self.executable:
+            if os.name == "nt":  # there is no gws for Windows: the app's own Google sign-in is the way
+                raise ValueError("Connect your own Google account first: in Settings, under Report storage and "
+                                 "delivery, import the OAuth client JSON of a Desktop app and connect Google "
+                                 "there; then connect the sources here.")
             raise ValueError("Install gws before connecting Google")
         if not status.get("client_configured"):
             raise ValueError("Google OAuth client is not configured. Configure gws on this computer before connecting.")

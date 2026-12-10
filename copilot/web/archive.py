@@ -95,7 +95,16 @@ def _atomic_json(path: Path, payload: Any) -> None:
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     temporary.chmod(0o600)
-    temporary.replace(path)
+    # Windows: the search indexer or a virus scanner can hold the target for an instant (WinError 5);
+    # a short bounded retry keeps that from losing an analysis pass (user report 2026-12-10).
+    for attempt in range(20):
+        try:
+            temporary.replace(path)
+            return
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
 def _safe(value: str) -> str:

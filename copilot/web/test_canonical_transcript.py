@@ -24,6 +24,22 @@ class CanonicalTranscriptTests(unittest.TestCase):
             self.assertNotIn("voice_id", segments[0])
             self.assertNotIn("voice_id", segments[1])
 
+    def test_one_malformed_line_is_skipped_not_the_whole_transcript(self):
+        """User report 2026-12-10: one line without usable timing or with an unknown label lost the transcript."""
+        from canonical_transcript import canonical_segments
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            started = "2026-10-16T09:00:00Z"
+            (root / "meta.json").write_text(json.dumps({"started": started}))
+            good = [{"speaker": "me", "start_ms": i * 1000, "end_ms": i * 1000 + 500, "text": f"Line {i}"} for i in range(60)]
+            bad = [{"speaker": "narrator", "start_ms": 0, "end_ms": 1, "text": "?"},
+                   {"speaker": "them", "start_ms": None, "end_ms": 5, "text": "no time"}]
+            payload = {"status": "finished", "started_at": started, "recording_dir": directory, "segments": []}
+            (root / "transcript.json").write_text(json.dumps({"engine": "parakeet", "segments": good + bad}))
+            self.assertEqual(len(canonical_segments(payload)), 60)
+            (root / "transcript.json").write_text(json.dumps({"engine": "parakeet", "segments": good[:5] + bad * 30}))
+            self.assertIsNone(canonical_segments(payload))  # mostly malformed: not read
+
     def test_recorder_names_reach_far_end_lines(self):
         from canonical_transcript import canonical_segments
         with tempfile.TemporaryDirectory() as directory:
