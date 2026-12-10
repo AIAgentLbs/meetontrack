@@ -3160,7 +3160,8 @@ class MeetingArchive:
         gist = re.sub(r"\s+", " ", gist).strip().rstrip(".")
         if len(gist) > 70:
             gist = gist[:70].rsplit(" ", 1)[0].rstrip(",;:—-") + "…"
-        started, ended = _date(detail.get("started_at")), _date(detail.get("ended_at"))
+        started, ended = (moment.astimezone() if moment else None  # the reader's clock, as the report header
+                          for moment in (_date(detail.get("started_at")), _date(detail.get("ended_at"))))
         when = started.strftime("%d.%m.%Y %H:%M") if started else ""
         who = ", ".join(people) or "собеседник не определен"
         subject = " · ".join(filter(None, [who, gist, when])) + " · MeetOnTrack"
