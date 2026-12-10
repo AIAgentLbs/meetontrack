@@ -112,6 +112,7 @@
     else if (found?.state === "unavailable") {
       box.append(node("p", word("Unavailable: ", "Недоступно: ") + plainError(found.reason)));
       if (found.needs_sign_in) box.append(signInButton(draft.provider, found.label));
+      if (found.needs_key) box.append(keyForm(draft.provider, found.label));
     }
     else if (found) {
       const model = found.models.find(item => item.id === draft.model && !item.problem);
@@ -125,6 +126,7 @@
       if (model && !model.efforts.length) box.append(node("p", word("This model has no effort levels.", "У этой модели нет уровней рассуждений.")));
       if (model && !model.speeds.length) box.append(node("p", word("Speed: ", "Скорость: ") + model.speed_reason));
       if (found.plan) box.append(node("p", word("Plan: ", "Тариф: ") + found.plan));
+      if (found.plan === "API key") box.append(keyForm(draft.provider, found.label, true));
       ready = Boolean(model) && (!model.efforts.length || draft.effort) && (!model.speeds.length || draft.speed);
     }
     const save = node("button", word("Save", "Сохранить")); save.type = "button"; save.className = "quiet-button"; save.disabled = !ready;
@@ -160,6 +162,23 @@
     }
     if (tasks.childElementCount) box.append(tasks);
     return box;
+  }
+  /* API-key providers (MEETONTRACK-7): the key goes to the Keychain (Windows: DPAPI), then the models are read with it. */
+  function keyForm(provider, label, replace = false) {
+    const wrap = node("div"), field = node("input"), save = node("button", replace ? word("Replace API key", "Заменить API-ключ") : word("Save key", "Сохранить ключ"));
+    field.type = "password"; field.autocomplete = "off"; field.placeholder = word(`${label} API key`, `API-ключ ${label}`);
+    field.setAttribute("aria-label", field.placeholder);
+    save.type = "button"; save.className = "quiet-button";
+    save.addEventListener("click", async () => {
+      if (!field.value.trim()) return;
+      save.disabled = true;
+      try {options[provider] = (await api("/api/ai/key", {provider, key: field.value})).options; field.value = ""; renderAI();}
+      catch (error) {$("ai-choice-message").textContent = plainError(error); save.disabled = false;}
+    });
+    wrap.append(field, save);
+    if (!replace) wrap.append(node("p", word(`Your text goes to ${label} with this key; the key stays on this computer.`,
+      `Текст уходит в ${label} с этим ключом; сам ключ хранится только на этом компьютере.`)));
+    return wrap;
   }
   function renderAI() {$("ai-card").replaceChildren(aiCard());}
   /* Sign-in: the app starts the tool's own sign-in (it opens the browser, or a Terminal window for

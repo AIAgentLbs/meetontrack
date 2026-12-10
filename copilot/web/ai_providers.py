@@ -877,8 +877,142 @@ class OllamaAdapter:
         return Reply(text, reply.get("model") or choice["model"], session)
 
 
+# Providers reached with the person's own API key over the OpenAI-compatible chat API (MEETONTRACK-7).
+# Only where each API lives; its models are always read from its /models with the key.
+API_PROVIDERS = (
+    ("openai", "OpenAI API", "https://api.openai.com/v1"),
+    ("anthropic", "Anthropic API", "https://api.anthropic.com/v1"),
+    ("gemini", "Google Gemini API", "https://generativelanguage.googleapis.com/v1beta/openai"),
+    ("deepseek", "DeepSeek", "https://api.deepseek.com"),
+    ("kimi", "Kimi (Moonshot AI)", "https://api.moonshot.ai/v1"),
+    ("xai", "Grok (xAI)", "https://api.x.ai/v1"),
+    ("mistral", "Mistral", "https://api.mistral.ai/v1"),
+    ("qwen", "Qwen (Alibaba Cloud)", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
+    ("glm", "GLM (Z.ai)", "https://api.z.ai/api/paas/v4"),
+    ("minimax", "MiniMax", "https://api.minimax.io/v1"),
+    ("groq", "Groq", "https://api.groq.com/openai/v1"),
+    ("openrouter", "OpenRouter (hundreds of models)", "https://openrouter.ai/api/v1"),
+)
+# ponytail: /models of most APIs does not say what a model does; these id words mark the ones that
+# cannot chat (embeddings, speech, images). Add a word when a provider lists a new kind.
+NOT_CHAT = re.compile(r"embed|whisper|tts|transcri|speech|audio|realtime|dall-e|image|moderation|rerank|ocr|search-",
+                      re.I)
+
+
+class ApiKeyAdapter:
+    """One provider behind an API key: models from GET /models, answers from POST /chat/completions.
+    Stateless like Ollama, so a kept conversation is held here."""
+    reads_files, web_search, takes_rules = False, False, True
+    recorder = False  # the Mac recorder (Summary/LLMBackend.swift) does not reach these yet (MEETONTRACK-7)
+    SESSIONS, HISTORY = 8, 40
+
+    def __init__(self, name, label, base, store=None):
+        self.name, self.label, self.base = name, label, base.rstrip("/")
+        self._store, self._key = store, None
+        self.sessions, self.lock = OrderedDict(), threading.Lock()
+
+    def store(self):
+        if self._store is None:
+            from delivery_settings import PasswordStore  # Keychain on macOS, DPAPI on Windows
+            self._store = PasswordStore(_home() / ".config/meeting-copilot",
+                                        f"com.aiagentlbs.meetontrack.ai.{self.name}", f"ai-{self.name}.dpapi")
+        return self._store
+
+    def key(self):
+        if self._key is None:
+            try:
+                self._key = self.store().get() or ""
+            except (OSError, ValueError):
+                self._key = ""
+        return self._key
+
+    def set_key(self, key):
+        key = str(key or "").strip()
+        if key:
+            self.store().set(key)
+        else:
+            self.store().delete()
+        self._key = key
+
+    def identity(self, env=None):
+        key = self.key()
+        return f"{self.base}|{hashlib.sha256(key.encode()).hexdigest()[:16] if key else ''}"
+
+    def _request(self, path, payload=None, timeout=20):
+        headers = {"Authorization": f"Bearer {self.key()}", "Content-Type": "application/json"}
+        data = None if payload is None else json.dumps(payload).encode("utf-8")
+        with urllib.request.urlopen(urllib.request.Request(self.base + path, data=data, headers=headers),
+                                    timeout=timeout) as response:
+            return json.loads(response.read(OUTPUT_LIMIT).decode("utf-8"))
+
+    def discover(self, env=None):
+        if not self.key():
+            return {**_unavailable(self, f"Enter your {self.label} API key."), "needs_key": True}
+        try:
+            listed = self._request("/models", timeout=DISCOVERY_TIMEOUT)
+        except urllib.error.HTTPError as error:
+            detail = error.read(2048).decode("utf-8", "replace")
+            error.close()
+            rejected = error.code in (400, 401, 403)
+            return {**_unavailable(self, f"{self.label} rejected the API key (HTTP {error.code})" if rejected
+                                   else f"{self.label} answered HTTP {error.code}: {detail[:200]}"), "needs_key": rejected}
+        except (OSError, ValueError) as error:
+            return _unavailable(self, f"{self.label} is not reachable: {getattr(error, 'reason', error)}")
+        models = []
+        for item in listed.get("data") or listed.get("models") or []:
+            identity = str(item.get("id") or item.get("name") or "").removeprefix("models/")
+            outputs = (item.get("architecture") or {}).get("output_modalities")
+            if not identity or NOT_CHAT.search(identity) or (isinstance(outputs, list) and "text" not in outputs):
+                continue
+            inputs = (item.get("architecture") or {}).get("input_modalities")
+            shown = str(item.get("display_name") or item.get("name") or "").removeprefix("models/")
+            models.append(_model(identity, shown or identity, (), (), f"{self.label} does not report speed tiers",
+                                 image=("image" in inputs) if isinstance(inputs, list) else None))
+        if not models:
+            return _unavailable(self, f"{self.label} lists no chat models for this key.")
+        return _available(self, sorted(models, key=lambda model: model["id"]), "API key")
+
+    def call(self, choice, prompt, *, executable="", env=None, timeout, roots=(), image=None, resume="",
+             keep_session=False, web=False, rules=""):
+        if web:
+            raise AIChoiceError("unavailable", f"{self.label} cannot search the web here.")
+        if roots:
+            raise AIChoiceError("unavailable", f"{self.label} cannot read the selected repositories. Choose Codex or "
+                                               "Claude Code for live analysis, or disconnect the repositories.")
+        with self.lock:
+            pinned, turns = self.sessions.get(resume, (None, ())) if resume else (None, ())
+        pinned = pinned or ({"role": "system", "content": rules} if rules else None)
+        message = {"role": "user", "content": prompt}
+        sent = message if not image else {"role": "user", "content": [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,"
+                                                      + base64.b64encode(Path(image).read_bytes()).decode("ascii")}}]}
+        history = ([pinned] if pinned else []) + list(turns)
+        try:
+            reply = self._request("/chat/completions", {"model": choice["model"], "messages": history + [sent]},
+                                  timeout=timeout)
+        except urllib.error.HTTPError as error:
+            raise RuntimeError(ai_failure(f"HTTP {error.code} " + error.read(4096).decode("utf-8", "replace"))) from None
+        except (OSError, ValueError) as error:
+            raise RuntimeError(ai_failure(f"connection failed: {error}")) from None
+        text = str(((reply.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        if not text:
+            raise RuntimeError(ai_failure(str(reply.get("error") or "empty reply")))
+        session = ""
+        if keep_session or resume:
+            with self.lock:
+                session = resume if resume in self.sessions else uuid.uuid4().hex
+                kept = [*turns, message, {"role": "assistant", "content": text}]
+                self.sessions[session] = (pinned, kept[-self.HISTORY:])
+                self.sessions.move_to_end(session)
+                while len(self.sessions) > self.SESSIONS:
+                    self.sessions.popitem(last=False)
+        return Reply(text, reply.get("model") or choice["model"], session)
+
+
 def default_adapters():
-    return [CodexAdapter(), ClaudeAdapter(), AntigravityAdapter(), OllamaAdapter()]
+    return [CodexAdapter(), ClaudeAdapter(), AntigravityAdapter(), OllamaAdapter(),
+            *(ApiKeyAdapter(*entry) for entry in API_PROVIDERS)]
 
 
 @contextmanager
@@ -1156,6 +1290,14 @@ class AIService:
         if not hasattr(adapter, "open_live"):
             return None
         return adapter.open_live(ticket.choice, rules, executable=ticket.executable, env=self.env)
+
+    def set_key(self, provider, key):
+        """Keep (or, when empty, forget) the API key of an API-key provider and read its models again."""
+        adapter = self.adapters.get(provider)
+        if not hasattr(adapter, "set_key"):
+            raise ValueError("This AI tool does not take an API key")
+        adapter.set_key(key)
+        return self.options(provider, refresh=True)
 
     def needs_sign_in(self, provider):
         """True when the last discovery of `provider` found it installed but not signed in. Cache only."""

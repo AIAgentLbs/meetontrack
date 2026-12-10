@@ -3756,6 +3756,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "ai": ready})
             elif path == "/api/ai/choice":
                 self._json({"ok": True, "status": AI.save(payload.get("choice"))})
+            elif path == "/api/ai/key":
+                # An API-key provider's key (MEETONTRACK-7): kept in the Keychain / DPAPI, never in config or logs.
+                key = payload.get("key")
+                if not isinstance(key, str) or len(key) > 4096:
+                    raise ValueError("Enter the API key")
+                self._json({"ok": True, "options": AI.set_key(str(payload.get("provider") or ""), key)})
             elif path == "/api/ai/live_effort":
                 # Live tasks (the teleprompter) run the chosen model at this effort; '' means low (MEETONTRACK-234).
                 effort = payload.get("effort")

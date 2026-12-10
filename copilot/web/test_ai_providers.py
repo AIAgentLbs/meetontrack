@@ -20,7 +20,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import ai_providers
-from ai_providers import (AIChoiceError, AIService, AntigravityAdapter, ClaudeAdapter, CodexAdapter,
+from ai_providers import (AIChoiceError, AIService, AntigravityAdapter, ApiKeyAdapter, ClaudeAdapter, CodexAdapter,
                           OllamaAdapter, Result)
 
 PY = sys.executable
@@ -479,6 +479,57 @@ class BinaryLookupTests(unittest.TestCase):
                 candidates = [str(path) for path in ai_providers.CODEX.candidates() if path]
         for tool in (old / "codex", new / "codex", app):
             self.assertIn(str(tool), candidates)
+
+
+class MemoryStore:
+    def __init__(self): self.value = ""
+    def get(self): return self.value
+    def set(self, value): self.value = value
+    def delete(self): self.value = ""
+
+
+class ApiKeyTests(unittest.TestCase):
+    """MEETONTRACK-7: OpenAI-compatible providers, models read with the person's key."""
+    def test_key_models_chat_and_a_kept_conversation(self):
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def reply(self, payload, status=200):
+                body = json.dumps(payload).encode(); self.send_response(status); self.end_headers(); self.wfile.write(body)
+            def do_GET(self):
+                if self.headers.get("Authorization") != "Bearer good":
+                    return self.reply({"error": "bad key"}, 401)
+                self.reply({"data": [{"id": "chat-b"}, {"id": "text-embedding-x"}, {"id": "chat-a", "name": "Chat A",
+                            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]}},
+                            {"id": "painter", "architecture": {"output_modalities": ["image"]}}]})
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                seen.append(body)
+                self.reply({"model": body["model"], "choices": [{"message": {"content": f"OK {len(body['messages'])}"}}]})
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            adapter = ApiKeyAdapter("demo", "Demo", f"http://127.0.0.1:{httpd.server_port}/v1/", MemoryStore())
+            self.assertTrue(adapter.discover()["needs_key"])
+            adapter.set_key("wrong")
+            found = adapter.discover()
+            self.assertEqual((found["state"], found["needs_key"]), ("unavailable", True))
+            before = adapter.identity()
+            adapter.set_key(" good ")
+            self.assertNotEqual(adapter.identity(), before)  # a new key is discovered again
+            found = adapter.discover()
+            self.assertEqual([(m["id"], m["label"], m["image"]) for m in found["models"]],
+                             [("chat-a", "Chat A", True), ("chat-b", "chat-b", None)])
+            choice = {"provider": "demo", "model": "chat-a", "effort": "", "speed": ""}
+            first = adapter.call(choice, "hi", timeout=5, rules="be brief", keep_session=True)
+            second = adapter.call(choice, "again", timeout=5, resume=first.session)
+            self.assertEqual((first.text, second.text, second.session), ("OK 2", "OK 4", first.session))
+            self.assertEqual(seen[-1]["messages"][0], {"role": "system", "content": "be brief"})
+            with self.assertRaises(AIChoiceError):
+                adapter.call(choice, "x", timeout=5, roots=("/repo",))
+        finally:
+            httpd.shutdown(); httpd.server_close()
 
 
 CTX = {"model_info": {"general.architecture": "a1", "a1.context_length": 8192}}
