@@ -2773,7 +2773,11 @@ class MeetingArchive:
             meta = _json(path, {})
             rematch = (meta.get("twenty_status") == "needs_choice" and not meta.get("twenty_choice")
                        and meta.get("twenty_rematch") != TWENTY_REMATCH and delivery_enabled(settings, "twenty"))
-            outcome = not meta.get("kb_status")
+            # "no_hub" is checked again hourly: the calendar may not have been ready (right after an update), or
+            # the hub link is added to the event later; past the window it becomes too_old.
+            outcome = not meta.get("kb_status") or (
+                meta.get("kb_status") == "no_hub"
+                and (now - (_date(meta.get("kb_checked_at")) or now - timedelta(hours=2))).total_seconds() >= 3600)
             if not (rematch or outcome):
                 continue
             identity = path.parent.name
@@ -2802,7 +2806,7 @@ class MeetingArchive:
                         changes.update(knowledge_hub.write(found[0], found[1], identity, started.strftime("%Y-%m-%d"),
                                                            title, self.outcome_markdown(detail)))
                     else:
-                        changes["kb_status"] = "no_hub"
+                        changes.update(kb_status="no_hub", kb_checked_at=now.isoformat(timespec="seconds"))
                 with self.lock:
                     current = _json(path, {})
                     if current:

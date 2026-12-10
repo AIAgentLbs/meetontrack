@@ -3,6 +3,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -55,7 +56,7 @@ class CallOutcomeTests(unittest.TestCase):
         folder = self.base / "reports" / "m-1"
         folder.mkdir(parents=True)
         (folder / "report.json").write_text(json.dumps({"twenty_status": "needs_choice", "twenty_candidates": []}))
-        detail = {"meeting_id": "m-1", "title": "Олег / Михаил", "started_at": "2026-12-08T14:03:42Z",
+        detail = {"meeting_id": "m-1", "title": "Олег / Михаил", "started_at": datetime.now(timezone.utc).isoformat(),
                   "journal": [{"category": "DECISION", "text": "Созвониться в пятницу"}], "transcript": []}
         archive.memo_plan = lambda d: {"memo_markdown": MEMO}
         sent = []
@@ -74,6 +75,29 @@ class CallOutcomeTests(unittest.TestCase):
                          ("sent", TWENTY_REMATCH, "pushed"))
         self.assertNotIn("mail_status", report, "only the CRM channel's fields are taken")
         self.assertIn("Созвониться в пятницу", wrote.call_args.args[5])
+
+    def test_no_hub_is_checked_again_after_an_hour(self):
+        """The calendar was not ready right after an update: the hub is found on a later pass, not never."""
+        archive = MeetingArchive(self.base / "recordings", self.base / "archive", self.base / "reports", self.base / "config")
+        folder = self.base / "reports" / "m-2"
+        folder.mkdir(parents=True)
+        (folder / "report.json").write_text(json.dumps({"mail_status": "sent"}))
+        detail = {"meeting_id": "m-2", "title": "Олег", "started_at": datetime.now(timezone.utc).isoformat(),
+                  "journal": [], "transcript": []}
+        memo = {"memo_markdown": ""}
+        archive.memo_plan = lambda d: memo
+        with patch.object(archive, "report_detail", return_value=detail), \
+                patch.object(archive, "_ready_for_delivery", return_value=True), \
+                patch("knowledge_hub.write", return_value={"kb_status": "pushed", "kb_path": "x.md"}):
+            self.assertEqual(archive.sync_call_outcomes(self.roots), 1)
+            self.assertEqual(json.loads((folder / "report.json").read_text())["kb_status"], "no_hub")
+            memo["memo_markdown"] = MEMO
+            self.assertEqual(archive.sync_call_outcomes(self.roots), 0, "not again within the hour")
+            report = json.loads((folder / "report.json").read_text())
+            report["kb_checked_at"] = (datetime.now().astimezone() - timedelta(hours=2)).isoformat()
+            (folder / "report.json").write_text(json.dumps(report))
+            self.assertEqual(archive.sync_call_outcomes(self.roots), 1)
+        self.assertEqual(json.loads((folder / "report.json").read_text())["kb_status"], "pushed")
 
 
 if __name__ == "__main__":
