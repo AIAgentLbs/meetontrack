@@ -465,6 +465,21 @@ class BinaryLookupTests(unittest.TestCase):
         for place in listed:
             self.assertIn(os.path.expanduser(place), candidates)
 
+    def test_every_copy_on_path_and_the_codex_desktop_app_are_candidates(self):
+        """MEETONTRACK-250: an old shim first on PATH hid the Codex desktop app's newer CLI on Windows."""
+        with tempfile.TemporaryDirectory() as root:
+            old, new, app = Path(root, "old"), Path(root, "new"), Path(root, "OpenAI/Codex/bin/5449c1f0/codex.exe")
+            for folder in (old, new, app.parent):
+                folder.mkdir(parents=True)
+            for tool in (old / "codex", new / "codex", app):
+                tool.write_text("")
+                tool.chmod(0o755)
+            env = {"PATH": os.pathsep.join([str(old), str(new)]), "LOCALAPPDATA": root}
+            with patch.dict(os.environ, env), patch.object(ai_providers, "WINDOWS", True):
+                candidates = [str(path) for path in ai_providers.CODEX.candidates() if path]
+        for tool in (old / "codex", new / "codex", app):
+            self.assertIn(str(tool), candidates)
+
 
 CTX = {"model_info": {"general.architecture": "a1", "a1.context_length": 8192}}
 

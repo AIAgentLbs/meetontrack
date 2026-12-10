@@ -94,7 +94,11 @@ class _Binary:
 
     def candidates(self):
         listed = [Path(os.path.expanduser(place)) for place in TOOL_LOCATIONS[self.name]]
-        return [*listed, shutil.which(self.name)]
+        if WINDOWS and self.name == "codex" and os.environ.get("LOCALAPPDATA"):  # the Codex desktop app keeps its CLI in a hash folder (MEETONTRACK-250)
+            listed += sorted(Path(os.environ.get("LOCALAPPDATA", "")).glob("OpenAI/Codex/bin/*/codex.exe"))
+        # every copy on PATH, not only the first: an old npm shim must not hide a newer install (MEETONTRACK-250)
+        on_path = [shutil.which(self.name, path=folder) for folder in os.environ.get("PATH", "").split(os.pathsep) if folder]
+        return [*listed, *on_path, shutil.which(self.name)]
 
     def __call__(self):
         if os.environ.get(self.env_name):
