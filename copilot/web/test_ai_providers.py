@@ -247,7 +247,7 @@ class ClaudeTests(unittest.TestCase):
         self.assertEqual((one["id"], one["efforts"], [s["id"] for s in one["speeds"]]), ("alias-one", ["lo", "hi"], ["fastMode"]))
         self.assertEqual((plain["efforts"], plain["speeds"], plain["problem"]), ([], [], ""))
         self.assertTrue(plain["speed_reason"])
-        self.assertIsNone(one["image"])
+        self.assertTrue(one["image"])  # Claude models read images via the Read tool
         self.assertTrue(vague["problem"])
 
     def test_a_claude_code_older_than_restricted_is_unavailable_and_never_started(self):
