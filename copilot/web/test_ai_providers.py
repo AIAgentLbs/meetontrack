@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 import ai_providers
 from ai_providers import (AIChoiceError, AIService, AntigravityAdapter, ApiKeyAdapter, ClaudeAdapter, CodexAdapter,
+                          CustomApiAdapter,
                           OllamaAdapter, Result)
 
 PY = sys.executable
@@ -530,6 +531,33 @@ class ApiKeyTests(unittest.TestCase):
                 adapter.call(choice, "x", timeout=5, roots=("/repo",))
         finally:
             httpd.shutdown(); httpd.server_close()
+
+    def test_custom_provider_is_chosen_by_its_base_url_without_a_key(self):  # MEETONTRACK-255
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_GET(self):
+                body = json.dumps({"data": [{"id": "local-llama"}]} if "Authorization" not in self.headers
+                                  else {"error": "no key expected"}).encode()
+                self.send_response(200 if self.path == "/v1/models" else 404); self.end_headers(); self.wfile.write(body)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / "config.json"
+            config.write_text(json.dumps({"ai": {"choice": {"provider": "codex"}}, "other": 1}))
+            adapter = CustomApiAdapter(MemoryStore(), config)
+            try:
+                self.assertTrue(adapter.discover()["needs_base_url"])
+                for bad in ("ftp://host/v1", "http://user:pw@host/v1", "localhost:4000"):
+                    with self.assertRaises(ValueError):
+                        adapter.set_base_url(bad)
+                adapter.set_base_url(f"http://127.0.0.1:{httpd.server_port}/v1/")
+                found = adapter.discover()
+                self.assertEqual([m["id"] for m in found["models"]], ["local-llama"])
+                saved = json.loads(config.read_text())
+                self.assertEqual((saved["other"], saved["ai"]["choice"], saved["ai"]["custom_base_url"]),
+                                 (1, {"provider": "codex"}, f"http://127.0.0.1:{httpd.server_port}/v1"))
+            finally:
+                httpd.shutdown(); httpd.server_close()
 
 
 CTX = {"model_info": {"general.architecture": "a1", "a1.context_length": 8192}}

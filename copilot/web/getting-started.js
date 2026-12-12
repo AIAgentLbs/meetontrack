@@ -112,7 +112,8 @@
     else if (found?.state === "unavailable") {
       box.append(node("p", word("Unavailable: ", "Недоступно: ") + plainError(found.reason)));
       if (found.needs_sign_in) box.append(signInButton(draft.provider, found.label));
-      if (found.needs_key) box.append(keyForm(draft.provider, found.label));
+      if (found.needs_base_url || (draft.provider === "custom" && found.needs_key)) box.append(customForm(draft.provider));
+      else if (found.needs_key) box.append(keyForm(draft.provider, found.label));
     }
     else if (found) {
       const model = found.models.find(item => item.id === draft.model && !item.problem);
@@ -126,7 +127,8 @@
       if (model && !model.efforts.length) box.append(node("p", word("This model has no effort levels.", "У этой модели нет уровней рассуждений.")));
       if (model && !model.speeds.length) box.append(node("p", word("Speed: ", "Скорость: ") + model.speed_reason));
       if (found.plan) box.append(node("p", word("Plan: ", "Тариф: ") + found.plan));
-      if (found.plan === "API key") box.append(keyForm(draft.provider, found.label, true));
+      if (draft.provider === "custom") box.append(customForm(draft.provider, true));
+      else if (found.plan === "API key") box.append(keyForm(draft.provider, found.label, true));
       ready = Boolean(model) && (!model.efforts.length || draft.effort) && (!model.speeds.length || draft.speed);
     }
     const save = node("button", word("Save", "Сохранить")); save.type = "button"; save.className = "quiet-button"; save.disabled = !ready;
@@ -178,6 +180,23 @@
     wrap.append(field, save);
     if (!replace) wrap.append(node("p", word(`Your text goes to ${label} with this key; the key stays on this computer.`,
       `Текст уходит в ${label} с этим ключом; сам ключ хранится только на этом компьютере.`)));
+    return wrap;
+  }
+  /* Your own OpenAI-compatible server (MEETONTRACK-255): its base URL, and a key only if it asks for one. */
+  function customForm(provider, replace = false) {
+    const wrap = node("div"), url = node("input"), key = node("input"), save = node("button", replace ? word("Change server", "Сменить сервер") : word("Connect", "Подключить"));
+    url.type = "url"; url.placeholder = "http://localhost:4000/v1"; url.setAttribute("aria-label", word("Base URL", "Базовый адрес (base URL)"));
+    key.type = "password"; key.autocomplete = "off"; key.placeholder = word("API key, if the server needs one", "API-ключ, если сервер его требует");
+    key.setAttribute("aria-label", key.placeholder);
+    save.type = "button"; save.className = "quiet-button";
+    save.addEventListener("click", async () => {
+      if (!url.value.trim()) return;
+      save.disabled = true;
+      try {options[provider] = (await api("/api/ai/key", {provider, key: key.value, base_url: url.value})).options; renderAI();}
+      catch (error) {$("ai-choice-message").textContent = plainError(error); save.disabled = false;}
+    });
+    wrap.append(url, key, save, node("p", word("Any server with the OpenAI chat API: LiteLLM, vLLM, a company gateway. Your text goes to that server; the key stays on this computer.",
+      "Любой сервер с чат-API OpenAI: LiteLLM, vLLM, шлюз компании. Текст уходит на этот сервер; ключ хранится только на этом компьютере.")));
     return wrap;
   }
   function renderAI() {$("ai-card").replaceChildren(aiCard());}

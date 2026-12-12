@@ -31,6 +31,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -904,6 +905,7 @@ class ApiKeyAdapter:
     Stateless like Ollama, so a kept conversation is held here."""
     reads_files, web_search, takes_rules = False, False, True
     recorder = False  # the Mac recorder (Summary/LLMBackend.swift) does not reach these yet (MEETONTRACK-7)
+    key_required = True
     SESSIONS, HISTORY = 8, 40
 
     def __init__(self, name, label, base, store=None):
@@ -939,14 +941,14 @@ class ApiKeyAdapter:
         return f"{self.base}|{hashlib.sha256(key.encode()).hexdigest()[:16] if key else ''}"
 
     def _request(self, path, payload=None, timeout=20):
-        headers = {"Authorization": f"Bearer {self.key()}", "Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {self.key()}"} if self.key() else {})}
         data = None if payload is None else json.dumps(payload).encode("utf-8")
         with urllib.request.urlopen(urllib.request.Request(self.base + path, data=data, headers=headers),
                                     timeout=timeout) as response:
             return json.loads(response.read(OUTPUT_LIMIT).decode("utf-8"))
 
     def discover(self, env=None):
-        if not self.key():
+        if not self.key() and self.key_required:
             return {**_unavailable(self, f"Enter your {self.label} API key."), "needs_key": True}
         try:
             listed = self._request("/models", timeout=DISCOVERY_TIMEOUT)
@@ -1010,9 +1012,45 @@ class ApiKeyAdapter:
         return Reply(text, reply.get("model") or choice["model"], session)
 
 
+class CustomApiAdapter(ApiKeyAdapter):
+    """Any OpenAI-compatible endpoint by its base URL: a local gateway, LiteLLM, vLLM (MEETONTRACK-255).
+    The URL lives in config.json `ai.custom_base_url`; the key, optional here, in the Keychain / DPAPI."""
+    key_required = False
+
+    def __init__(self, store=None, config=None):
+        super().__init__("custom", "Custom (OpenAI-compatible)", "", store)
+        self.config = Path(config) if config else _home() / ".config/meeting-copilot/config.json"
+
+    @property
+    def base(self):
+        try:
+            section = json.loads(self.config.read_text(encoding="utf-8")).get("ai")
+        except (OSError, ValueError, AttributeError):
+            return ""
+        value = section.get("custom_base_url") if isinstance(section, dict) else None
+        return value.rstrip("/") if isinstance(value, str) else ""
+
+    @base.setter
+    def base(self, value):
+        pass  # read from config.json on every use
+
+    def set_base_url(self, url):
+        url = str(url or "").strip().rstrip("/")
+        parsed = urllib.parse.urlsplit(url)
+        if url and (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username
+                    or parsed.password or parsed.query or parsed.fragment or len(url) > 500):
+            raise ValueError("Enter the base URL, such as http://localhost:4000/v1")
+        AISettings(self.config)._update(lambda section: section.__setitem__("custom_base_url", url))
+
+    def discover(self, env=None):
+        if not self.base:
+            return {**_unavailable(self, "Enter the base URL of your OpenAI-compatible server."), "needs_base_url": True}
+        return super().discover(env)
+
+
 def default_adapters():
     return [CodexAdapter(), ClaudeAdapter(), AntigravityAdapter(), OllamaAdapter(),
-            *(ApiKeyAdapter(*entry) for entry in API_PROVIDERS)]
+            *(ApiKeyAdapter(*entry) for entry in API_PROVIDERS), CustomApiAdapter()]
 
 
 @contextmanager
@@ -1291,11 +1329,16 @@ class AIService:
             return None
         return adapter.open_live(ticket.choice, rules, executable=ticket.executable, env=self.env)
 
-    def set_key(self, provider, key):
-        """Keep (or, when empty, forget) the API key of an API-key provider and read its models again."""
+    def set_key(self, provider, key, base_url=None):
+        """Keep (or, when empty, forget) the API key of an API-key provider and read its models again.
+        The custom provider also takes its base URL (MEETONTRACK-255)."""
         adapter = self.adapters.get(provider)
         if not hasattr(adapter, "set_key"):
             raise ValueError("This AI tool does not take an API key")
+        if base_url is not None:
+            if not hasattr(adapter, "set_base_url"):
+                raise ValueError("This AI tool has a fixed address")
+            adapter.set_base_url(base_url)
         adapter.set_key(key)
         return self.options(provider, refresh=True)
 
