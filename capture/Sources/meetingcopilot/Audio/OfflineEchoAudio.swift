@@ -227,10 +227,15 @@ enum OfflineEchoAudio {
             }
             if let readError { throw readError }
             if let error { throw error }
-            guard status != .error, Int(output.frameLength) == wanted else {
+            // The resampler can end one frame short of the rounded length
+            // (44.1 kHz tails with a .5-.6 fraction). Only at the very end of
+            // the source is that silence, not a lost read (MEETONTRACK-258).
+            let missing = wanted - Int(output.frameLength)
+            let atEnd = max(position, start) + Int64(wanted) == totalFrames && file.framePosition >= file.length
+            guard status != .error, missing == 0 || (atEnd && missing <= 2) else {
                 throw ProcessingError.truncated
             }
-            for i in 0..<wanted { samples[lead + i] = output.floatChannelData![0][i] }
+            for i in 0..<Int(output.frameLength) { samples[lead + i] = output.floatChannelData![0][i] }
             return samples
         }
     }

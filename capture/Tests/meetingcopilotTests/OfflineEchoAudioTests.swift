@@ -155,6 +155,18 @@ struct OfflineEchoAudioTests {
         #expect(try read(result.microphone).count == 16005)
     }
 
+    @Test("A resampler that ends one frame short of the rounded length is not a truncated recording")
+    func resamplerShortTail() throws {
+        let dir = try folder()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("audio.caf")
+        // 132307 frames at 44.1 kHz round to 48003 at 16 kHz; AVAudioConverter yields 48002 (MEETONTRACK-258).
+        try write(source, rate: 44100, channels: [.init(repeating: 0.1, count: 132307), .init(repeating: 0, count: 132307)])
+        let result = try OfflineEchoAudio.prepare(microphone: .init(url: source), system: .init(url: source, channel: 1), in: dir)
+        #expect(result.frames == 48003)
+        #expect(try read(result.microphone).count == 48003)
+    }
+
     @Test("Cancelling offline processing removes derived audio and keeps sources")
     func cancellation() async throws {
         let dir = try folder()
