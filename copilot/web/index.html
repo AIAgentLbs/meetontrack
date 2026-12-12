@@ -104,6 +104,12 @@
           <button type="button" class="quiet-button" id="markdown-off" data-i18n="markdown.off" hidden>Не копировать</button>
           <p id="markdown-status" role="status"></p>
         </section>
+        <section id="kb-settings" aria-labelledby="kb-heading">
+          <h3 id="kb-heading" data-i18n="kb.heading">База знаний</h3>
+          <label class="switch-label"><input type="checkbox" id="kb-push" checked><span data-i18n="kb.push">Отправлять итоги звонков в удалённый репозиторий (git push)</span></label>
+          <p data-i18n="kb.help">Итоги звонка записываются рядом с карточкой клиента, которую называет памятка или событие, и коммитятся. Без этого переключателя коммит остаётся у вас, а push вы делаете сами.</p>
+          <p id="kb-status" role="status"></p>
+        </section>
         <section id="delivery-settings" class="delivery-settings" aria-labelledby="delivery-settings-heading">
           <h3 id="delivery-settings-heading" data-delivery-text="heading">Хранение и доставка отчетов</h3>
           <p data-delivery-text="local">Записи и отчеты сохраняются на компьютере. Облачные сервисы подключать необязательно.</p>

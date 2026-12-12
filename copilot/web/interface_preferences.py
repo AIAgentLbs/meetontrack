@@ -18,6 +18,8 @@ CHOICES = {
     and len(set(value)) == len(value),
     # Local MCP server (MEETONTRACK-214): AI apps on this computer may read meetings. Off unless set to true.
     "ai_apps_read": lambda value: isinstance(value, bool),
+    # Knowledge hub (MEETONTRACK-256): push the committed call outcome. On unless set to false.
+    "kb_push": lambda value: isinstance(value, bool),
     # Markdown copy of each meeting (MEETONTRACK-219): an existing absolute folder, or "" for off.
     "markdown_folder": lambda value: isinstance(value, str)
     and (value == "" or (Path(value).is_absolute() and Path(value).is_dir())),
@@ -41,7 +43,7 @@ def save_preferences(config_path: Path, change) -> dict:
     if not isinstance(change, dict) or not change or any(key not in CHOICES or not CHOICES[key](value)
                                                           for key, value in change.items()):
         raise ValueError("Send interface_language (en or ru), transcript_hidden (true or false), "
-                         "call_overview_statuses (a list of open, clarify, resolved), ai_apps_read (true or false) and/or markdown_folder (an existing folder, or empty)")
+                         "call_overview_statuses (a list of open, clarify, resolved), ai_apps_read (true or false), kb_push (true or false) and/or markdown_folder (an existing folder, or empty)")
     private_dir(config_path.parent)
     with _WRITE_LOCK, _file_lock(config_path.with_name(config_path.name + ".lock")):
         try:

@@ -1041,6 +1041,8 @@ let recognitionResumeError = "";
 let noteBusy = false;
 let chatPinnedToLatest = true;
 Object.assign(translations.en, {
+  "kb.heading": "Knowledge base", "kb.push": "Push call outcomes to the remote repository (git push)",
+  "kb.help": "A call outcome is written next to the client card its memo or event names, and committed. With this off the commit stays with you and you push yourself.",
   "ai_apps.heading": "AI apps", "ai_apps.read": "Let AI apps read your meetings",
   "ai_apps.help": "Claude Code, Codex, Cursor and other apps on this computer can search and read your meetings, transcripts and summaries, and ask questions across them. They cannot change anything. An app may send what it reads to its own online model.",
   "ai_apps.command_help": "Add MeetOnTrack as a local MCP server. For Claude Code, run in a terminal:",
@@ -1075,6 +1077,8 @@ Object.assign(translations.en, {
   "library.rebuild_failed": "Could not build the analysis. Check AI access in Getting started; it is retried automatically."
 });
 Object.assign(translations.ru, {
+  "kb.heading": "База знаний", "kb.push": "Отправлять итоги звонков в удалённый репозиторий (git push)",
+  "kb.help": "Итоги звонка записываются рядом с карточкой клиента, которую называет памятка или событие, и коммитятся. Без этого переключателя коммит остаётся у вас, а push вы делаете сами.",
   "ai_apps.heading": "ИИ-приложения", "ai_apps.read": "Разрешить ИИ-приложениям читать встречи",
   "ai_apps.help": "Claude Code, Codex, Cursor и другие приложения на этом компьютере смогут искать и читать встречи, стенограммы и итоги и задавать по ним вопросы. Изменять ничего не смогут. Приложение может отправить прочитанное своей онлайн-модели.",
   "ai_apps.command_help": "Добавьте MeetOnTrack как локальный MCP-сервер. Для Claude Code выполните в терминале:",
@@ -4171,6 +4175,10 @@ markdown.choose?.addEventListener("click", async () => {
   }
 });
 markdown.off?.addEventListener("click", () => { void saveMarkdownFolder(""); });
+const kbPush = document.querySelector("#kb-push");
+kbPush?.addEventListener("change", () => {  // MEETONTRACK-256
+  void savePreference({ kb_push: kbPush.checked }, document.querySelector("#kb-status"));
+});
 
 function applyPreferences(preferences) {
   // No en/ru saved (absent or the native "auto"): keep this browser's language, as before.
@@ -4180,6 +4188,7 @@ function applyPreferences(preferences) {
     applyTranscriptHidden(preferences.transcript_hidden);
   }
   showMarkdownFolder(preferences.markdown_folder || "");
+  if (kbPush) kbPush.checked = preferences.kb_push !== false;
   const statuses = preferences.call_overview_statuses;
   if (Array.isArray(statuses) && statuses.join() !== BOARD_STATUSES.filter((item) => boardStatuses.has(item)).join()) {
     boardStatuses = new Set(BOARD_STATUSES.filter((item) => statuses.includes(item)));

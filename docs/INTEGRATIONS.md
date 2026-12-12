@@ -33,8 +33,8 @@ knowledge base (`copilot/web/knowledge_hub.py`).
   an upstream and the working tree has no other uncommitted tracked change; with your own unfinished
   changes it commits and leaves the push to you. A rejected push is retried once after
   `pull --rebase`; a failed rebase is aborted.
-- Today there is no switch to keep the commit but skip the push: work in a branch without an
-  upstream to get that.
+- Settings, Knowledge base, "Push call outcomes to the remote repository" (config.json `kb_push`,
+  on by default): turned off, the outcome is still committed and the push is left to you.
 - A call without a hub found is checked again hourly for 14 days, so a hub named later is picked up.
 
 ## MCP server (AI apps read your meetings)

@@ -2769,7 +2769,8 @@ class MeetingArchive:
                 parts += ["", f"## {heading}", *(f"- {item}" for item in items)]
         return "\n".join(parts) + "\n\nЗаписано MeetOnTrack.\n"
 
-    def sync_call_outcomes(self, roots: list[tuple[str, str]], *, limit: int = 3, days: int = 14) -> int:
+    def sync_call_outcomes(self, roots: list[tuple[str, str]], *, limit: int = 3, days: int = 14,
+                           push: bool = True) -> int:
         """Background pass (MEETONTRACK-204, -242): old calls waiting for a CRM pick are matched once more with
         the event, guest and note links, and a delivered call's outcome goes to the hub its memo names."""
         import knowledge_hub
@@ -2813,7 +2814,7 @@ class MeetingArchive:
                     if found:
                         title = re.sub(r"\s+", " ", str(detail.get("title") or ""))[:80]
                         changes.update(knowledge_hub.write(found[0], found[1], identity, started.strftime("%Y-%m-%d"),
-                                                           title, self.outcome_markdown(detail)))
+                                                           title, self.outcome_markdown(detail), push=push))
                     else:
                         changes.update(kb_status="no_hub", kb_checked_at=now.isoformat(timespec="seconds"))
                 with self.lock:

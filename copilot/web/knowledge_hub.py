@@ -52,8 +52,8 @@ def find_hub(text: str, roots: list[tuple[str, str]]) -> tuple[Path, Path] | Non
     return hubs[hub], hub
 
 
-def write(root: Path, hub: Path, meeting_id: str, day: str, title: str, markdown: str) -> dict:
-    """Write the outcome next to the hub and link it; commit and push in a git repository."""
+def write(root: Path, hub: Path, meeting_id: str, day: str, title: str, markdown: str, *, push: bool = True) -> dict:
+    """Write the outcome next to the hub and link it; commit, and push unless turned off (MEETONTRACK-256)."""
     marker = f"<!-- meetontrack:{meeting_id} -->"
     outcome = hub.parent / f"{day}-call.md"
     if outcome.exists() and marker not in outcome.read_text(encoding="utf-8", errors="ignore"):
@@ -77,7 +77,7 @@ def write(root: Path, hub: Path, meeting_id: str, day: str, title: str, markdown
             return result
         result["kb_status"] = "committed"
         clean = git("diff", "--quiet").returncode == 0 and git("diff", "--cached", "--quiet").returncode == 0
-        if not clean or git("rev-parse", "--abbrev-ref", "@{u}").returncode != 0:
+        if not push or not clean or git("rev-parse", "--abbrev-ref", "@{u}").returncode != 0:
             return result  # the person's own unfinished changes, or no upstream: their push, not ours
         if git("push", timeout=60).returncode != 0:
             if git("pull", "--rebase", timeout=60).returncode != 0:

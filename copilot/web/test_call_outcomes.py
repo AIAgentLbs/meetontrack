@@ -51,6 +51,22 @@ class CallOutcomeTests(unittest.TestCase):
                          ["clients/oleg/2026-12-08-call.md", "clients/oleg/PROFILE.md"])
         self.assertIn("other.md", git(self.repo, "status", "--short"), "the owner's edit stays uncommitted")
 
+    def test_push_follows_the_kb_push_switch(self):  # MEETONTRACK-256
+        (self.repo / "other.md").write_text("draft\n")  # a clean tree, so only the switch decides
+        remote = self.base / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+        git(self.repo, "remote", "add", "origin", str(remote))
+        git(self.repo, "push", "-q", "-u", "origin", "HEAD")
+        root, hub = knowledge_hub.find_hub(MEMO, self.roots)
+        with patch.dict("os.environ", {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                                       "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}):
+            kept = knowledge_hub.write(root, hub, "MEETING-1", "2026-12-08", "Олег", "# Итоги", push=False)
+            self.assertEqual(kept["kb_status"], "committed")
+            self.assertIn("ahead 1", git(self.repo, "status", "-sb"))
+            pushed = knowledge_hub.write(root, hub, "MEETING-2", "2026-12-09", "Олег", "# Итоги")
+        self.assertEqual(pushed["kb_status"], "pushed")
+        self.assertNotIn("ahead", git(self.repo, "status", "-sb"))
+
     def test_background_pass_rematches_once_and_writes_the_outcome(self):
         archive = MeetingArchive(self.base / "recordings", self.base / "archive", self.base / "reports", self.base / "config")
         folder = self.base / "reports" / "m-1"

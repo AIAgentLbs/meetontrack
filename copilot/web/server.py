@@ -3429,7 +3429,8 @@ def delivery_loop() -> None:
                 last_full = time.monotonic()
                 ARCHIVE.retry_pending_deliveries()
                 # Old calls waiting for a CRM pick, and call outcomes for the hub the memo names (MEETONTRACK-204, -242).
-                ARCHIVE.sync_call_outcomes(knowledge_roots())
+                ARCHIVE.sync_call_outcomes(knowledge_roots(),
+                                           push=interface_preferences(CAPTURE_CONFIG_FILE).get("kb_push", True))
                 # A finished call still without its final transcript: make it
                 # again, as `meetingcopilot process` does (MEETONTRACK-189 step 7).
                 running = {job["session"] for job in STT.jobs() if job["state"] == "running"}
