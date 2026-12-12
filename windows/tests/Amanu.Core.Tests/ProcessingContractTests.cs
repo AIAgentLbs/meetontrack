@@ -208,4 +208,11 @@ public sealed class ProcessingContractTests
         Assert.DoesNotContain(filtered, segment => segment.Speaker == "me" && segment.Text.Contains("выпустить"));
         Assert.Contains(filtered, segment => segment.Text == "Согласен");
     }
+
+    [Theory]
+    [InlineData(0, 20)]        // No known length: the floor.
+    [InlineData(600, 20)]      // A 10-minute call still gets 20 minutes.
+    [InlineData(5436, 181.2)]  // The 90.6-minute call from MEETONTRACK-254: 2x.
+    public void Transcription_watchdog_is_twenty_minutes_or_twice_the_audio(double audioSeconds, double minutes) =>
+        Assert.Equal(minutes, TranscriptionWatchdog.Limit(audioSeconds).TotalMinutes, 3);
 }

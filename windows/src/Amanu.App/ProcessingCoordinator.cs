@@ -427,7 +427,9 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
 
         try
         {
-            var transcript = await RunPlanAsync(plan, audio, current, cancellationToken).ConfigureAwait(false);
+            var seconds = await AudioSecondsAsync(audio, cancellationToken).ConfigureAwait(false);
+            var limit = seconds > 0 ? TranscriptionWatchdog.Limit(seconds) : Timeout.InfiniteTimeSpan;
+            var transcript = await RunPlanAsync(plan, audio, provider => CreateCloud(provider, current, cache: true), current, limit, cancellationToken).ConfigureAwait(false);
             if (current.TranscriptEchoFilter && audio.BothSides)
                 transcript = transcript with { Segments = TranscriptEchoFilter.Filter(transcript.Segments) };
             if (transcript.Segments.All(segment => string.IsNullOrWhiteSpace(segment.Text)))
@@ -466,6 +468,14 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
             }
             return true;
         }
+        catch (TimeoutException stalled)
+        {
+            // The watchdog: failed, not waiting, so the person sees it and can retry with Finish.
+            await File.AppendAllTextAsync(Path.Combine(directory, "transcribe.log"),
+                $"{DateTimeOffset.UtcNow:O} watchdog: {stalled.Message}{Environment.NewLine}", cancellationToken).ConfigureAwait(false);
+            await GiveUpAsync(directory, stalled.Message, cancellationToken).ConfigureAwait(false);
+            return false;
+        }
         catch (ProcessingFailure failure)
         {
             await File.AppendAllTextAsync(Path.Combine(directory, "transcribe.log"),
@@ -491,23 +501,63 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
 
     /// <summary>
     /// The cloud first when the plan has one, and this computer's model only when
-    /// the cloud could not be reached or was busy — for this session alone.
+    /// the cloud could not be reached or was busy — for this session alone. Each
+    /// engine gets <paramref name="limit"/>; past it a <see cref="TimeoutException"/>
+    /// says the transcription did not finish.
     /// </summary>
-    private async Task<TranscriptDocument> RunPlanAsync(EnginePlan plan, SessionAudio audio, AppSettings current, CancellationToken cancellationToken)
+    internal async Task<TranscriptDocument> RunPlanAsync(EnginePlan plan, SessionAudio audio, Func<string, ITranscriptionEngine> createCloud,
+        AppSettings current, TimeSpan limit, CancellationToken cancellationToken)
     {
         if (plan.Cloud is { } cloud)
         {
             try
             {
-                return await CreateCloud(cloud, current, cache: true).TranscribeAsync(audio, cancellationToken).ConfigureAwait(false);
+                return await WatchedAsync(createCloud(cloud), audio, limit, cancellationToken).ConfigureAwait(false);
             }
             catch (ProcessingFailure failure) when (plan.Local is not null && failure.Kind != FailureKind.Recording)
             {
+                var message = T("Cloud transcription failed, transcribing on this computer…", "Облачная расшифровка не удалась, расшифровываю на этом компьютере…");
                 await File.AppendAllTextAsync(Path.Combine(audio.Directory, "transcribe.log"),
-                    $"{DateTimeOffset.UtcNow:O} {cloud} → {plan.Local}: {failure.Message}{Environment.NewLine}", cancellationToken).ConfigureAwait(false);
+                    $"{DateTimeOffset.UtcNow:O} {cloud} → {plan.Local}: {failure.Message}{Environment.NewLine}" +
+                    $"{DateTimeOffset.UtcNow:O} {message}{Environment.NewLine}", cancellationToken).ConfigureAwait(false);
+                Publish(audio.Directory, "transcribing", message, true);
             }
         }
-        return await CreateLocal(plan.Local!, current).TranscribeAsync(audio, cancellationToken).ConfigureAwait(false);
+        return await WatchedAsync(CreateLocal(plan.Local!, current), audio, limit, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<TranscriptDocument> WatchedAsync(ITranscriptionEngine engine, SessionAudio audio, TimeSpan limit, CancellationToken cancellationToken)
+    {
+        using var watchdog = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        watchdog.CancelAfter(limit);
+        try
+        {
+            // WaitAsync as well as the token: an engine stuck where it cannot see the token still lets the queue go on.
+            return await engine.TranscribeAsync(audio, watchdog.Token).WaitAsync(watchdog.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (watchdog.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(T(
+                $"Transcription did not finish: {EngineResolver.DisplayName(engine.Name)} gave no result in {limit.TotalMinutes:0} minutes. Press Finish to try again.",
+                $"Расшифровка не завершилась: нет результата от {EngineResolver.DisplayName(engine.Name)} за {limit.TotalMinutes:0} мин. Нажмите «Доделать», чтобы попробовать снова."));
+        }
+    }
+
+    /// <summary>The meeting's length: what meta.json says, or the longest track when a header says more.</summary>
+    private static async Task<double> AudioSecondsAsync(SessionAudio audio, CancellationToken cancellationToken)
+    {
+        try { return await ReadAudioSecondsAsync(audio, cancellationToken).ConfigureAwait(false); }
+        catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException or InvalidOperationException or FormatException)
+        {
+            return 0;  // Unknown length: the 20-minute floor would fail a long call, so the caller gives no limit.
+        }
+    }
+
+    private static async Task<double> ReadAudioSecondsAsync(SessionAudio audio, CancellationToken cancellationToken)
+    {
+        using var meta = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(audio.Directory, "meta.json"), cancellationToken).ConfigureAwait(false));
+        var recorded = meta.RootElement.TryGetProperty("duration_seconds", out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var seconds) ? seconds : 0;
+        return Math.Max(recorded, new[] { audio.Microphone, audio.System, audio.Single }.OfType<string>().Max(path => AudioPreprocessor.DurationSeconds(path)));
     }
 
     public ITranscriptionEngine CreateCloud(string provider, AppSettings current, bool cache)
