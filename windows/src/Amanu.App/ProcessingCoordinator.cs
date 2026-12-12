@@ -427,7 +427,8 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
 
         try
         {
-            var limit = TranscriptionWatchdog.Limit(await AudioSecondsAsync(audio, cancellationToken).ConfigureAwait(false));
+            var seconds = await AudioSecondsAsync(audio, cancellationToken).ConfigureAwait(false);
+            var limit = seconds > 0 ? TranscriptionWatchdog.Limit(seconds) : Timeout.InfiniteTimeSpan;
             var transcript = await RunPlanAsync(plan, audio, provider => CreateCloud(provider, current, cache: true), current, limit, cancellationToken).ConfigureAwait(false);
             if (current.TranscriptEchoFilter && audio.BothSides)
                 transcript = transcript with { Segments = TranscriptEchoFilter.Filter(transcript.Segments) };
@@ -544,6 +545,15 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
 
     /// <summary>The meeting's length: what meta.json says, or the longest track when a header says more.</summary>
     private static async Task<double> AudioSecondsAsync(SessionAudio audio, CancellationToken cancellationToken)
+    {
+        try { return await ReadAudioSecondsAsync(audio, cancellationToken).ConfigureAwait(false); }
+        catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException or InvalidOperationException or FormatException)
+        {
+            return 0;  // Unknown length: the 20-minute floor would fail a long call, so the caller gives no limit.
+        }
+    }
+
+    private static async Task<double> ReadAudioSecondsAsync(SessionAudio audio, CancellationToken cancellationToken)
     {
         using var meta = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(audio.Directory, "meta.json"), cancellationToken).ConfigureAwait(false));
         var recorded = meta.RootElement.TryGetProperty("duration_seconds", out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var seconds) ? seconds : 0;
