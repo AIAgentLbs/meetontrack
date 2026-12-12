@@ -34,6 +34,7 @@
     smtpGoogleHelp:["For Gmail SMTP, use an app password if your account supports it; it requires 2-Step Verification. Your usual Google password is not a substitute.","Для Gmail SMTP нужен пароль приложения, если он доступен вашему аккаунту; для него требуется двухэтапная аутентификация. Обычный пароль Google его не заменяет."],
     smtpGoogleDocs:["Google: app passwords and restrictions","Google: пароли приложений и ограничения"],
     checkSmtp:["Check SMTP without sending email","Проверить SMTP без отправки письма"],
+    driveLegend:["Google Drive: report copies","Google Drive: копии отчетов"],
     autoDrive:["Save reports to Google Drive automatically","Автоматически сохранять отчет на Google Drive"],
     folder:["Google Drive folder link or ID","Ссылка или ID папки Google Drive"],
     autoTelegram:["Send to connected Telegram","Отправлять в подключенный Telegram"],

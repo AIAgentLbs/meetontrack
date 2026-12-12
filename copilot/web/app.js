@@ -1459,7 +1459,8 @@ elements.recognitionResume.addEventListener("click", async () => {
   }
 });
 
-const deliveryChannelNames = { drive: "Google Drive", get gmail() { return uiLanguage === "ru" ? "Почта" : "Email"; }, telegram: "Telegram", twenty: "Twenty CRM" };
+// "reports", not meetings: a user took "Google Drive: not connected" for the meeting copy (MEETONTRACK-257).
+const deliveryChannelNames = { get drive() { return uiLanguage === "ru" ? "Google Drive: отчеты" : "Google Drive: reports"; }, get gmail() { return uiLanguage === "ru" ? "Почта" : "Email"; }, telegram: "Telegram", twenty: "Twenty CRM" };
 
 const deliveryResend = {};
 

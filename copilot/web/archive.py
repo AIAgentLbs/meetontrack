@@ -197,6 +197,7 @@ FINAL_RETRY_BACKOFF_MINUTES = (15, 60, 60)
 # The first send schedules a retry in 15 minutes; after retries 1 and 2 these.
 DELIVERY_RETRY_BACKOFF_MINUTES = (30, 60)
 FINAL_RETRIES = "final-retry.json"
+DRIVE_TRANSCRIPT = "transcript.txt"
 # What a send left in report.json; a refresh that sends nothing keeps all of it.
 # MEETONTRACK-146: what the Twenty CRM channel leaves in report.json.
 TWENTY_OUTCOME = ("twenty_status", "twenty_note_id", "twenty_target", "twenty_candidates", "twenty_choice",
@@ -2323,6 +2324,7 @@ class MeetingArchive:
             return "auth_required", {}
         files = [source / "index.html", source / "meeting-report.pdf"]
         files.extend(sorted((source / "assets").glob("*.jpg")))
+        files.extend(path for path in [source / DRIVE_TRANSCRIPT] if path.is_file())
         uploaded: dict[str, dict] = {}
         for path in files:
             if not path.is_file():
@@ -2445,6 +2447,13 @@ class MeetingArchive:
         reports_folder_id = str(settings.get("drive_folder_id") or "").strip()
         if not allowed("drive") or not has_pdf:
             reports_folder_id, local_drive, remote = "", None, ""
+        elif detail.get("transcript") and source.is_dir():
+            # The plain transcript goes to Drive next to the report (MEETONTRACK-257).
+            import mcp_server
+            try:
+                (source / DRIVE_TRANSCRIPT).write_text(mcp_server.transcript_text(detail) + "\n", encoding="utf-8")
+            except OSError:
+                pass
 
         # The API upload is authoritative: delivery proceeds only after Google
         # returns private webViewLink values for both report files.
@@ -2465,7 +2474,9 @@ class MeetingArchive:
             try:
                 destination_path = local_drive / folder_name
                 private_dir(destination_path)
-                for filename in ("index.html", "meeting-report.pdf"):
+                for filename in ("index.html", "meeting-report.pdf", DRIVE_TRANSCRIPT):
+                    if filename == DRIVE_TRANSCRIPT and not (source / filename).is_file():
+                        continue
                     shutil.copy2(source / filename, destination_path / filename)
                 source_assets = source / "assets"
                 if source_assets.is_dir():
@@ -2480,7 +2491,7 @@ class MeetingArchive:
             destination = f"{remote.rstrip('/')}/{folder_name}"
             command = [
                 shutil.which("rclone") or "/opt/homebrew/bin/rclone", "copy", str(source), destination,
-                "--include", "index.html", "--include", "meeting-report.pdf",
+                "--include", "index.html", "--include", "meeting-report.pdf", "--include", DRIVE_TRANSCRIPT,
                 "--include", "assets/**", "--create-empty-src-dirs",
             ]
             try:

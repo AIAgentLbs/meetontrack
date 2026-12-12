@@ -329,6 +329,23 @@ class DeliveryTests(unittest.TestCase):
         again.assert_not_called()
         self.assertEqual(later["mail_unread"], result["mail_unread"])
 
+    def test_local_drive_copy_carries_the_plain_transcript(self):  # MEETONTRACK-257
+        drive = Path(self.temporary.name) / "My Drive"
+        drive.mkdir()
+        (self.config / "delivery.json").write_text(json.dumps({"drive_local_path": str(drive / "Reports")}))
+        source = self.archive.reports_root / "meeting-1"
+        source.mkdir(parents=True)
+        (source / "index.html").write_text("<p>report</p>")
+        (source / "meeting-report.pdf").write_bytes(b"%PDF-test")
+        started = datetime.fromisoformat(self.detail["started_at"])
+        detail = {**self.detail, "transcript": [
+            {"speaker": "Анна", "text": "Начнём", "timestamp": (started + timedelta(seconds=65)).isoformat()}]}
+        result = self.archive.deliver(detail, {"pdf_path": str(source / "meeting-report.pdf")},
+                                      channels={"drive"}, manual=True)
+        self.assertEqual(result["drive_status"], "uploaded")
+        copied = next((drive / "Reports").glob("*/transcript.txt"))
+        self.assertEqual(copied.read_text(encoding="utf-8"), "[01:05] Анна: Начнём\n")
+
     def test_missing_drive_links_are_repaired_without_resending_successes(self):
         report_dir = self.archive.reports_root / "meeting-1"
         report_dir.mkdir()
