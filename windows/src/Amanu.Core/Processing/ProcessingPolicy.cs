@@ -62,6 +62,18 @@ public static class EngineResolver
         $"{DisplayName(engine)} не скачана — скачайте её в настройках.");
 }
 
+/// <summary>How long one transcription engine may run before the session is marked failed (MEETONTRACK-254).</summary>
+public static class TranscriptionWatchdog
+{
+    public static readonly TimeSpan Minimum = TimeSpan.FromMinutes(20);
+
+    // ponytail: engines report no progress, so this bounds the whole run: 20 minutes
+    // or 1.5x the audio, whichever is longer. A local run that waits behind a long live
+    // transcription can hit it; per-chunk progress heartbeats would replace it.
+    public static TimeSpan Limit(double audioSeconds) =>
+        TimeSpan.FromSeconds(Math.Max(Minimum.TotalSeconds, 1.5 * Math.Max(0, audioSeconds)));
+}
+
 public static class SpeakerNameValidator
 {
     public static bool Accept(string confidence, string quote, string transcript)

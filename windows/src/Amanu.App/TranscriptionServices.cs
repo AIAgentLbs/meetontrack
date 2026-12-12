@@ -350,13 +350,24 @@ public sealed class AssemblyAiTranscriptionEngine(
 
     private async Task<string> SubmitAsync(string source, bool multichannel, string directory, string? cachePath, CancellationToken cancellationToken)
     {
-        using var upload = await Http.SendAsync(httpClient, () =>
+        Task<HttpResponseMessage> Upload() => Http.SendAsync(httpClient, () =>
         {
             var request = new HttpRequestMessage(HttpMethod.Post, "https://api.assemblyai.com/v2/upload");
             request.Headers.TryAddWithoutValidation("authorization", apiKey);
             request.Content = new StreamContent(File.OpenRead(source));
             return request;
-        }, Service, cancellationToken).ConfigureAwait(false);
+        }, Service, cancellationToken);
+        HttpResponseMessage response;
+        try { response = await Upload().ConfigureAwait(false); }
+        catch (ProcessingFailure failure) when (failure.Unreachable)
+        {
+            // A dropped connection mid-upload ("Error while copying content to a stream")
+            // gets one more try before the session falls back; an HTTP answer such as a
+            // refused key never does (MEETONTRACK-254).
+            await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+            response = await Upload().ConfigureAwait(false);
+        }
+        using var upload = response;
         var uploadUrl = (await upload.Content.ReadFromJsonAsync<JsonElement>(cancellationToken).ConfigureAwait(false))
             .GetProperty("upload_url").GetString();
 
