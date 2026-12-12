@@ -904,7 +904,7 @@ class ApiKeyAdapter:
     """One provider behind an API key: models from GET /models, answers from POST /chat/completions.
     Stateless like Ollama, so a kept conversation is held here."""
     reads_files, web_search, takes_rules = False, False, True
-    recorder = False  # the Mac recorder (Summary/LLMBackend.swift) does not reach these yet (MEETONTRACK-7)
+    recorder = not WINDOWS  # the Mac recorder reaches these through POST /api/ai/recorder (MEETONTRACK-252)
     key_required = True
     SESSIONS, HISTORY = 8, 40
 

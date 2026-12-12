@@ -22,7 +22,15 @@ struct AIChoice: Equatable {
 
     /// Providers this app can run. Antigravity runs only under its own strict
     /// settings in an app-owned home (LLMBackend.antigravity).
-    static let runnable: Set<String> = ["codex", "claude", "antigravity", "ollama"]
+    static let runnable: Set<String> = Set(["codex", "claude", "antigravity", "ollama"]).union(served)
+
+    /// API-key providers: the app's own server makes the call with the key it keeps in
+    /// the Keychain (MEETONTRACK-252). The names of ai_providers.API_PROVIDERS plus
+    /// "custom"; test_ai_providers checks the two lists match.
+    static let served: Set<String> = [
+        "openai", "anthropic", "gemini", "deepseek", "kimi", "xai", "mistral", "qwen", "glm", "minimax",
+        "groq", "openrouter", "custom",
+    ]
 
     static func resolve(in config: [String: Any]?) -> AIResolution {
         guard

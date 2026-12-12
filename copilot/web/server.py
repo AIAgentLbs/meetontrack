@@ -59,7 +59,7 @@ from recording_health import default_guard, read_json
 from meet_participants import meet_active_speaker, meet_participant_labels
 from teams_participants import teams_one_to_one_name, teams_participant_labels
 from first_run import AIReadiness
-from ai_providers import AIChoiceError, AIService, SignIns
+from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, SignIns
 import contact_cards
 import memo_check
 from fact_check import FactChecks, extraction_rules, fetch_text, parse_claims, strip_claims, verify as verify_fact, with_speakers
@@ -3491,7 +3491,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
-        limit = 2_500_000 if urlparse(self.path).path == "/api/meeting-chat/import" else 50000
+        # A whole transcript reaches /api/ai/recorder in one prompt (MEETONTRACK-252).
+        limit = {"/api/meeting-chat/import": 2_500_000, "/api/ai/recorder": 8_000_000}.get(urlparse(self.path).path, 50000)
         if length <= 0 or length > limit:
             raise ValueError("Invalid request body")
         return json.loads(self.rfile.read(length).decode("utf-8"))
@@ -3765,6 +3766,17 @@ class Handler(BaseHTTPRequestHandler):
                 if base_url is not None and (not isinstance(base_url, str) or len(base_url) > 500):
                     raise ValueError("Enter the base URL")
                 self._json({"ok": True, "options": AI.set_key(str(payload.get("provider") or ""), key, base_url)})
+            elif path == "/api/ai/recorder":
+                # The Mac recorder's summary and speaker names with an API-key provider (MEETONTRACK-252):
+                # the key stays here, the recorder sends its system and user prompts.
+                system, prompt = payload.get("system"), payload.get("prompt")
+                if not isinstance(system, str) or not isinstance(prompt, str) or not prompt.strip():
+                    raise ValueError("Send system and prompt")
+                ticket = AI.resolve("summary")
+                if ticket.state == "ready" and not isinstance(AI.adapters[ticket.choice["provider"]], ApiKeyAdapter):
+                    raise ValueError("The recorder runs this provider itself")
+                reply = AI.run("summary", prompt, ticket, rules=system, timeout=1800)
+                self._json({"ok": True, "text": reply.text, "model": reply.model})
             elif path == "/api/ai/live_effort":
                 # Live tasks (the teleprompter) run the chosen model at this effort; '' means low (MEETONTRACK-234).
                 effort = payload.get("effort")

@@ -561,6 +561,23 @@ struct AIChoiceTests {
 
     // MARK: - helpers
 
+    // MARK: - API-key providers (MEETONTRACK-252)
+
+    @Test("An API-key provider runs through the app's server, found by its port file")
+    func apiKeyProviderIsServed() throws {
+        let backend = try ready(LLMBackend.resolve(
+            config: config(["provider": "openai", "model": "gpt-x", "effort": "", "speed": ""]),
+            tool: { _ in nil }))
+        #expect(backend.name == "openai" && backend.model == "gpt-x")
+
+        let home = try scratch()
+        #expect(LLMBackend.servedURL(home: home) == nil, "no running app, no URL")
+        let folder = home.appendingPathComponent(".local/share/meeting-copilot", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try "4567\n".write(to: folder.appendingPathComponent("server-port"), atomically: true, encoding: .utf8)
+        #expect(LLMBackend.servedURL(home: home)?.absoluteString == "http://127.0.0.1:4567/api/ai/recorder")
+    }
+
     private func ready(_ resolution: LLMBackendResolution) throws -> LLMBackend {
         guard case .ready(let backend) = resolution else {
             throw LLMError.malformedResponse("expected a runnable backend, got \(resolution)")

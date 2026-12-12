@@ -14,7 +14,7 @@ import Foundation
 /// request body, and no tools: CLIs run in a fresh empty folder with their
 /// tools, shell, MCP and web search turned off.
 struct LLMBackend {
-    /// The provider adapter: `codex`, `claude`, `antigravity` or `ollama`.
+    /// The provider adapter: `codex`, `claude`, `antigravity`, `ollama`, or an API-key provider.
     let name: String
     /// The model id that was asked for.
     let model: String
@@ -61,6 +61,8 @@ struct LLMBackend {
                     return .unavailable("antigravity offers no speed tier \(choice.speed)")
                 }
                 return .ready(antigravity(path: path, choice: choice, environment: environment))
+            case let provider where AIChoice.served.contains(provider):
+                return .ready(served(choice: choice))
             default:
                 return .ready(ollama(choice: choice, url: ollamaChatURL(environment: environment)))
             }
@@ -343,7 +345,7 @@ struct LLMBackend {
     }
 
     private static func ollamaPost(
-        _ url: URL, _ payload: [String: Any], timeout: TimeInterval
+        _ url: URL, _ payload: [String: Any], timeout: TimeInterval, label: String = "ollama"
     ) async throws -> [String: Any] {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -355,9 +357,35 @@ struct LLMBackend {
             throw LLMError.http(http.statusCode, text(data))
         }
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw LLMError.malformedResponse("ollama")
+            throw LLMError.malformedResponse(label)
         }
         return json
+    }
+
+    // MARK: - API-key providers, through the app's server (MEETONTRACK-252)
+
+    /// The running app's `/api/ai/recorder`, from the port file its server writes.
+    static func servedURL(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL? {
+        let file = home.appendingPathComponent(".local/share/meeting-copilot/server-port")
+        guard let text = try? String(contentsOf: file, encoding: .utf8),
+              let port = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)), (1...65535).contains(port)
+        else { return nil }
+        return URL(string: "http://127.0.0.1:\(port)/api/ai/recorder")
+    }
+
+    /// The key stays with the server that saved it: the recorder never reads it, so
+    /// no Keychain prompt, and the server runs the same chat call as the app does.
+    private static func served(choice: AIChoice) -> LLMBackend {
+        LLMBackend(name: choice.provider, model: choice.model) { system, prompt in
+            guard let url = servedURL() else {
+                throw LLMError.http(0, "MeetOnTrack is not running; open it so \(choice.provider) can be reached")
+            }
+            let json = try await ollamaPost(url, ["system": system, "prompt": prompt], timeout: 1800, label: choice.provider)
+            guard let text = json["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw LLMError.emptyResponse(choice.provider)
+            }
+            return LLMReply(text: text, model: json["model"] as? String ?? choice.model)
+        }
     }
 
     private static func ollama(choice: AIChoice, url: URL) -> LLMBackend {

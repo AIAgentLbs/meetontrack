@@ -104,6 +104,56 @@ class AISettingsAPITests(unittest.TestCase):
                     httpd.shutdown()
                     httpd.server_close()
 
+    def test_recorder_runs_an_api_key_provider_through_the_app(self):  # MEETONTRACK-252
+        from http.server import BaseHTTPRequestHandler
+        from ai_providers import ApiKeyAdapter
+        from test_ai_providers import MemoryStore
+        seen = []
+
+        class Provider(BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def reply(self, payload):
+                body = json.dumps(payload).encode(); self.send_response(200); self.end_headers(); self.wfile.write(body)
+            def do_GET(self):
+                self.reply({"data": [{"id": "chat-a"}]})
+            def do_POST(self):
+                seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.reply({"model": "chat-a", "choices": [{"message": {"content": "## Summary"}}]})
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        api = ApiKeyAdapter("demo", "Demo", f"http://127.0.0.1:{upstream.server_port}/v1", MemoryStore())
+        api.set_key("k")
+        with tempfile.TemporaryDirectory() as directory:
+            service = AIService(Path(directory) / "config.json", {}, adapters=[api, FakeAdapter()])
+            with patch.object(server, "AI", service), patch.object(server, "AI_READINESS", AIReadiness(service)):
+                httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+                threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+                def post(path, payload):
+                    connection = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5)
+                    connection.request("POST", path, json.dumps(payload), {"Content-Type": "application/json"})
+                    response = connection.getresponse()
+                    result = response.status, json.loads(response.read())
+                    connection.close()
+                    return result
+                try:
+                    post("/api/ai/choice", {"choice": {"provider": "demo", "model": "chat-a", "effort": "", "speed": ""}})
+                    status, body = post("/api/ai/recorder", {"system": "Write the memo.", "prompt": "Transcript"})
+                    self.assertEqual((status, body["text"], body["model"]), (200, "## Summary", "chat-a"))
+                    self.assertEqual(seen[-1]["messages"][0], {"role": "system", "content": "Write the memo."})
+                    self.assertEqual(post("/api/ai/recorder", {"system": "", "prompt": " "})[0], 400)
+                    post("/api/ai/choice", {"choice": {"provider": "fake", "model": "m1", "effort": "y", "speed": "quick"}})
+                    self.assertEqual(post("/api/ai/recorder", {"system": "", "prompt": "x"})[0], 400)  # the recorder runs it
+                finally:
+                    httpd.shutdown(); httpd.server_close(); upstream.shutdown(); upstream.server_close()
+
+    def test_swift_recorder_serves_every_api_key_provider(self):  # MEETONTRACK-252
+        import re
+        from ai_providers import API_PROVIDERS
+        swift = (Path(server.__file__).parents[2] / "capture/Sources/meetingcopilot/Summary/AIChoice.swift").read_text()
+        listed = re.search(r"static let served: Set<String> = \[([^\]]*)\]", swift).group(1)
+        self.assertEqual(set(re.findall(r'"([^"]+)"', listed)), {p[0] for p in API_PROVIDERS} | {"custom"})
+
     def test_panel_shows_the_check_snapshot_for_the_saved_choice(self):
         source = (Path(server.__file__).parent / "getting-started.js").read_text(encoding="utf-8")
         self.assertIn("checked = (aiState.check?.purposes || {})[purpose]", source)
