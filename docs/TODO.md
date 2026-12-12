@@ -63,7 +63,7 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
 - [ ] [MEETONTRACK-255](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-255/) (Backlog, medium): custom OpenAI-compatible provider by base URL.
 - [ ] [MEETONTRACK-256](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-256/) (Backlog, low): knowledge hub switch to commit without push.
 - [ ] [MEETONTRACK-257](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-257/) (Backlog, medium): copy of every meeting folder to Google Drive; separate UI wording from report delivery.
-- [ ] [MEETONTRACK-258](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-258/) (In Progress, urgent): Mac final transcript failed as "truncated" when 44.1 kHz audio resampled one frame short; fix 2ac0323, two meetings re-run.
+- [ ] [MEETONTRACK-258](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-258/) (Ready to deploy, urgent): Mac final transcript failed as "truncated" when 44.1 kHz audio resampled one frame short; fix 2ac0323, two meetings re-run.
 - [ ] [MEETONTRACK-250](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-250/) (released in 0.1.47, in Review, urgent): Windows Codex model list showed only old models because the first `codex` on PATH (an old npm shim) was used; now every PATH copy and the Codex desktop app CLI are candidates, newest wins (c5b146a).
 - [ ] [MEETONTRACK-249](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-249/) (released in 0.1.46, in Review, high): small and medium windows: Home, Past calls and the narrow board scroll; checked with scripts/check_layout.py at six sizes.
 - [ ] [MEETONTRACK-243](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-243/) (released in 0.1.46, in Review, high): mail subject and header in local time, not UTC (regression of 241).
