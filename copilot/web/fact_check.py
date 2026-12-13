@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 
 from google_context import json_payload
 from private_dirs import private_dir
-from speaker_edits import segment_id
+from speaker_edits import _seconds, segment_id
 
 CLAIM_RE = re.compile(r"(?m)^CLAIM_CAPTURE\s*[:—-]\s*(\{[^\n]*\})\s*$")
 STATUSES = ("checking", "confirmed", "unclear", "refuted")
@@ -97,8 +97,22 @@ def with_speakers(rows: list[dict], segments: list[dict]) -> list[dict]:
     for row in rows:
         spoken = row.get("segment") or {}
         now = current.get(segment_id({"source": spoken.get("source", ""), "timestamp": row.get("timestamp", "")}))
+        if now is None:
+            now = _nearest(segments or [], spoken.get("source", ""), row.get("timestamp", ""))
         resolved.append({**row, "segment": {key: str(now[key]) for key in SPEAKER_KEYS if now.get(key)}} if now else row)
     return resolved
+
+
+def _nearest(segments: list[dict], source: str, timestamp) -> dict | None:
+    """The final transcript's line on the same channel at the claim's moment: re-transcription
+    changes every start time, so the live line's id no longer matches (MEETONTRACK-261)."""
+    at = _seconds(timestamp)
+    if at is None:
+        return None
+    spoken = [(abs(start - at), segment) for segment in segments
+              if segment.get("source") == source and (start := _seconds(segment.get("timestamp"))) is not None]
+    gap, segment = min(spoken, key=lambda pair: pair[0], default=(None, None))
+    return segment if gap is not None and gap <= 30 else None
 
 
 def strip_claims(answer: str) -> str:

@@ -531,5 +531,25 @@ class ArchiveTests(unittest.TestCase):
         self.assertIn("Boris", archive._report_html({**detail, "fact_checks": manual}, []))
 
 
+class SpeakerLabelTests(unittest.TestCase):
+    """MEETONTRACK-261: reports named the far end "Собеседник 1" and the owner "microphone"."""
+
+    def test_row_takes_the_final_transcripts_speaker_after_retranscription(self):
+        row = {"timestamp": "2026-12-11T15:40:00.000+00:00",
+               "segment": {"source": "system", "speaker_label": "Собеседник 1", "speaker_id": "remote-1"}}
+        final = [{"source": "microphone", "timestamp": "2026-12-11T15:40:01+00:00", "speaker_label": "Я"},
+                 {"source": "system", "timestamp": "2026-12-11T15:39:58.4+00:00",
+                  "speaker_label": "Паша", "speaker_id": "remote-1"}]
+        self.assertEqual(fact_check.with_speakers([row], final)[0]["segment"]["speaker_label"], "Паша")
+        far = [{**final[1], "timestamp": "2026-12-11T15:45:00+00:00"}]
+        self.assertEqual(fact_check.with_speakers([row], far)[0]["segment"]["speaker_label"], "Собеседник 1")
+
+    def test_the_ai_reads_people_not_capture_channels(self):
+        import server
+        self.assertIn("] Я: привет", server.transcript_line({"source": "microphone", "timestamp": "t", "text": "привет"}))
+        self.assertIn("] Паша: да", server.transcript_line({"source": "system", "speaker": "Паша", "text": "да"}))
+        self.assertNotIn("system", server.transcript_line({"source": "system", "voice_id": "remote-2", "text": "да"}))
+
+
 if __name__ == "__main__":
     unittest.main()
