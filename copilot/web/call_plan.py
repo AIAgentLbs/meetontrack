@@ -118,11 +118,12 @@ class CallPlans:
         calendar: CalendarMeetings | None = None,
         app_plans: Callable[[], list[dict]] | None = None,
         bound_dir: Path | None = None,
+        labels_path: Path | None = None,
     ) -> None:
         self.config_path = config_path
         self.state_path = state_path
         self.lock = threading.RLock()
-        self.repositories = RepositoryPreparations(repositories_path) if repositories_path else None
+        self.repositories = RepositoryPreparations(repositories_path, labels_path) if repositories_path else None
         self.calendar = calendar
         self.app_plans = app_plans  # plans the memo writer wrote, matched to their calendar event by id
         # ponytail: one copy per bound recording, never pruned (the archive neither deletes nor expires a meeting)

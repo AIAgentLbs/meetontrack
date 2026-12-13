@@ -2599,7 +2599,7 @@ PLANS = CallPlans(PREPARATIONS_FILE, CALL_PLAN_STATE_FILE, ACTIVE_REPOS_FILE,
                                   oauth=lambda: GOOGLE_CONTEXT.native_oauth(), read_owner=True,
                                   on_owner=lambda names: fill_owner_name(CAPTURE_CONFIG_FILE, names)),
                  app_plans=lambda: MEMOS.plans(),  # late-bound: MEMOS is defined further down
-                 bound_dir=BOUND_MEMOS_DIR)
+                 bound_dir=BOUND_MEMOS_DIR, labels_path=MEMOS_FILE.with_name("preparation-labels.json"))
 TRANSLATIONS = LiveTranslation(lambda text: AI.run("live_translation", text, timeout=90).text)
 FRAMES = MeetingFrames(FRAMES_FILE)
 COPILOT = CodexSession(COPILOT_FILE)
@@ -2860,7 +2860,7 @@ def memo_language() -> str:
     return "ru" if re.match(r"(ru|russian)(?![a-z])", system, re.IGNORECASE) else "en"
 
 
-MEMOS = MemoWriter(MEMOS_FILE, AI, memo_sources, memo_language)
+MEMOS = MemoWriter(MEMOS_FILE, AI, memo_sources, memo_language, preparations=PLANS.repositories)
 
 
 def crm_destination() -> dict | None:

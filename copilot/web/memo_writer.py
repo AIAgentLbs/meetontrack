@@ -182,7 +182,9 @@ class MemoWriter:
     TICK = 60
     AI_TIMEOUT = 300
 
-    def __init__(self, path: Path, ai, gather: Callable[[dict], list[dict]], language: Callable[[], str]) -> None:
+    def __init__(self, path: Path, ai, gather: Callable[[dict], list[dict]], language: Callable[[], str],
+                 *, preparations=None) -> None:
+        self.preparations = preparations
         self.path, self.ai, self.gather, self.language = path, ai, gather, language
         self.lock = threading.Lock()
         self.run_lock = threading.Lock()
@@ -278,6 +280,8 @@ class MemoWriter:
                     continue
                 if not self._prepare(event_id, meeting, entry, start, now, busy, recheck):
                     return
+            if self.preparations:
+                self.preparations.label_upcoming(now.date(), self.ai, busy, self.AI_TIMEOUT)
         finally:
             self.run_lock.release()
 
