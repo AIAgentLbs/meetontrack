@@ -296,7 +296,7 @@ body:is([data-view="call"], [data-view="after"]) :is(#transcript-show, #swap-pan
 .earlier-hint { overflow-wrap: anywhere; }
 .earlier-empty { padding: 16px 0; color: var(--muted); }
 .dock { flex-shrink: 0; border-top: 1px solid var(--line); background: var(--surface); padding: 16px 0 20px; position: relative; }
-.dock .col { display: grid; gap: 12px; }
+.dock .col { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }  /* the track never grows past the window */
 .dock-row { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
 .dock-row .spacer { flex: 1; }
 .ask { display: flex; gap: 8px; }

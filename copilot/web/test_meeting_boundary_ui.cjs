@@ -36,7 +36,7 @@ const assert = require('assert/strict');
     res.end(fs.readFileSync(path.join(__dirname,file)));
   });
   await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
-  const browser = await chromium.launch({ headless: true })  // Playwright's own Chromium, on a Mac or a server;
+  const browser = await chromium.launch({ headless: true });  // Playwright's own Chromium, on a Mac or a server
   try {
     const page = await browser.newPage({viewport:{width:1440,height:1000}});
     const errors = []; page.on('pageerror', e => errors.push(e.message));
@@ -47,7 +47,7 @@ const assert = require('assert/strict');
     const button = page.locator('#new-meeting-button');
     const openNew = async () => { await page.locator('#menu-button').click(); await button.click(); };
     await button.waitFor({state:'attached',timeout:3000});
-    await page.locator('.boundary-provenance').filter({hasText:'Реплика пересекает границу'}).waitFor({timeout:3000});
+    await page.locator('.boundary-provenance').filter({hasText:'Реплика пересекает границу'}).waitFor({state:'attached',timeout:3000});  // the transcript is rendered; since the redesign it opens from Расшифровка
     await openNew();
     assert.equal(requests.length,0,'Opening confirmation must not start a meeting');
     assert.equal(await page.locator('#new-meeting-heading').textContent(),'Начать новую встречу?');

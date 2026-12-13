@@ -11,6 +11,8 @@ class Element {
   addEventListener(key,fn) {this.listeners[key]=fn;}
   replaceChildren(...children) {this.children=children;}
   append(...children) {this.children.push(...children);}
+  // The Settings AI block is built in script: register its ids like the HTML ones.
+  prepend(...children) {this.children.unshift(...children); for (const c of children) for (const x of [c, ...(c.children||[])]) if (x.id) elements.set(x.id,x);}
   focus() {this.focused=true;}
   scrollIntoView() {}
   close() {this.open=false;}
