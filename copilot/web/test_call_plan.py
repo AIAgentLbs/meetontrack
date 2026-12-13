@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from calendar_meetings import CalendarMeetings
-from call_plan import CallPlans
+from call_plan import CallPlans, _script, script_progress
 from repo_preparations import RepositoryPreparations
 
 APP_PLAN_FOR_EV1 = {
@@ -646,6 +646,46 @@ call_date: 2026-09-29
         self.assertIsNotNone(plans.snapshot(live))
         self.assertEqual((self.config.read_bytes(), self.config.stat().st_mtime_ns), before)
         self.assertEqual(list(self.root.glob("*-prep.md")), [])
+
+
+
+class ScriptTests(unittest.TestCase):  # MEETONTRACK-265
+    STEPS = [{"id": "s1", "title": "Открытие", "say": "Добрый день, я Иван из Примера, спасибо что нашли время на звонок"},
+             {"id": "s2", "title": "Вопрос", "say": "Расскажите, как сейчас устроена у вас работа с документами и сметами?"},
+             {"id": "s3", "title": "Итог", "say": "Давайте договоримся о следующем шаге: пилот на трех комплектах документов"}]
+
+    @staticmethod
+    def said(*lines, source="microphone"):
+        return [{"text": line, "source": source} for line in lines]
+
+    def statuses(self, segments):
+        steps, following = script_progress(self.STEPS, segments)
+        return [step["status"] for step in steps], following
+
+    def test_only_the_owners_microphone_counts_and_the_next_step_follows(self):
+        self.assertEqual(self.statuses(self.said("Добрый день, меня зовут Иван, Пример, спасибо что нашли время")),
+                         (["said", "open", "open"], "s2"))
+        self.assertEqual(self.statuses(self.said("как устроена работа с документами и сметами", source="system")),
+                         (["open", "open", "open"], "s1"))
+        provisional = [{"text": "Добрый день, я Иван из Примера, спасибо что нашли время", "source": "microphone",
+                        "provisional": True}]
+        self.assertEqual(self.statuses(provisional)[0][0], "open")
+
+    def test_a_step_passed_over_is_skipped(self):
+        self.assertEqual(self.statuses(self.said(
+            "добрый день, я Иван из Примера, спасибо что нашли время",
+            "предлагаю пилот на трех комплектах документов, договоримся о следующем шаге")), (["said", "skipped", "said"], ""))
+
+    def test_owner_file_script_steps_and_quoted_words(self):
+        script = _script({"talk_track_markdown": "- Открытие: «Иван, рад познакомиться, вы писали про проектную работу»\n"
+                                                 "### Потом\n1. **Цены** не называть\n"})
+        self.assertEqual(script["from"], "file")
+        self.assertEqual([(s["title"], s["say"]) for s in script["steps"]],
+                         [("Открытие", "«Иван, рад познакомиться, вы писали про проектную работу»"), ("", "Цены не называть")])
+        steps, _ = script_progress(script["steps"], self.said("Иван, рад познакомиться! Вы писали про проектную работу"))
+        self.assertEqual(steps[0]["status"], "said")
+        memo = _script({"talk_track_markdown": "- x: y", "script": {"kind": "pitch", "steps": [{"id": "s1", "say": "Hi"}]}})
+        self.assertEqual((memo["from"], memo["kind"], len(memo["steps"])), ("memo", "pitch", 1))
 
 
 if __name__ == "__main__":

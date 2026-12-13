@@ -1086,6 +1086,15 @@ input:focus-visible + span {
 .call-plan-item.clarify .call-plan-marker { color: #d38b20; }
 .call-plan-item-text { margin: 0; line-height: 1.35; }
 .call-plan-item select { max-width: 125px; padding: 4px 5px; border: 1px solid var(--line); border-radius: 6px; color: var(--text); background: var(--surface-strong); font: inherit; font-size: 11px; }
+.script-step { grid-template-columns: 18px minmax(0, 1fr); border-left-color: var(--line-strong, #b9b2a3); }
+.script-step.said { border-left-color: #4f8c61; opacity: .72; }
+.script-step.said .call-plan-marker { color: #4f8c61; }
+.script-step.partly { border-left-color: #d38b20; }
+.script-step.skipped { border-left-color: #b5523b; }
+.script-step.skipped .call-plan-marker { color: #b5523b; }
+.script-step.next { border-color: var(--accent-strong); border-left-width: 6px; }
+.script-step.next .call-plan-item-text { font-weight: 650; }
+.script-step-title { display: block; margin-bottom: 3px; color: var(--muted); font-size: 11px; }
 .call-plan-evidence { grid-column: 2 / -1; color: var(--muted); line-height: 1.3; }
 .archive-call-plan { display: grid; gap: 6px; }
 .archive-call-plan > a { color: var(--accent-strong); font-size: 12px; }

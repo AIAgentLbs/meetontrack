@@ -755,7 +755,8 @@ async function narrow(browser) {
     assert.ok(slot.top >= bar.bottom && slot.bottom <= dock.top, `${label}: the slot is in view ${JSON.stringify([slot, bar.bottom, dock.top])}`);
     // Stop stays in the bar with its short label, the only Stop: More never has one. Stopped, the same button is Resume
     // with its short label (N3).
-    assert.equal(await page.locator('#call-more-menu [role="menuitem"]').count(), 3, `${label}: three items in More`);
+    assert.equal(await page.locator('#call-more-menu [role="menuitem"]').count(), 4, `${label}: four items in More`);
+    assert.equal(await visible(page, '#call-more-script'), false, `${label}: Script only with a script (MEETONTRACK-265)`);
     assert.equal(await page.locator('#call-more-stop').count(), 0);
     assert.equal(await visible(page, '#call-stop'), true, `${label}: Stop`);
     assert.equal(await page.locator('#call-stop').innerText(), fixture === 'stopped' ? 'Resume' : 'Stop', `${label}: short label`);
@@ -1970,6 +1971,43 @@ async function round4(browser) {
   }
 }
 
+// MEETONTRACK-265: the Script panel, opened from the dock and from More, each step marked by what was said.
+async function script(browser) {
+  const steps = [
+    { id: 's1', title: 'Opener', say: 'Hi Anna, thanks for the time.', status: 'said' },
+    { id: 's2', title: 'Ask', say: 'What should the pilot prove?', status: 'skipped' },
+    { id: 's3', title: 'Scope', say: 'Which two offices go first?', status: 'said' },
+    { id: 's4', title: 'Close', say: 'Shall we fix the start date today?', status: 'open' }];
+  let page = await callPage(browser, 'hint');
+  assert.equal(await visible(page, '#call-script-open'), false, 'no script, no button');
+  page.api.fixture.state.call_plan.script = { kind: 'sales', from: 'memo', steps, next: 's4', said: 2, total: 4 };
+  await refresh(page);
+  await page.click('#call-script-open');
+  assert.equal(await page.evaluate(() => document.body.dataset.callPanel), 'script');
+  assert.equal(await visible(page, '#call-script'), true);
+  const cards = await page.$$eval('#call-script .script-step', nodes => nodes.map(node => node.className.replace('call-plan-item script-step ', '')));
+  assert.deepEqual(cards, ['said', 'skipped', 'said', 'open next']);
+  assert.match(await text(page, '#call-script'), /Listen more.*Said: 2 of 4/s);
+  assert.match(await text(page, '#call-script .next'), /next step.*Shall we fix/s);
+  page.api.fixture.state.call_plan.script = null;
+  await refresh(page);
+  assert.equal(await visible(page, '#call-script-open'), false, 'the script gone, the button goes');
+  assert.deepEqual(page.errors, []);
+  await page.context().close();
+  // 400 px in Russian: More holds Script, the panel fits the window.
+  page = await callPage(browser, 'hint', { width: 400, lang: 'ru', data: 'ru' });
+  page.api.fixture.state.call_plan.script = { kind: 'pitch', from: 'memo', steps, next: 's4', said: 2, total: 4 };
+  await refresh(page);
+  await page.click('#call-more');
+  await page.click('#call-more-script');
+  assert.equal(await visible(page, '#call-script'), true);
+  assert.match(await text(page, '#call-script'), /Питч: здесь больше говорите вы/);
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+  assert.ok(overflow <= 0, `400 px: ${overflow} px sideways`);
+  assert.deepEqual(page.errors, []);
+  await page.context().close();
+}
+
 async function expectPost(page, path, body) {
   for (let tries = 0; tries < 50 && !posts(page, path).length; tries++) await page.waitForTimeout(20);
   assert.deepEqual(posts(page, path), [body]);
@@ -1979,7 +2017,7 @@ async function expectPost(page, path, body) {
   const browser = await chromium.launch();
   try {
     // ONLY=round3 runs one block of checks while working on it.
-    if (process.env.ONLY) { await { round3, round4, polish }[process.env.ONLY](browser); console.log(`${process.env.ONLY} passed`); return; }
+    if (process.env.ONLY) { await { round3, round4, polish, script }[process.env.ONLY](browser); console.log(`${process.env.ONLY} passed`); return; }
     await functions(browser);
     await fixtures(browser);
     await interactions(browser);
@@ -1990,6 +2028,7 @@ async function expectPost(page, path, body) {
     await polish(browser);
     await round3(browser);
     await round4(browser);
+    await script(browser);
     console.log('call UI checks passed');
   } finally {
     await browser.close();

@@ -18,7 +18,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
       transcript_count: 0, journal_count: 0, frame_count: 0, library_status: 'no_speech'}];
   const detail = { ...meetings[0], status: 'finished', overview: {points: ['Discussed the rollout.'], questions: ['Who approves the pilot?']},
     transcript: [{speaker: 'Alice', timestamp: '2026-10-16T10:01:00Z', text: 'Discussed the rollout.'}],
-    journal: [], frames: [], meeting_chat: [], report: {delivery_on_request: true}, recording_dir: '/synthetic/recordings/past', audio_file: '/synthetic/recordings/past/audio.wav'};
+    journal: [], frames: [], meeting_chat: [], report: {delivery_on_request: true}, recording_dir: '/synthetic/recordings/past', audio_file: '/synthetic/recordings/past/audio.wav',
+    // MEETONTRACK-265: what of the script was said, after the call.
+    call_plan: {id: 'p1', meeting_id: 'past', title: 'Integration pilot', links: [], items: [], score: {}, script: {kind: 'sales', from: 'memo', said: 1, total: 2, next: '',
+      steps: [{id: 's1', title: 'Opener', say: 'Hi Alice, thanks for the time.', status: 'said'}, {id: 's2', title: 'Close', say: 'Shall we fix the start date?', status: 'open'}]}}};
   let rewriteState = 'idle', aiAppsRead = false;
   const delivery = () => ({channels: {gmail: {configured: true, state: 'idle', issues: []}}, notifications: [],
     undelivered: meetings[0].report_failure ? [{meeting_id: 'past', channels: [], missing: true, failed: meetings[0].report_failure,
@@ -85,6 +88,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     await page.locator('#archive-dialog').waitFor({state: 'visible'});
     assert.equal(await page.locator('.workspace').isVisible(), false);
     await page.getByText('Who approves the pilot?', {exact: true}).waitFor();
+    const script = await page.locator('#archive-detail .archive-section', {hasText: 'Shall we fix'}).textContent();
+    assert(/Script.*Said: 1 of 2.*Opener · said.*Close · not said/s.test(script), script);
     assert((await page.locator('#archive-list').textContent()).includes('No recognized speech'));
     const gap = "The other side's audio stopped at 12:18:50 and did not return before the recording ended (1:10): their last words may be missing.";
     assert.equal(await page.locator('.archive-item .archive-audio-gap').first().textContent(), gap);

@@ -2639,6 +2639,7 @@ def _archive_plan(detail: dict) -> dict | None:
         "started_at": detail.get("started_at"),
         "remote_attendees": detail.get("remote_attendees", []),
         "meeting_link": detail.get("meeting_link", ""),
+        "segments": detail.get("transcript") or [],  # the script check after the call (MEETONTRACK-265)
         # A split call never inherits the previous part's memo (CallPlans._plan_for).
         **{key: detail[key] for key in ("explicit_boundary", "physical_meeting_id") if key in detail},
     })

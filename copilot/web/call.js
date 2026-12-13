@@ -584,7 +584,7 @@ function openCallPanel(panel) {
   }
   renderShell();
   // The tab bar is hidden in Call (C1): focus goes to the panel itself.
-  const target = { transcript: "transcript-heading", board: "call-board", chat: "chat", notes: "journal", plan: "call-plan" }[panel];
+  const target = { transcript: "transcript-heading", board: "call-board", chat: "chat", notes: "journal", plan: "call-plan", script: "call-script" }[panel];
   // Without scrolling: focusing the tall board scrolled its pane past Back to the call at 400 px (O3).
   if (target) { $(target).tabIndex = -1; $(target).focus({ preventScroll: true }); }
   else if (wasOpen) returnFocus(callOpener);
@@ -599,8 +599,9 @@ addEventListener("DOMContentLoaded", () => {
   });
   $("call-transcript-open").addEventListener("click", () => openCallPanel("transcript"));
   $("call-board-open").addEventListener("click", () => openCallPanel("board"));
+  $("call-script-open").addEventListener("click", () => openCallPanel("script"));
   // More (under 700 px) holds the dock's row: each item presses its control.
-  for (const [item, control] of [["earlier", "earlier-open"], ["transcript", "transcript-open"], ["board", "board-open"]]) {
+  for (const [item, control] of [["earlier", "earlier-open"], ["script", "script-open"], ["transcript", "transcript-open"], ["board", "board-open"]]) {
     $(`call-more-${item}`).addEventListener("click", () => $(`call-${control}`).click());
   }
   // Earlier opened from More can start below the dock: it scrolls into view.

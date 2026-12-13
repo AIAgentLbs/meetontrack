@@ -50,7 +50,65 @@ def _memo(plan: dict) -> dict:
         "memo_markdown": memo_markdown, "memo_url": memo_url,
         "talk_track_markdown": str(plan.get("talk_track_markdown") or "")[:MEMO_LIMIT],
         "has_memo": bool(memo_markdown or memo_url),
+        "script": _script(plan),
     }
+
+
+# MEETONTRACK-265: the call script and its live check against the owner's own microphone lines, without AI.
+LABEL_RE = re.compile(r"^([^:«»\"]{2,40}):\s+(.+)$")
+QUOTE_RE = re.compile(r"«([^»]{12,})»|\"([^\"]{12,})\"")
+STOP = set("""этот этого этой этом чтобы когда тоже только если потом сейчас очень может можно будет было были есть
+также здесь которые который которая просто нужно хотим хочу давайте спасибо about that this with your have from what
+will would could there their they them just like into than then when where which also really""".split())
+
+
+def _script_from_markdown(markdown: str) -> list[dict]:
+    """The owner's own script from a preparation file: one step per list line or paragraph, 'Label: text'."""
+    steps = []
+    for raw in markdown.splitlines():
+        line = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s+", "", raw).replace("**", "").strip()
+        if not line or line.startswith("#") or line == "---":
+            continue
+        label = LABEL_RE.match(line)
+        title, say = (label[1].strip(), label[2].strip()) if label else ("", line)
+        steps.append({"id": f"s{len(steps) + 1}", "title": title[:60], "say": say[:600]})
+    return steps[:20]
+
+
+def _script(plan: dict) -> dict:
+    """The meeting's script: the memo writer's spoken steps, else the owner's talk track from the file."""
+    written = plan.get("script") if isinstance(plan.get("script"), dict) else {}
+    steps = [{"id": str(step.get("id") or f"s{n}"), "title": str(step.get("title") or "")[:60],
+              "say": str(step.get("say") or "")[:600]}
+             for n, step in enumerate(written.get("steps") or [], 1) if isinstance(step, dict) and step.get("say")]
+    if steps:
+        return {"kind": str(written.get("kind") or "other"), "from": "memo", "steps": steps}
+    steps = _script_from_markdown(str(plan.get("talk_track_markdown") or ""))
+    return {"kind": "", "from": "file", "steps": steps} if steps else {}
+
+
+def _stems(text: str) -> set[str]:
+    # ponytail: a crude suffix cut instead of a stemmer; enough to tell a said line from an unsaid one
+    return {word[:min(6, max(4, len(word) - 2))] for word in re.findall(r"\w+", text.casefold())
+            if len(word) >= 4 and word not in STOP}
+
+
+def script_progress(steps: list[dict], segments: list[dict]) -> tuple[list[dict], str]:
+    """Each step said / partly / skipped / open against the owner's microphone lines, and the next step's id."""
+    lines = [_stems(str(s.get("text") or "")) for s in segments
+             if s.get("source") == "microphone" and not s.get("provisional")]
+    statuses = []
+    for step in steps:
+        quoted = QUOTE_RE.search(step["say"])  # a file step quotes the exact words inside its instruction
+        want = _stems(quoted[1] or quoted[2] if quoted else step["say"])
+        size = max(3, len(want) // 4)  # a long pitch step spans several recognised lines
+        best = max((len(want & set().union(*lines[i:i + size])) for i in range(len(lines))), default=0)
+        share = best / len(want) if want else 0
+        statuses.append("said" if best >= 2 and share >= 0.5 else "partly" if best >= 2 and share >= 0.25 else "open")
+    last = max((n for n, status in enumerate(statuses) if status == "said"), default=-1)
+    statuses = ["skipped" if status == "open" and n < last else status for n, status in enumerate(statuses)]
+    following = next((steps[n]["id"] for n in range(last + 1, len(steps)) if statuses[n] != "said"), "")
+    return [{**step, "status": status} for step, status in zip(steps, statuses)], following
 
 
 class CallPlans:
@@ -478,6 +536,7 @@ class CallPlans:
                 "intro": str(plan.get("intro") or "")[:1500],
                 "source_label": str(plan.get("source_label") or "")[:200],
                 "links": links, "items": items, **_memo(plan),
+                "script": self._live_script(plan, transcript),
                 "score": {
                     "resolved": sum(item["status"] == "resolved" for item in items),
                     "clarify": sum(item["status"] == "clarify" for item in items),
@@ -486,6 +545,15 @@ class CallPlans:
                     "by_kind": by_kind,
                 },
             }
+
+    @staticmethod
+    def _live_script(plan: dict, transcript: dict) -> dict:
+        script = _script(plan)
+        if not script:
+            return {}
+        steps, following = script_progress(script["steps"], transcript.get("segments") or [])
+        return {**script, "steps": steps, "next": following,
+                "said": sum(step["status"] == "said" for step in steps), "total": len(steps)}
 
     def source_context(self, transcript: dict) -> str:
         if not self.repositories:

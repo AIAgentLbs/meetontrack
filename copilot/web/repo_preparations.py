@@ -29,6 +29,10 @@ UNCHECKED_RE = re.compile(r"^\s*-\s*\[\s\]\s+(.+)$")
 MAX_DOCUMENT_BYTES = 512_000
 
 
+# Headings of the owner's own call script (MEETONTRACK-265). Never a bare "скрипт"/"script": it hides inside "транскрипт".
+TALK_TRACK = ("шпаргалка ведущего", "talk track", "скрипт звонка", "скрипт открытия", "скрипт встречи", "call script")
+
+
 def _section(markdown: str, *names: str) -> str:
     wanted = tuple(name.casefold() for name in names)
     current = False
@@ -171,7 +175,7 @@ def parse_preparation(path: Path, *, repo_name: str = "") -> dict | None:
         "id": f"repo-{digest}", "call_date": call_date,
         "title": title, "intro": intro, "title_aliases": aliases,
         "memo_markdown": memo.strip()[:MEMO_LIMIT], "memo_url": memo_url,
-        "talk_track_markdown": _section(markdown, "шпаргалка ведущего", "talk track").strip()[:MEMO_LIMIT],
+        "talk_track_markdown": _section(markdown, *TALK_TRACK).strip()[:MEMO_LIMIT],
         "attendee_aliases": aliases, "links": links, "items": items,
         "source_label": f"{repo_name}/{path.name}" if repo_name else path.name,
         "source_path": str(path.resolve()),
@@ -222,7 +226,7 @@ class RepositoryPreparations:
             return ""
         sections = [
             _section(markdown, "мемо перед встречей", "meeting memo"),
-            _section(markdown, "шпаргалка ведущего", "talk track"),
+            _section(markdown, *TALK_TRACK),
             _section(markdown, "опросник", "вопросы к встрече", "вопросы на звонке", "questions"),
             _section(markdown, "ответы на вопросы и возражения", "objections"),
             _section(markdown, "проверка перед встречей", "готовность", "preflight"),

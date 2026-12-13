@@ -277,6 +277,7 @@
           <div class="dock-row">
             <button id="call-earlier-open" type="button" aria-expanded="false" aria-controls="call-earlier"></button>
             <span class="spacer"></span>
+            <button id="call-script-open" type="button" data-i18n="script.tab" hidden>Скрипт</button>
             <button id="call-transcript-open" type="button" data-i18n="call.transcript">Расшифровка</button>
             <button id="call-board-open" type="button" data-i18n="call.board">Доска</button>
           </div>
@@ -289,6 +290,7 @@
             <button id="call-more" type="button" data-i18n="call.more" aria-haspopup="menu" aria-expanded="false" aria-controls="call-more-menu">Еще</button>
             <div id="call-more-menu" class="menu" role="menu" aria-labelledby="call-more" hidden>
               <button id="call-more-earlier" type="button" role="menuitem" hidden></button>
+              <button id="call-more-script" type="button" role="menuitem" hidden><span class="mi"><span data-i18n="script.tab">Скрипт</span><small data-i18n="script.note">что сказать и что уже сказано</small></span></button>
               <button id="call-more-transcript" type="button" role="menuitem"><span class="mi"><span data-i18n="call.transcript">Расшифровка</span><small data-i18n="call.transcript_note">весь разговор текстом</small></span></button>
               <button id="call-more-board" type="button" role="menuitem"><span class="mi"><span data-i18n="call.board">Доска</span><small data-i18n="call.board_note">вопросы, риски и проверка фактов</small></span></button>
             </div>
@@ -380,6 +382,7 @@
           <div class="workspace-filters" id="workspace-filters" role="tablist" aria-label="Чат и сигналы" data-i18n-aria-label="aria.workspace_filter">
             <button class="active" data-content-view="board" role="tab" aria-selected="true" type="button" data-i18n="board.tab">Обзор звонка</button>
             <button data-content-view="plan" id="call-plan-tab" role="tab" type="button" hidden><span data-i18n="plan.tab">Подготовка</span><span class="tab-count" id="call-plan-count">0</span></button>
+            <button data-content-view="script" id="call-script-tab" role="tab" type="button" hidden><span data-i18n="script.tab">Скрипт</span><span class="tab-count" id="call-script-count">0</span></button>
             <button data-content-view="chat" role="tab" type="button" data-i18n="view.chat">Чат</button>
             <button data-content-view="notes" role="tab" type="button"><span data-i18n="journal.notes">Мои заметки</span><span class="tab-count" id="notes-count">0</span></button>
             <button data-content-view="entities" role="tab" type="button"><span data-i18n="journal.entities">Ссылки и сервисы</span><span class="tab-count" id="entities-count">0</span></button>
@@ -387,6 +390,7 @@
           <div class="workspace-view">
             <section class="call-board" id="call-board" aria-label="Обзор звонка" data-i18n-aria-label="board.tab"></section>
             <div class="call-plan" id="call-plan" hidden aria-live="polite"></div>
+            <div class="call-plan call-script" id="call-script" hidden></div>
             <div class="chat" id="chat" hidden aria-live="polite">
               <div class="welcome" id="welcome">
                 <h3 data-i18n="welcome.title">Спросите по ходу разговора</h3>

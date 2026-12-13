@@ -66,6 +66,9 @@ const elements = {
   callBoard: document.querySelector("#call-board"),
   callPlanTab: document.querySelector("#call-plan-tab"),
   callPlanCount: document.querySelector("#call-plan-count"),
+  callScript: document.querySelector("#call-script"),
+  callScriptTab: document.querySelector("#call-script-tab"),
+  callScriptCount: document.querySelector("#call-script-count"),
   journalList: document.querySelector("#journal-list"),
   journalCounts: {
     notes: document.querySelector("#notes-count"),
@@ -331,6 +334,18 @@ const translations = {
     "copilot.heading": "Карта звонка и помощник",
     "view.chat": "Чат",
     "plan.tab": "Подготовка",
+    "script.tab": "Скрипт",
+    "script.note": "что сказать и что уже сказано",
+    "script.pitch": "Питч: здесь больше говорите вы. Идите по шагам.",
+    "script.listen": "Больше слушайте: пусть говорит собеседник. Ваши реплики короткие.",
+    "script.file": "Ваш скрипт из файла подготовки.",
+    "script.progress": "Сказано: {said} из {total}",
+    "script.delay": "Отметки ставятся по вашему микрофону, с задержкой живой расшифровки.",
+    "script.said": "сказано",
+    "script.partly": "сказано частично",
+    "script.skipped": "пропущено",
+    "script.unsaid": "не сказано",
+    "script.next": "следующий шаг",
     "plan.links": "Источники",
     "plan.memo": "Мемо перед встречей",
     "plan.talk_track": "Шпаргалка ведущего",
@@ -741,6 +756,18 @@ const translations = {
     "copilot.heading": "Call map & assistant",
     "view.chat": "Chat",
     "plan.tab": "Preparation",
+    "script.tab": "Script",
+    "script.note": "what to say and what you said",
+    "script.pitch": "Pitch: you do most of the talking here. Follow the steps.",
+    "script.listen": "Listen more: let them talk. Keep your lines short.",
+    "script.file": "Your script from the preparation file.",
+    "script.progress": "Said: {said} of {total}",
+    "script.delay": "Marks follow your microphone, with the live transcript delay.",
+    "script.said": "said",
+    "script.partly": "partly said",
+    "script.skipped": "skipped",
+    "script.unsaid": "not said",
+    "script.next": "next step",
     "plan.links": "Sources",
     "plan.memo": "Pre-call memo",
     "plan.talk_track": "Talk track",
@@ -2596,8 +2623,62 @@ async function refreshAgenda() {
   window.renderShell?.();
 }
 
+// MEETONTRACK-265: the call script, each step marked by what the owner's microphone already said.
+let callScriptSignature = "";
+let callScriptNext = "";
+function renderCallScript(plan) {
+  const script = plan?.script?.steps?.length ? plan.script : null;
+  if (!script && elements.callScriptTab.getAttribute("aria-selected") === "true") {
+    document.querySelector('[data-content-view="board"]').click();
+  }
+  elements.callScriptTab.hidden = !script;
+  for (const id of ["call-script-open", "call-more-script"]) document.getElementById(id).hidden = !script;
+  if (!script) {
+    callScriptSignature = "";
+    elements.callScript.replaceChildren();
+    return;
+  }
+  elements.callScriptCount.textContent = String(script.steps.filter((step) => step.status !== "said").length);
+  const signature = `${uiLanguage}:${JSON.stringify(script)}`;
+  if (signature === callScriptSignature) return;
+  callScriptSignature = signature;
+  const fragment = document.createDocumentFragment();
+  fragment.append(textNode("p", "call-plan-intro", t(script.from === "file" ? "script.file"
+    : script.kind === "pitch" ? "script.pitch" : "script.listen")));
+  const score = document.createElement("div");
+  score.className = "call-plan-score";
+  score.append(textNode("strong", "", t("script.progress", { said: script.said ?? 0, total: script.total ?? script.steps.length })));
+  const progress = document.createElement("progress");
+  progress.max = Math.max(1, script.steps.length);
+  progress.value = script.said ?? 0;
+  score.append(progress, textNode("span", "call-plan-group-scores", t("script.delay")));
+  fragment.append(score);
+  const markers = { said: "✓", partly: "◐", skipped: "–", open: "○" };
+  for (const step of script.steps) {
+    const next = step.id === script.next;
+    const status = step.status || "open";
+    const card = document.createElement("article");
+    card.className = `call-plan-item script-step ${status}${next ? " next" : ""}`;
+    card.dataset.step = step.id;
+    const marker = textNode("span", "call-plan-marker", next ? "→" : markers[status] || "○");
+    marker.setAttribute("aria-hidden", "true");
+    const body = document.createElement("div");
+    const state = next ? t("script.next") : status === "open" ? "" : t(`script.${status}`);
+    if (step.title || state) body.append(textNode("small", "script-step-title", [step.title, state].filter(Boolean).join(" · ")));
+    body.append(textNode("p", "call-plan-item-text", step.say));
+    card.append(marker, body);
+    fragment.append(card);
+  }
+  elements.callScript.replaceChildren(fragment);
+  if (script.next && script.next !== callScriptNext && !elements.callScript.hidden) {
+    elements.callScript.querySelector(`[data-step="${CSS.escape(script.next)}"]`)?.scrollIntoView({ block: "nearest" });
+  }
+  callScriptNext = script.next || "";
+}
+
 function renderCallPlan(plan) {
   currentCallPlan = plan;
+  renderCallScript(plan);
   // The open Preparation tab going away hands the pane to Call overview, never a blank one.
   if (!plan && elements.callPlanTab.getAttribute("aria-selected") === "true") {
     document.querySelector('[data-content-view="board"]').click();
@@ -3487,6 +3568,23 @@ function renderArchiveDetail(meeting) {
     }
     root.append(archiveSection(t("plan.tab"), meeting.call_plan.items.length, map, true));
   }
+  const script = meeting.call_plan?.script;
+  if (script?.steps?.length) {
+    const list = document.createElement("div");
+    list.className = "archive-call-plan";
+    list.append(textNode("p", "call-plan-intro", t("script.progress", { said: script.said ?? 0, total: script.steps.length })));
+    for (const step of script.steps) {
+      const row = document.createElement("div");
+      row.className = `call-plan-item script-step ${step.status || "open"}`;
+      const body = document.createElement("div");
+      const state = t(`script.${step.status && step.status !== "open" ? step.status : "unsaid"}`);
+      body.append(textNode("small", "script-step-title", [step.title, state].filter(Boolean).join(" · ")));
+      body.append(textNode("p", "call-plan-item-text", step.say));
+      row.append(textNode("span", "call-plan-marker", { said: "✓", partly: "◐", skipped: "–" }[step.status] || "○"), body);
+      list.append(row);
+    }
+    root.append(archiveSection(t("script.tab"), script.steps.length, list, true));
+  }
 
   const journal = document.createElement("div");
   journal.className = "archive-journal";
@@ -3934,6 +4032,7 @@ document.querySelectorAll("[data-content-view]").forEach((button) => {
     elements.chat.hidden = view !== "chat";
     elements.callBoard.hidden = view !== "board";
     elements.callPlan.hidden = view !== "plan";
+    elements.callScript.hidden = view !== "script";
     elements.journal.hidden = !journalView;
     elements.chatLatest.hidden = view !== "chat" || chatPinnedToLatest;
   });

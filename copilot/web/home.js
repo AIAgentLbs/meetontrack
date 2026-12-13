@@ -254,6 +254,8 @@ function homeMemo(plan, memo, title, key, id, primary, filled = primary) {
     marks: new Map() };
   panel.append(...homeMemoBody(plan.memo_markdown, titles, shown));
   if (plan.talk_track_markdown) panel.append(textNode("h4", "", t("plan.talk_track")), ...homeMemoBody(plan.talk_track_markdown, titles));
+  if (plan.script?.from === "memo") panel.append(textNode("h4", "", t("script.tab")), ...homeMemoBody(
+    plan.script.steps.map((step, n) => `${n + 1}. ${step.title ? `${step.title}: ` : ""}${step.say}`).join("\n"), titles));
   // Materials: plain underlined links, like Open the call link.
   const links = document.createElement("div");
   links.className = "memo-links";

@@ -476,6 +476,22 @@ class AnswerTests(unittest.TestCase):
         self.assertIn("\n- Budget not confirmed [S1]", plan["memo_markdown"])
         self.assertNotIn("S9", plan["memo_markdown"])
 
+    def test_script_is_kept_in_order_and_a_bad_one_never_fails_the_memo(self):  # MEETONTRACK-265
+        answer = parse_answer(json.dumps({**GOOD, "kind": "pitch", "script": [
+            {"step": "Opener", "say": "- Hi Anna, thanks for the time. [S1]", "sources": []},
+            {"step": "Ask", "say": "What should the pilot prove?", "sources": ["S9"]},
+            {"step": "Empty", "say": "  "}, "noise", {"say": 3}]}), SOURCES)
+        self.assertEqual(answer["kind"], "pitch")
+        self.assertEqual(answer["script"], [{"title": "Opener", "say": "Hi Anna, thanks for the time."},
+                                            {"title": "Ask", "say": "What should the pilot prove?"}])
+        plan, _ = build_plan("ev1", MEETING, answer, SOURCES, "en")
+        self.assertEqual(plan["script"]["kind"], "pitch")
+        self.assertEqual([s["id"] for s in plan["script"]["steps"]], ["s1", "s2"])
+        self.assertNotIn("thanks for the time", plan["memo_markdown"])
+        bare = parse_answer(json.dumps({**GOOD, "kind": "sermon", "script": "say hi"}), SOURCES)
+        self.assertEqual((bare["kind"], bare["script"]), ("other", []))
+        self.assertNotIn("script", build_plan("ev1", MEETING, bare, SOURCES, "en")[0])
+
     def test_parse_trims_to_contract_limits(self):
         answer = parse_answer("noise " + json.dumps(GOOD), SOURCES)
         self.assertEqual(answer["goal"]["text"], "Agree the pilot scope")
