@@ -247,7 +247,6 @@
   $("settings-content").prepend(aiSettings);
   const settingsText = () => {for (const [id, texts] of Object.entries(settingsLabels)) $(id).textContent = texts[en() ? 0 : 1];};
   settingsText();
-  $("interface-language").addEventListener("change", () => setTimeout(settingsText));
   $("getting-started-close").onclick = () => {$("getting-started").hidden = true; $("getting-started-open").setAttribute("aria-expanded","false"); localStorage.setItem("meetontrack-started", "1");};
   $("startup-context").onclick = () => $("repo-button").click();
   $("startup-google").onclick = () => {$("settings-open").click(); $("google-context-settings").open = true; $("google-context-settings").scrollIntoView({block:"nearest"});};
@@ -341,7 +340,7 @@
     if(recording && starting) {starting=false; $("startup-message").textContent=word("Audio recording confirmed.","Запись звука подтверждена.");}
     if(wasRecording!==recording) render();
   };
-  new MutationObserver(() => {render(); renderBlockers();}).observe(document.documentElement,{attributes:true,attributeFilter:["lang"]});
+  new MutationObserver(() => {settingsText(); render(); renderBlockers();}).observe(document.documentElement,{attributes:true,attributeFilter:["lang"]});  // the server sets lang without a change event
   window.addEventListener("focus", () => {if(!$("getting-started").hidden) void load(); void refreshBlockers();});
   void refreshBlockers();
   setInterval(refreshBlockers, 15000);

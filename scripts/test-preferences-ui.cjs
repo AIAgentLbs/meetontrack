@@ -10,7 +10,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
   const browser = await chromium.launch({headless: true});
   const root = path.resolve(__dirname, '../copilot/web');
   const errors = [], saved = [];
-  let preferences = {interface_language: 'ru'};
+  let preferences = {interface_language: 'ru', user_name: 'Иван Петров'};
   try {
     const context = await browser.newContext({viewport: {width: 1440, height: 900}});
     const page = await context.newPage();
@@ -23,14 +23,16 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
         preferences = {...preferences, ...change};
         return route.fulfill({json: {ok: true, preferences: change}});
       }
-      if (url.pathname === '/api/state') return route.fulfill({json: {preferences,
+      if (url.pathname === '/api/state') return route.fulfill({json: {preferences, owner_names: ['Ivan P', 'Иван Петров'],
         // A call that just ended: the After view.
         transcript: {meeting_id: 'test', meeting: 'Test call', status: 'finished', live: false, ended_at: new Date().toISOString(),
           segments: [], speakers: []},
         copilot: {messages: [], busy: false, analysis: {state: 'idle'}}, journal: [], frames: [], meeting_chat: [], project: {}}});
+      if (url.pathname === '/api/ai') return route.fulfill({json: {ok: true, providers: [{provider: 'fake', label: 'Fake'}], purposes: {},
+        choice: {state: 'ready', choice: {provider: 'fake', model: 'm', effort: '', speed: ''}}}});
       if (url.pathname.startsWith('/api/')) return route.fulfill({json: {ok: true}});
       const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
-      if (!['index.html', 'app.js', 'styles.css', 'screens.css', 'home.js', 'call.js', 'after.js', 'shell.js'].includes(file)) return route.abort();
+      if (!['index.html', 'app.js', 'styles.css', 'screens.css', 'home.js', 'call.js', 'after.js', 'shell.js', 'getting-started.js'].includes(file)) return route.abort();
       const type = file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html';
       return route.fulfill({contentType: type, body: await fs.readFile(path.join(root, file))});
     });
@@ -49,9 +51,19 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     const language = page.getByRole('combobox', {name: 'Язык интерфейса', exact: true});
     assert.equal(await language.count(), 1, 'Settings has one labelled interface language control');
     assert.equal(await language.inputValue(), 'ru');
+    // Your name (MEETONTRACK-246): filled from the mail names, the others offered, any text saved.
+    const owner = page.getByRole('combobox', {name: 'Ваше имя', exact: true});
+    assert.equal(await owner.inputValue(), 'Иван Петров');
+    assert.deepEqual(await page.locator('#owner-name-options option').evaluateAll(o => o.map(x => x.value)), ['Ivan P', 'Иван Петров']);
+    await owner.fill('Ваня');
+    await owner.press('Tab');
+    await page.waitForFunction(() => document.querySelector('#owner-name-status').textContent === '');
+    assert.deepEqual(saved.splice(0), [{user_name: 'Ваня'}]);
     await language.selectOption('en');
     await page.waitForFunction(() => document.documentElement.lang === 'en');
     assert.deepEqual(saved, [{interface_language: 'en'}]);
+    assert.equal(await page.getByRole('combobox', {name: 'Your name', exact: true}).inputValue(), 'Ваня', 'the name stays when the language changes');
+    await page.waitForFunction(() => document.querySelector('#ai-settings-heading')?.textContent === 'AI model and speech recognition');
     await page.locator('#settings-close').click();
 
     // After shows its own view; the old panes and their Show transcript are gone from it.
@@ -75,6 +87,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     preferences = {...preferences, interface_language: 'ru'};
     await fresh.reload();
     await fresh.waitForFunction(() => document.documentElement.lang === 'ru');
+    // The server sets the language without a change event: the AI block follows it too.
+    await fresh.waitForFunction(() => document.querySelector('#ai-settings-heading')?.textContent === 'Модель ИИ и распознавание речи');
 
     // Narrow screen: nothing scrolls sideways.
     await fresh.setViewportSize({width: 390, height: 844});

@@ -36,7 +36,7 @@ const assert = require('assert/strict');
     res.end(fs.readFileSync(path.join(__dirname,file)));
   });
   await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
-  const browser = await chromium.launch({executablePath:'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless:true});
+  const browser = await chromium.launch({ headless: true })  // Playwright's own Chromium, on a Mac or a server;
   try {
     const page = await browser.newPage({viewport:{width:1440,height:1000}});
     const errors = []; page.on('pageerror', e => errors.push(e.message));
