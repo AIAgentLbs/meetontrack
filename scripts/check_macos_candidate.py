@@ -12,9 +12,12 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import secrets
 import shutil
+import signal
 import socket
 import subprocess
+import tempfile
 import time
 import urllib.request
 import zipfile
@@ -108,16 +111,23 @@ def check_designated_requirement(app):
     subprocess.run(['codesign', '--verify', '-R', '=' + expected.removeprefix('designated => '), str(app)], check=True)
 
 
-def smoke_server(runtime, web, home, version, config, port=43987):
+def smoke_server(runtime, web, home, version, config):
     """Start the bundled server as the app does, check health, then close stdin."""
     shutil.copytree(config, home / '.config/meeting-copilot')  # what install.sh wrote
-    with socket.socket() as probe:  # an answer must come from our child, not a leftover
-        probe.bind(('127.0.0.1', port))
-    process = subprocess.Popen([str(runtime), '-B', str(web / 'server.py'), '--port', str(port), '--no-open',
-                                '--exit-with-parent'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, env={'HOME': str(home), 'PATH': '/usr/bin:/bin',
-                                                               'PYTHONDONTWRITEBYTECODE': '1',
-                                                               'MEETONTRACK_INSTANCE': 'candidate-check'}, cwd=home)
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        port = probe.getsockname()[1]
+    # The port can be taken between probe and bind. Only our child knows this launch token.
+    token = secrets.token_hex(16)
+    env = {'HOME': str(home), 'PATH': '/usr/bin:/bin', 'PYTHONDONTWRITEBYTECODE': '1',
+           'MEETONTRACK_INSTANCE': token}
+    command = [str(runtime), '-B', str(web / 'server.py'), '--port', str(port), '--no-open', '--exit-with-parent']
+    with tempfile.TemporaryFile() as stderr, subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr, env=env, cwd=home) as process:
+        return _check_server(process, port, token, version, stderr)
+
+
+def _check_server(process, port, token, version, stderr):
     try:
         for _ in range(120):
             assert process.poll() is None, f'bundled server exited early ({process.returncode})'
@@ -131,12 +141,21 @@ def smoke_server(runtime, web, home, version, config, port=43987):
             raise AssertionError('bundled server did not answer')
         # The app adopts only the server that echoes its own launch token (MEETONTRACK-116).
         assert health == {'ok': True, 'service': 'meeting-copilot', 'version': version,
-                          'instance': 'candidate-check'}, health
+                          'instance': token}, health
         with urllib.request.urlopen(f'http://127.0.0.1:{port}/', timeout=5) as response:
             assert b'MeetOnTrack' in response.read()
         assert os.getpgid(process.pid) == process.pid, 'the server leads its own process group (MEETONTRACK-114)'
         process.stdin.close()  # the app is gone
-        assert process.wait(timeout=10) == 0, f'bundled server exit status {process.returncode}'
+        try:
+            status = process.wait(timeout=10)
+        except subprocess.TimeoutExpired as error:
+            # MEETONTRACK-240: keep the exit deadline. The extra time is only for the all-thread dump.
+            process.send_signal(signal.SIGUSR1)
+            time.sleep(2)
+            fd = stderr.fileno()
+            tail = os.pread(fd, 32768, max(0, os.fstat(fd).st_size - 32768)).decode(errors='replace')
+            raise AssertionError(f'bundled server still running 10 s after stdin closed. Stderr tail:\n{tail}') from error
+        assert status == 0, f'bundled server exit status {status}'
         return 'health, instance token, process group, index and exit-with-parent passed'
     finally:
         if process.poll() is None:

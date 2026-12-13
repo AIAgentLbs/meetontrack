@@ -78,9 +78,9 @@ class InstallerTests(unittest.TestCase):
         path.write_text("#!/bin/bash\nset -eu\n" + body + "\n")
         path.chmod(0o755)
 
-    def run_install(self, **environment):
+    def run_install(self, *, timeout=30, **environment):
         return subprocess.run(["/bin/bash", str(ROOT / "install.sh")], env=self.env | environment,
-                              text=True, capture_output=True, timeout=30)
+                              text=True, capture_output=True, timeout=timeout)
 
     def seed_existing(self):
         """A 0.1.18 install: app, launchd agent, separate python/web/bin copies, user data."""
@@ -277,7 +277,9 @@ exit 2
         app, share, _ = self.seed_existing()
         self.prepare_launch()
         (self.root / "loaded").touch()
-        result = self.run_install(MEETING_COPILOT_SKIP_LAUNCH="0", MOCK_HEALTH_VERSION="0.1.18", MOCK_NEW_APP_STAYS="1")
+        # MEETONTRACK-240: this case exhausts both the health and quit loops even with sleep mocked.
+        result = self.run_install(timeout=60, MEETING_COPILOT_SKIP_LAUNCH="0",
+                                  MOCK_HEALTH_VERSION="0.1.18", MOCK_NEW_APP_STAYS="1")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("stays installed", result.stderr)
         self.assertNotIn("previous version was restored", result.stderr)

@@ -203,7 +203,8 @@ struct RetranscriptionTests {
 
     // MARK: - the route from the command line
 
-    @Test("A raw session reaches a multichannel engine with sides intact")
+    @Test("A raw session reaches a multichannel engine with sides intact",
+          .enabled(if: LocalVQEAssets.areAvailable, "LocalVQE library or model missing. Build LocalVQE to run this test."))
     func rawSessionTranscribesAsMultichannel() async throws {
         let dir = try Self.rawSession()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -230,7 +231,8 @@ struct RetranscriptionTests {
         #expect(audioEcho["sample_rate"] as? Int == 16000)
     }
 
-    @Test("A settled session is transcribed back out of its stereo archive")
+    @Test("A settled session is transcribed back out of its stereo archive",
+          .enabled(if: LocalVQEAssets.areAvailable, "LocalVQE library or model missing. Build LocalVQE to run this test."))
     func settledSessionTranscribesFromTheArchive() async throws {
         let dir = try Self.settledSession()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -360,7 +362,8 @@ struct RetranscriptionTests {
     /// The claim is only worth having if it goes away again. A run that leaves
     /// `.transcribing.json` behind locks the session out of every later queue
     /// until the process that wrote it dies.
-    @Test("A finished transcription leaves no claim behind, and neither does a failed one")
+    @Test("A finished transcription leaves no claim behind, and neither does a failed one",
+          .enabled(if: LocalVQEAssets.areAvailable, "LocalVQE library or model missing. Build LocalVQE to run this test."))
     func theClaimIsReleasedByBothOutcomes() async throws {
         let dir = try Self.settledSession()
         defer { try? FileManager.default.removeItem(at: dir) }
