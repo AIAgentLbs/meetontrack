@@ -172,9 +172,21 @@ const homeNorm = text => String(text).toLowerCase().replace(/\s+/g, " ").replace
 const HOME_MARKS = /(?:\s*\[S\d+(?:\s*,\s*S\d+)*\])+$/;
 const memoGoal = /^(?:\*\*)?(?:Meeting goal|Цель встречи)[.:]?(?:\*\*)?[.:]?\s+/i;
 
-// Quiet citations, figures and likely names (capitalized words inside a sentence or a full name).
+// Match dates before names, so even "By May 15" keeps the month and day together.
+const memoMonthRu = "января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря";
+const memoMonthEn = "January|February|March|April|May|June|July|August|September|October|November|December";
+const memoDate = new RegExp(String.raw`(?<![\p{L}\d])((?:\d{1,2}(?:\s+|-)(?:${memoMonthRu}|${memoMonthEn})|(?:${memoMonthEn})\s+\d{1,2})(?:(?:,?\s+|-)\d{4})?)(?![\p{L}\d])`, "iu");
+
 function memoText(node, text) {
-  const tokens = /\[S\d+(?:\s*,\s*S\d+)*\]|[$€£₽]?\d+(?:[.,:/-]\d+|\s\d{3}(?!\d))*(?:\s?[%€$£₽])?|(?<!\p{L})\p{Lu}\p{Ll}+(?:[ -]\p{Lu}\p{Ll}+)*/gu;
+  text.split(memoDate).forEach((part, index) => {
+    if (index % 2) node.append(textNode("mark", "", part));
+    else memoWords(node, part);
+  });
+}
+
+// Quiet citations, figures and likely names (capitalized words inside a sentence or a full name).
+function memoWords(node, text) {
+  const tokens = /\[S\d+(?:\s*,\s*S\d+)*\]|[$€£₽]?\d+(?:[.,:/-]\d+|\s\d{3}(?!\d))*(?:\s?[%€$£₽])?|(?<!\p{L})\p{Lu}\p{Ll}+(?:[ -]\p{Lu}\p{Ll}+)*(?!\p{L})/gu;
   let at = 0;
   for (const match of text.matchAll(tokens)) {
     const value = match[0];

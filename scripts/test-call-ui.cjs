@@ -2043,6 +2043,24 @@ async function memo(browser) {
     assert.equal(await body.locator('.memo-goal strong').last().innerText(), ru ? 'запуск пилота' : 'pilot launch');
     assert.equal(await body.locator('.memo-questions li').count(), 2);
     assert.equal(await body.locator('.memo-risks li').count(), 1);
+    assert.deepEqual(await body.locator('mark').allTextContents(), ru
+      ? ['Линой Светловой', '15 мая', '3', '18 мая'] : ['Lina Bloom', 'May 15', '3', 'May 18']);
+    const digest = await page.evaluate(() => {
+      const row = homeRow({ title: 'Pilot', memo: { state: 'ready', plan_id: 'p',
+        questions: ['Try MeetOnTrack on 15 January 2027, 18 декабря 2027 or May 15, 2028?'] },
+        plans: [{ id: 'p', memo_markdown: 'Details' }] }, { id: 'test-memo' });
+      row.querySelector('.memo-details').hidden = false;
+      document.body.append(row);
+      const dots = [row.querySelector('.asks li'), document.querySelector('#call-memo .memo-questions li')].map(item => {
+        const style = getComputedStyle(item, '::before');
+        return [style.borderRadius, style.borderWidth];
+      });
+      const marks = [...row.querySelectorAll('.asks mark')].map(mark => mark.textContent);
+      row.remove();
+      return { dots, marks };
+    });
+    assert.deepEqual(digest.dots, [['50%', '0px'], ['50%', '0px']]);
+    assert.deepEqual(digest.marks, ['15 January 2027', '18 декабря 2027', 'May 15, 2028']);
     assert.equal(await body.locator('a').getAttribute('href'), plan.memo_url);
     if (process.env.MEMO_SHOTS && ru && scheme === 'light') await page.screenshot({ path: '/tmp/memo-ru-' + width + '.png' });
     await body.locator('button').click();
