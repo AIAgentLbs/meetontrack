@@ -263,9 +263,9 @@ enum SettingsSchema {
             Entry(["user_name"],
                   localised("Your name", "Ваше имя"),
                   localised(
-                      "Used instead of \"me\". Empty falls back to the account's full name, and to \"me\" if that isn't a person's name.",
-                      "Ставится вместо «me». Пусто — берётся полное имя учётной записи, а если оно не "
-                          + "похоже на имя человека, остаётся «me»."),
+                      "Used instead of \"me\". MeetOnTrack fills it once from the names on your Google mail; change it if you like.",
+                      "Ставится вместо «me». MeetOnTrack один раз заполняет его из имён вашей почты Google, "
+                          + "его можно поменять."),
                   .text,
                   default: localised(
                       "the account's full name", "полное имя учётной записи")),

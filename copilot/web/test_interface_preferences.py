@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from interface_preferences import interface_preferences, save_preferences
+from interface_preferences import best_owner_name, fill_owner_name, interface_preferences, save_preferences
 
 
 class InterfacePreferencesTests(unittest.TestCase):
@@ -65,6 +65,28 @@ class InterfacePreferencesTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     save_preferences(path, {"interface_language": "en"})
                 self.assertEqual(path.read_text(), broken)
+
+
+class OwnerNameTests(unittest.TestCase):
+    """MEETONTRACK-246: Settings get the owner's name once, from Gmail send-as names; theirs is never replaced."""
+    NAMES = ["Михаил", "Michael CTO", "Michael S", "Michael S", "Михаил Садофьев", "SM", "Michael S",
+             "Михаил Садофьев", "Beauty Sleep"]
+
+    def test_full_name_used_most_wins(self):
+        self.assertEqual(best_owner_name(self.NAMES), "Михаил Садофьев")
+        self.assertEqual(best_owner_name(["Michael S", "SM"]), "")
+
+    def test_filled_once_and_never_over_the_persons_choice(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / "config.json"
+            path.write_text('{"ai": {"choice": "x"}}', encoding="utf-8")
+            self.assertEqual(fill_owner_name(path, self.NAMES), "Михаил Садофьев")
+            save_preferences(path, {"user_name": "Миша"})
+            self.assertEqual(fill_owner_name(path, self.NAMES), "")
+            save_preferences(path, {"user_name": ""})
+            self.assertEqual(fill_owner_name(path, self.NAMES), "")
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["ai"], {"choice": "x"})
 
 
 if __name__ == "__main__":

@@ -276,6 +276,8 @@ const translations = {
     "status.error.recorder_outdated": "Запись не остановилась. Обновите программу записи",
     "status.error.resume_failed": "Запись не продолжилась, откройте программу записи",
     "language.label": "Язык интерфейса",
+    "owner.label": "Ваше имя",
+    "owner.hint": "Так подписываются ваши реплики. Сначала берётся из имён вашей почты Google, можно поменять.",
     "aria.transcript_view": "Вид левой панели",
     "aria.copilot_view": "Режим правой панели",
     "aria.journal_filter": "Фильтр журнала",
@@ -684,6 +686,8 @@ const translations = {
     "status.error.recorder_outdated": "The recording did not stop. Update the recorder",
     "status.error.resume_failed": "The recording did not resume, open the recorder",
     "language.label": "Interface language",
+    "owner.label": "Your name",
+    "owner.hint": "Your own lines are signed with it. It starts from the names on your Google mail; change it if you like.",
     "aria.transcript_view": "Left pane view",
     "aria.copilot_view": "Right pane view",
     "aria.journal_filter": "Journal filter",
@@ -3723,6 +3727,7 @@ async function state() {
     pageVersion ||= serverVersion;
     // A change made here while this request ran wins over the older snapshot.
     if (epoch === preferenceEpoch && !preferenceSaves) applyPreferences(data.preferences || {});
+    showOwnerNames(data.owner_names);
     window.appState = data;
     const project = data.project || {};
     window.renderReleaseUpdates(data.updates || {});
@@ -4176,6 +4181,16 @@ markdown.choose?.addEventListener("click", async () => {
   }
 });
 markdown.off?.addEventListener("click", () => { void saveMarkdownFolder(""); });
+const ownerName = document.querySelector("#owner-name");  // MEETONTRACK-246
+ownerName?.addEventListener("change", () => {
+  void savePreference({ user_name: ownerName.value.trim() }, document.querySelector("#owner-name-status"));
+});
+function showOwnerNames(names) {
+  const list = document.querySelector("#owner-name-options");
+  if (!list || !Array.isArray(names) || list.dataset.names === names.join("\n")) return;
+  list.dataset.names = names.join("\n");
+  list.replaceChildren(...names.map((name) => Object.assign(document.createElement("option"), { value: name })));
+}
 const kbPush = document.querySelector("#kb-push");
 kbPush?.addEventListener("change", () => {  // MEETONTRACK-256
   void savePreference({ kb_push: kbPush.checked }, document.querySelector("#kb-status"));
@@ -4190,6 +4205,7 @@ function applyPreferences(preferences) {
   }
   showMarkdownFolder(preferences.markdown_folder || "");
   if (kbPush) kbPush.checked = preferences.kb_push !== false;
+  if (ownerName && document.activeElement !== ownerName) ownerName.value = preferences.user_name || "";
   const statuses = preferences.call_overview_statuses;
   if (Array.isArray(statuses) && statuses.join() !== BOARD_STATUSES.filter((item) => boardStatuses.has(item)).join()) {
     boardStatuses = new Set(BOARD_STATUSES.filter((item) => statuses.includes(item)));

@@ -85,6 +85,13 @@
           </select>
           <p id="interface-language-status" role="status"></p>
         </section>
+        <section id="owner-name-settings" aria-labelledby="owner-name-heading">
+          <h3 id="owner-name-heading"><label for="owner-name" data-i18n="owner.label">Ваше имя</label></h3>
+          <input id="owner-name" type="text" maxlength="80" list="owner-name-options" autocomplete="name">
+          <datalist id="owner-name-options"></datalist>
+          <p data-i18n="owner.hint">Так подписываются ваши реплики. Сначала берётся из имён вашей почты Google, можно поменять.</p>
+          <p id="owner-name-status" role="status"></p>
+        </section>
         <section id="ai-apps-settings" aria-labelledby="ai-apps-heading">
           <h3 id="ai-apps-heading" data-i18n="ai_apps.heading">ИИ-приложения</h3>
           <label class="switch-label"><input type="checkbox" id="ai-apps-read"><span data-i18n="ai_apps.read">Разрешить ИИ-приложениям читать встречи</span></label>

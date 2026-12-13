@@ -79,8 +79,9 @@ class CalendarMeetings:
 
     READ_SECONDS = 5  # like the gws timeout: the live-state poll waits on this read and gives up after 8 s
 
-    def __init__(self, executable=None, enabled=None, oauth=None, read_owner=False) -> None:
+    def __init__(self, executable=None, enabled=None, oauth=None, read_owner=False, on_owner=None) -> None:
         self.read_owner = read_owner  # the app reads the owner's send-as addresses in the background
+        self.on_owner = on_owner  # called with the names after a successful read
         # oauth: returns the app's own Google sign-in (GoogleOAuth) when it is the chosen Google profile, else None.
         # Then the calendar is read only through it, never through gws, which may hold another account (MEETONTRACK-183).
         # executable: a gws path, or a callable giving the chosen profile's gws wrapper (None when there is none);
@@ -240,12 +241,17 @@ class CalendarMeetings:
                 if isinstance(alias, dict) and alias.get("sendAsEmail"):
                     found["emails"].add(str(alias["sendAsEmail"]).strip().lower())
                     name = str(alias.get("displayName") or "").strip()
-                    if name and name not in found["names"]:
-                        found["names"].append(name)
+                    if name:
+                        found["names"].append(name)  # repeats kept: the name used most is the owner's
         except Exception:  # no Gmail grant or no answer: invites are read as before
             found = {"emails": set(), "names": []}
         with self._lock:
             self._cache["owner"] = (time.monotonic(), found)
+        if found["names"] and self.on_owner:
+            try:
+                self.on_owner(found["names"])
+            except (OSError, ValueError):
+                pass  # Settings unreadable: the name is offered again on the next read
         return found
 
     def known_owner(self) -> dict:

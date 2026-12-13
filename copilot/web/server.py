@@ -45,7 +45,7 @@ from live_translation import LiveTranslation, helper_path
 from teleprompter import Teleprompter
 from frame_relevance import frame_relevance
 from chat_import import parse_chat_export, normalize_chat_times
-from interface_preferences import interface_preferences, save_preferences
+from interface_preferences import interface_preferences, save_preferences, fill_owner_name
 from delivery_retry import DeliveryRetry
 from release_updates import RECORDING, ReleaseUpdates, installed_release
 from summary_rewrite import SummaryRewrites
@@ -2596,7 +2596,8 @@ RECOGNITION_GUARD.hold = lambda: RECORDING_CONTROL.stopping is not None
 PLANS = CallPlans(PREPARATIONS_FILE, CALL_PLAN_STATE_FILE, ACTIVE_REPOS_FILE,
                  CalendarMeetings(lambda: GOOGLE_CONTEXT.executable,  # the chosen gws profile, never the default
                                   enabled=lambda: "calendar" in GOOGLE_CONTEXT.enabled_sources(),
-                                  oauth=lambda: GOOGLE_CONTEXT.native_oauth(), read_owner=True),
+                                  oauth=lambda: GOOGLE_CONTEXT.native_oauth(), read_owner=True,
+                                  on_owner=lambda names: fill_owner_name(CAPTURE_CONFIG_FILE, names)),
                  app_plans=lambda: MEMOS.plans(),  # late-bound: MEMOS is defined further down
                  bound_dir=BOUND_MEMOS_DIR)
 TRANSLATIONS = LiveTranslation(lambda text: AI.run("live_translation", text, timeout=90).text)
@@ -3648,6 +3649,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(
                 {
                     "preferences": interface_preferences(CAPTURE_CONFIG_FILE),
+                    "owner_names": sorted(set(PLANS.calendar.known_owner()["names"])) if PLANS.calendar else [],
                     "updates": UPDATES.snapshot(),
                     "recording_health": RECOGNITION_GUARD.observation,
                     "transcript": transcript,

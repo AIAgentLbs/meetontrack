@@ -20,6 +20,8 @@ CHOICES = {
     "ai_apps_read": lambda value: isinstance(value, bool),
     # Knowledge hub (MEETONTRACK-256): push the committed call outcome. On unless set to false.
     "kb_push": lambda value: isinstance(value, bool),
+    # The owner's name for their own lines in the recorder (MEETONTRACK-246); "" leaves "me".
+    "user_name": lambda value: isinstance(value, str) and len(value.strip()) <= 80,
     # Markdown copy of each meeting (MEETONTRACK-219): an existing absolute folder, or "" for off.
     "markdown_folder": lambda value: isinstance(value, str)
     and (value == "" or (Path(value).is_absolute() and Path(value).is_dir())),
@@ -43,7 +45,7 @@ def save_preferences(config_path: Path, change) -> dict:
     if not isinstance(change, dict) or not change or any(key not in CHOICES or not CHOICES[key](value)
                                                           for key, value in change.items()):
         raise ValueError("Send interface_language (en or ru), transcript_hidden (true or false), "
-                         "call_overview_statuses (a list of open, clarify, resolved), ai_apps_read (true or false), kb_push (true or false) and/or markdown_folder (an existing folder, or empty)")
+                         "call_overview_statuses (a list of open, clarify, resolved), ai_apps_read (true or false), kb_push (true or false), user_name (up to 80 characters) and/or markdown_folder (an existing folder, or empty)")
     private_dir(config_path.parent)
     with _WRITE_LOCK, _file_lock(config_path.with_name(config_path.name + ".lock")):
         try:
@@ -59,3 +61,25 @@ def save_preferences(config_path: Path, change) -> dict:
         data.update(change)
         _atomic_write(config_path, json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
     return dict(change)
+
+
+def best_owner_name(names: list[str]) -> str:
+    """The owner's full name among their Gmail send-as names (MEETONTRACK-246): first and last name in
+    letters, the one used most; "Michael S", "SM" and role words in capitals ("Michael CTO") do not count."""
+    def full(name: str) -> bool:
+        words = name.split()
+        return 2 <= len(words) <= 4 and all(len(word) >= 2 and not word.isupper()
+                                            and all(c.isalpha() or c in "-'’" for c in word) for word in words)
+    found = [name.strip() for name in names if full(name.strip())]
+    return max(found, key=lambda name: (found.count(name), len(name)), default="")
+
+
+def fill_owner_name(config_path: Path, names: list[str]) -> str:
+    """Put the owner's name into Settings once, when it was never set; a name the person typed or
+    cleared is never replaced."""
+    if "user_name" in json.loads(config_path.read_text(encoding="utf-8") if config_path.exists() else "{}"):
+        return ""
+    name = best_owner_name(names)
+    if name:
+        save_preferences(config_path, {"user_name": name})
+    return name
