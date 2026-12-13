@@ -124,9 +124,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
-          gh release download windows-v0.1.49 --repo $env:GITHUB_REPOSITORY --pattern 'meeting-copilot-windows-v0.1.49-x64.zip' --dir candidate
+          gh release download windows-v0.1.50 --repo $env:GITHUB_REPOSITORY --pattern 'meeting-copilot-windows-v0.1.50-x64.zip' --dir candidate
           if ($LASTEXITCODE -ne 0) { throw 'Candidate download failed' }
       - name: Exact packaged installation and regressions
         shell: pwsh
         run: |
-          ./scripts/check_windows_candidate.ps1 -PackagePath ./candidate/meeting-copilot-windows-v0.1.49-x64.zip -ExpectedSha256 2c6d7d602cdffcb3d06044872bc0c7d376a14b4e4f3412c0cb2e959b05359725 -Installer ./scripts/windows/install.ps1
+          ./scripts/check_windows_candidate.ps1 -PackagePath ./candidate/meeting-copilot-windows-v0.1.50-x64.zip -ExpectedSha256 39dd2dccaf35d98752154590142ffaa11df187be6fc8e6775165e6b5caa95533 -Installer ./scripts/windows/install.ps1
