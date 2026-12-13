@@ -193,10 +193,11 @@ const translations = {
     "call.waiting_help": "Свой вопрос можно задать внизу. Весь разговор текстом в «Расшифровке», вопросы и риски на «Доске».",
     "call.paused": "Подсказки на паузе: ИИ не ответил.",
     "call.prompt": "Скажите",
-    "call.prompter_on": "Телесуфлер включен: ИИ получает реплики звонка.",
-    "call.prompter_off": "Телесуфлер выключен для этого звонка.",
-    "call.prompter_turn_off": "Выключить",
-    "call.prompter_turn_on": "Включить",
+    "call.prompter": "Телесуфлер",
+    "call.prompter_note": "ИИ получает реплики звонка и подсказывает, что сказать дальше.",
+    "memo.tab": "Мемо",
+    "memo.note": "цель, вопросы и риски",
+    "memo.more": "Еще",
     "call.paused_retry": "Запись идет, следующая попытка через {n}\u00a0мин.",
     "call.paused_next": "Запись идет, следующая попытка будет со следующим анализом.",
     "call.other_lost": "Собеседника не слышно {time}",
@@ -615,10 +616,11 @@ const translations = {
     "call.waiting_help": "You can ask your own question below. The whole conversation is in Transcript, questions and risks are on the Board.",
     "call.paused": "Hints paused: the AI did not answer.",
     "call.prompt": "Say",
-    "call.prompter_on": "Teleprompter on: the AI receives the call's lines.",
-    "call.prompter_off": "Teleprompter off for this call.",
-    "call.prompter_turn_off": "Turn off",
-    "call.prompter_turn_on": "Turn on",
+    "call.prompter": "Teleprompter",
+    "call.prompter_note": "AI receives the call’s lines and suggests what to say next.",
+    "memo.tab": "Memo",
+    "memo.note": "goal, questions and risks",
+    "memo.more": "More",
     "call.paused_retry": "Recording continues, next try in {n}\u00a0min.",
     "call.paused_next": "Recording continues, the next try comes with the next analysis.",
     "call.other_lost": "The other side has not been heard for {time}",
@@ -2569,18 +2571,13 @@ async function saveRepositorySelection() {
   }
 }
 
-// Markdown shown as plain text lines (textContent only, never parsed as HTML).
 function memoDetails(markdown, label) {
   const details = document.createElement("details");
   details.className = "call-plan-memo";
   details.open = true;
-  details.append(textNode("summary", "", label));
-  for (const raw of String(markdown || "").split("\n")) {
-    const line = raw.trim()
-      .replace(/^#{1,6}\s+/, "").replace(/^[-*]\s+(?!\[)/, "• ")
-      .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, "$1 ($2)").replace(/\*\*|__|`/g, "");
-    if (line && line !== "---") details.append(textNode("p", "", line));
-  }
+  const body = textNode("div", "memo-details", "");
+  body.append(...homeMemoBody(markdown, []));
+  details.append(textNode("summary", "", label), body);
   return details;
 }
 
@@ -2595,10 +2592,34 @@ function externalLink(label, url) {
 
 function memoNodes(plan) {
   const nodes = [];
-  if (plan.memo_url) nodes.push(externalLink(t("plan.memo_open"), plan.memo_url));
   if (plan.memo_markdown) nodes.push(memoDetails(plan.memo_markdown, t("plan.memo")));
   if (plan.talk_track_markdown) nodes.push(memoDetails(plan.talk_track_markdown, t("plan.talk_track")));
+  if (plan.memo_url && homeSafeLink(plan.memo_url)) nodes.push(externalLink(t("plan.memo_open"), plan.memo_url));
   return nodes;
+}
+
+// MEETONTRACK-266: preserve reading position and expanded paragraphs across live plan updates.
+let callMemoSignature = "";
+function renderCallMemo(plan) {
+  const available = Boolean(plan?.memo_markdown?.trim() || plan?.talk_track_markdown?.trim());
+  const tab = document.getElementById("call-memo-tab");
+  if (!available && tab.getAttribute("aria-selected") === "true") {
+    document.querySelector('[data-content-view="board"]').click();
+  }
+  tab.hidden = !available;
+  for (const id of ["call-memo-open", "call-more-memo"]) document.getElementById(id).hidden = !available;
+  const signature = available ? JSON.stringify([uiLanguage, plan.meeting_id, plan.memo_markdown, plan.talk_track_markdown, plan.memo_url]) : "";
+  if (signature === callMemoSignature) return;
+  callMemoSignature = signature;
+  const panel = document.getElementById("call-memo");
+  panel.replaceChildren();
+  if (available) {
+    const body = textNode("div", "memo-details", "");
+    body.append(...homeMemoBody(plan.memo_markdown, []));
+    if (plan.talk_track_markdown) body.append(textNode("h4", "", t("plan.talk_track")), ...homeMemoBody(plan.talk_track_markdown, []));
+    if (plan.memo_url && homeSafeLink(plan.memo_url)) body.append(externalLink(t("plan.memo_open"), plan.memo_url));
+    panel.append(body);
+  }
 }
 
 // Microphone, call audio and recorder, for the call status (shell.js). A failed fetch keeps the last answer.
@@ -2628,14 +2649,23 @@ let callScriptSignature = "";
 let callScriptNext = "";
 function renderCallScript(plan) {
   const script = plan?.script?.steps?.length ? plan.script : null;
-  if (!script && elements.callScriptTab.getAttribute("aria-selected") === "true") {
+  const state = window.appState;
+  const prompter = state?.transcript?.status === "recording" && state.teleprompter;
+  const control = document.getElementById("call-prompter");
+  control.hidden = !prompter;
+  const toggle = control.querySelector("input");
+  if (prompter && !toggle.disabled) toggle.checked = prompter.enabled;
+  const available = Boolean(script || prompter);
+  const steps = document.getElementById("call-script-steps");
+  elements.callScriptCount.hidden = !script;
+  if (!available && elements.callScriptTab.getAttribute("aria-selected") === "true") {
     document.querySelector('[data-content-view="board"]').click();
   }
-  elements.callScriptTab.hidden = !script;
-  for (const id of ["call-script-open", "call-more-script"]) document.getElementById(id).hidden = !script;
+  elements.callScriptTab.hidden = !available;
+  for (const id of ["call-script-open", "call-more-script"]) document.getElementById(id).hidden = !available;
   if (!script) {
     callScriptSignature = "";
-    elements.callScript.replaceChildren();
+    steps.replaceChildren();
     return;
   }
   elements.callScriptCount.textContent = String(script.steps.filter((step) => step.status !== "said").length);
@@ -2669,7 +2699,7 @@ function renderCallScript(plan) {
     card.append(marker, body);
     fragment.append(card);
   }
-  elements.callScript.replaceChildren(fragment);
+  steps.replaceChildren(fragment);
   if (script.next && script.next !== callScriptNext && !elements.callScript.hidden) {
     elements.callScript.querySelector(`[data-step="${CSS.escape(script.next)}"]`)?.scrollIntoView({ block: "nearest" });
   }
@@ -2679,6 +2709,7 @@ function renderCallScript(plan) {
 function renderCallPlan(plan) {
   currentCallPlan = plan;
   renderCallScript(plan);
+  renderCallMemo(plan);
   // The open Preparation tab going away hands the pane to Call overview, never a blank one.
   if (!plan && elements.callPlanTab.getAttribute("aria-selected") === "true") {
     document.querySelector('[data-content-view="board"]').click();
@@ -4032,6 +4063,7 @@ document.querySelectorAll("[data-content-view]").forEach((button) => {
     elements.chat.hidden = view !== "chat";
     elements.callBoard.hidden = view !== "board";
     elements.callPlan.hidden = view !== "plan";
+    document.getElementById("call-memo").hidden = view !== "memo";
     elements.callScript.hidden = view !== "script";
     elements.journal.hidden = !journalView;
     elements.chatLatest.hidden = view !== "chat" || chatPinnedToLatest;

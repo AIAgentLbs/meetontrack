@@ -240,7 +240,27 @@ body:is([data-view="call"], [data-view="after"]) :is(#transcript-show, #swap-pan
 .memo-details h4:first-child { margin-top: 0; }
 .memo-details ul { padding: 0; list-style: none; display: grid; gap: 4px; }
 .memo-details li { position: relative; padding-left: 16px; }
-.memo-details li::before { content: ""; position: absolute; left: 0; top: 10px; width: 5px; height: 5px; background: var(--muted); border-radius: 1px; }
+.memo-details ul li::before { content: ""; position: absolute; left: 0; top: 10px; width: 5px; height: 5px; background: var(--muted); border-radius: 1px; }
+/* MEETONTRACK-266: goal, questions and risks across Home, Preparation and Call. */
+.call-plan .memo-details { margin: 0 0 16px; }
+.memo-details > :is(p, ul, ol) { margin-block: 0; }
+.memo-details h4 { margin-bottom: 0; }
+.memo-details button.ql { padding: 0; background: none; border: 0; cursor: pointer; }
+.memo-details ol { padding-left: 20px; }
+.memo-details ol li { padding-left: 0; }
+.memo-details .memo-goal, .row:has(.memo-details:not([hidden])) .goal { font-size: 20px; line-height: 1.35; font-weight: 400; }
+:is(.memo-details, .goal, .asks) mark { background: color-mix(in srgb, var(--accent) 12%, transparent); color: inherit; border-radius: 3px; }
+.memo-details .marks, #call-memo a { color: var(--muted); font-size: 12px; font-weight: 400; }
+.memo-details .memo-questions li::before, .row:has(.memo-details:not([hidden])) .asks li::before {
+  top: .42em; width: 9px; height: 9px; background: none; border: 1px solid var(--muted); border-radius: 2px; }
+.memo-details .memo-risks { border-left: 3px solid var(--warning); padding-left: 10px; }
+.memo-details .memo-risks li { padding-left: 0; }
+.memo-details .memo-risks li::before { display: none; }
+#call-prompter .switch-label { font-size: 16px; color: var(--text); font-weight: 600; cursor: pointer; }
+#call-prompter input { appearance: none; width: 36px; height: 20px; border-radius: 12px; background: var(--muted); padding: 3px; cursor: pointer; }
+#call-prompter input::before { content: ""; display: block; width: 14px; height: 14px; border-radius: 50%; background: var(--surface); }
+#call-prompter input:checked { background: var(--accent-strong); }
+#call-prompter input:checked::before { transform: translateX(16px); }
 .memo-details a:not(.ql) { color: var(--text); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
 .memo-links { display: flex; flex-wrap: wrap; gap: 4px 20px; }
 .home .memo-links a.ql { font-size: 15px; line-height: 1.4; white-space: normal; overflow-wrap: anywhere; }

@@ -453,14 +453,6 @@ function renderCall(state) {
   callPart("call-note", note, note => note.check
     ? [`${note.text} `, callButton("ql", t("call.check_ai"), () => $("getting-started-open").click())]
     : [note.text, ...(note.kept ? [note.text ? " " : "", callButton("ql", t("call.return_question"), callReturnKept)] : [])]);
-  // The teleprompter sends each line to the AI while recording: say so, with the per-call switch (MEETONTRACK-234).
-  const prompter = state?.teleprompter, recording = state?.transcript?.status === "recording";
-  callPart("call-prompter", prompter && recording ? { on: prompter.enabled, id: state.transcript.meeting_id } : null, item => [
-    `${t(item.on ? "call.prompter_on" : "call.prompter_off")} `,
-    callButton("ql", t(item.on ? "call.prompter_turn_off" : "call.prompter_turn_on"), async () => {
-      try { await post("/api/teleprompter", { meeting_id: item.id, enabled: !item.on }); } catch (error) { console.warn(error); }
-    })]);
-
   // A heard question says who asked, in quotes; our answer sits under its own label, so it never reads as hers (B6).
   const earlier = pick.earlier.map(hint => (hint.kind === "answer"
     ? { asks: callAsks(hint.speaker), asked: hint.question, label: t("call.answer"), at: hint.at, text: hint.text, source: hint.source }
@@ -584,7 +576,7 @@ function openCallPanel(panel) {
   }
   renderShell();
   // The tab bar is hidden in Call (C1): focus goes to the panel itself.
-  const target = { transcript: "transcript-heading", board: "call-board", chat: "chat", notes: "journal", plan: "call-plan", script: "call-script" }[panel];
+  const target = { transcript: "transcript-heading", board: "call-board", chat: "chat", notes: "journal", plan: "call-plan", script: "call-script", memo: "call-memo" }[panel];
   // Without scrolling: focusing the tall board scrolled its pane past Back to the call at 400 px (O3).
   if (target) { $(target).tabIndex = -1; $(target).focus({ preventScroll: true }); }
   else if (wasOpen) returnFocus(callOpener);
@@ -600,8 +592,21 @@ addEventListener("DOMContentLoaded", () => {
   $("call-transcript-open").addEventListener("click", () => openCallPanel("transcript"));
   $("call-board-open").addEventListener("click", () => openCallPanel("board"));
   $("call-script-open").addEventListener("click", () => openCallPanel("script"));
+  $("call-memo-open").addEventListener("click", () => openCallPanel("memo"));
+  const toggle = $("call-prompter").querySelector("input");
+  toggle.addEventListener("change", async () => {
+    toggle.disabled = true;
+    try {
+      await post("/api/teleprompter", { meeting_id: window.appState.transcript.meeting_id, enabled: toggle.checked });
+    } catch (error) {
+      toggle.checked = !toggle.checked;
+      console.warn(error);
+    } finally {
+      toggle.disabled = false;
+    }
+  });
   // More (under 700 px) holds the dock's row: each item presses its control.
-  for (const [item, control] of [["earlier", "earlier-open"], ["script", "script-open"], ["transcript", "transcript-open"], ["board", "board-open"]]) {
+  for (const [item, control] of [["earlier", "earlier-open"], ["script", "script-open"], ["memo", "memo-open"], ["transcript", "transcript-open"], ["board", "board-open"]]) {
     $(`call-more-${item}`).addEventListener("click", () => $(`call-${control}`).click());
   }
   // Earlier opened from More can start below the dock: it scrolls into view.

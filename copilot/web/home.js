@@ -170,25 +170,57 @@ const homeNorm = text => String(text).toLowerCase().replace(/\s+/g, " ").replace
 // A memo line as the digest would say it: without its list mark, a bold lead («**Цель встречи.**»), Markdown and
 // the memo writer's source marks ([S1], [S1, S2]).
 const HOME_MARKS = /(?:\s*\[S\d+(?:\s*,\s*S\d+)*\])+$/;
-const homeBare = line => homeNorm(homePlain(line.replace(/^(?:[-*+]|\d+[.)])\s+/, "").replace(/^\*\*[^*]+\*\*\s*/, ""))
-  .replace(HOME_MARKS, ""));
+const memoGoal = /^(?:\*\*)?(?:Meeting goal|Цель встречи)[.:]?(?:\*\*)?[.:]?\s+/i;
+
+// Quiet citations, figures and likely names (capitalized words inside a sentence or a full name).
+function memoText(node, text) {
+  const tokens = /\[S\d+(?:\s*,\s*S\d+)*\]|[$€£₽]?\d+(?:[.,:/-]\d+|\s\d{3}(?!\d))*(?:\s?[%€$£₽])?|(?<!\p{L})\p{Lu}\p{Ll}+(?:[ -]\p{Lu}\p{Ll}+)*/gu;
+  let at = 0;
+  for (const match of text.matchAll(tokens)) {
+    const value = match[0];
+    if (/^\p{Lu}/u.test(value) && !value.includes(" ") && /(?:^|[.?!])\s*$/.test(text.slice(0, match.index))) continue;
+    node.append(text.slice(at, match.index), value.startsWith("[") ? textNode("small", "marks", value) : textNode("mark", "", value));
+    at = match.index + value.length;
+  }
+  node.append(text.slice(at));
+}
 
 // Memo text with its links: a Markdown link shows its label, a bare web address its host; never a raw URL.
 function homeInline(node, text) {
   const strip = value => value.replace(/\*\*|__|`/g, "");
   let at = 0;
   // [label](address, may hold balanced parentheses), <https://autolink>, or a bare address.
-  for (const match of text.matchAll(/\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|<(https?:\/\/[^\s>]+)>|https?:\/\/[^\s)<>]+/g)) {
-    node.append(strip(text.slice(at, match.index)));
+  for (const match of text.matchAll(/\*\*(.+?)\*\*|\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|<(https?:\/\/[^\s>]+)>|https?:\/\/[^\s)<>]+/g)) {
+    memoText(node, strip(text.slice(at, match.index)));
     at = match.index + match[0].length;
-    let url = match[2] || match[3] || match[0];
-    const tail = match[2] || match[3] ? "" : url.match(/[.,;:!?]+$/)?.[0] || "";
+    if (match[1]) {
+      node.append(homeInline(document.createElement("strong"), match[1]));
+      continue;
+    }
+    let url = match[3] || match[4] || match[0];
+    const tail = match[3] || match[4] ? "" : url.match(/[.,;:!?]+$/)?.[0] || "";
     url = url.slice(0, url.length - tail.length);
-    const label = match[1] ? strip(match[1]) : homeSafeLink(url) ? new URL(url).host : "";
+    const label = match[2] ? strip(match[2]) : homeSafeLink(url) ? new URL(url).host : "";
     node.append(homeSafeLink(url) ? externalLink(label, url) : label, tail);
   }
-  node.append(strip(text.slice(at)));
+  memoText(node, strip(text.slice(at)));
   return node;
+}
+
+function memoParagraph(line) {
+  const paragraph = document.createElement("p");
+  const lead = line.match(memoGoal)?.[0] || "";
+  const first = line.slice(lead.length).match(/^.*?[.!?](?:\*\*)?(?:\s*\[S[\d,S ]+\])?\s+/)?.[0];
+  if (line.length <= 180 || !first || (first.match(/\*\*/g) || []).length % 2) return homeInline(paragraph, line);
+  homeInline(paragraph, lead + first);
+  const more = textNode("button", "ql", t("memo.more"));
+  more.type = "button";
+  more.onclick = () => {
+    more.remove();
+    homeInline(paragraph, line.slice(lead.length + first.length));
+  };
+  paragraph.append(more);
+  return paragraph;
 }
 
 // The memo's Markdown as section headings, paragraphs and lists, showing only what the digest does not (R39). Left
@@ -198,7 +230,7 @@ function homeInline(node, text) {
 function homeMemoBody(markdown, titles, shown = { lines: [], marks: new Map() }) {
   const nodes = [];
   const trimmed = new Set(); // headings whose section lost lines to the digest
-  let list = null, section = null;
+  let list = null, section = null, kind = "";
   for (const raw of String(markdown || "").split("\n")) {
     const line = raw.trim().replace(/^>\s*/, "");
     if (!line || /^-{3,}$/.test(line)) {
@@ -208,24 +240,43 @@ function homeMemoBody(markdown, titles, shown = { lines: [], marks: new Map() })
     const heading = line.match(/^(#{1,6})\s+(.*)$/);
     if (heading) {
       list = null;
-      if (heading[1] !== "#" || !titles.includes(homeNorm(homePlain(heading[2])))) nodes.push(section = homeInline(textNode("h4", "", ""), heading[2]));
+      const title = homeNorm(homePlain(heading[2]));
+      kind = /^(meeting goal|цель встречи|goal|цель)$/.test(title) ? "goal"
+        : /^(questions( to ask)?|вопросы( к встрече)?)$/.test(title) ? "questions"
+        : /^(risks|риски)$/.test(title) ? "risks" : "";
+      section = heading[1] === "#" && titles.includes(title) ? null : homeInline(textNode("h4", "", ""), heading[2]);
+      if (section) nodes.push(section);
       continue;
     }
     const item = /^(?:[-*+]|\d+[.)])\s+/.test(line);
-    const bare = homeBare(line);
+    const content = line.replace(/^(?:[-*+]|\d+[.)])\s+/, "");
+    const digest = content.replace(memoGoal, "").replace(HOME_MARKS, "");
+    const bare = homeNorm(homePlain(digest));
     // Left out only when the digest shows all of it: a longer line, or one whose digest was cut, stays whole.
     if (shown.lines.includes(bare)) {
       const marks = line.match(HOME_MARKS)?.[0].trim();
       if (marks) shown.marks.set(bare, marks);
+      if (digest.includes("**")) shown.formatted?.set(bare, digest);
+      if (kind === "goal") kind = "";
       if (section) trimmed.add(section);
       continue;
     }
-    if (item) {
-      if (!list) nodes.push(list = document.createElement("ul"));
-      list.append(homeInline(document.createElement("li"), line.replace(/^(?:[-*+]|\d+[.)])\s+/, "")));
+    const goal = kind === "goal" || memoGoal.test(content);
+    if (!goal && (item || kind === "questions" || kind === "risks")) {
+      const tag = !kind && /^\d/.test(line) ? "ol" : "ul";
+      if (list?.localName !== tag) nodes.push(list = textNode(tag, kind ? "memo-" + kind : "", ""));
+      list.append(homeInline(document.createElement("li"), content));
     } else {
       list = null;
-      nodes.push(homeInline(document.createElement("p"), line));
+      const paragraph = memoParagraph(content);
+      if (goal) {
+        paragraph.className = "memo-goal";
+        if (kind === "goal" && section) {
+          nodes.splice(nodes.indexOf(section), 1);
+          nodes.unshift(section, paragraph);
+        } else nodes.unshift(paragraph);
+        kind = "";
+      } else nodes.push(paragraph);
     }
   }
   // Empty sections go first, so a flattened one never leaves its item under the heading before it.
@@ -251,7 +302,7 @@ function homeMemo(plan, memo, title, key, id, primary, filled = primary) {
   panel.hidden = !homeOpenMemos.has(key);
   const titles = [title, plan.title].filter(Boolean).map(value => homeNorm(value));
   const shown = { lines: [memo.goal, ...(memo.questions || []).slice(0, 3), memo.background].map(value => homeNorm(value || "")).filter(Boolean),
-    marks: new Map() };
+    marks: new Map(), formatted: new Map() };
   panel.append(...homeMemoBody(plan.memo_markdown, titles, shown));
   if (plan.talk_track_markdown) panel.append(textNode("h4", "", t("plan.talk_track")), ...homeMemoBody(plan.talk_track_markdown, titles));
   if (plan.script?.from === "memo") panel.append(textNode("h4", "", t("script.tab")), ...homeMemoBody(
@@ -282,7 +333,7 @@ function homeMemo(plan, memo, title, key, id, primary, filled = primary) {
   }
   toggle(!panel.hidden);
   // Where this comes from: the memo's first source link, or its toggle when the sources are plain text.
-  return { panel, button, marks: shown.marks, show: () => { toggle(true); (links.querySelector("a") || button).focus(); } };
+  return { panel, button, marks: shown.marks, formatted: shown.formatted, show: () => { toggle(true); (links.querySelector("a") || button).focus(); } };
 }
 
 // A digest line's source marks from the memo writer ([S1, S2]), shown while its memo is open (screens.css).
@@ -441,16 +492,19 @@ function homeRow(meeting, { next, now, supported, id, recording, stale, problem,
   const memoView = memo.state === "ready" && plan ? homeMemo(plan, memo, meeting.title, key, id, next, next && !problem) : null;
 
   if (memo.state === "ready") {
+    const formatted = line => memoView?.formatted.get(homeNorm(line)) || line;
     if (memo.goal) {
       const goal = textNode("p", "goal", "");
-      goal.append(textNode("b", "", t("home.goal")), ` ${memo.goal}`, ...homeMarks(memoView, memo.goal));
+      goal.append(textNode("b", "", t("home.goal")), " ");
+      homeInline(goal, formatted(memo.goal));
+      goal.append(...homeMarks(memoView, memo.goal));
       main.append(goal);
     }
     if (memo.questions?.length) {
       const asks = document.createElement("ul");
       asks.className = "asks";
       asks.append(...memo.questions.slice(0, 3).map(question => {
-        const item = textNode("li", "", question);
+        const item = homeInline(document.createElement("li"), formatted(question));
         item.append(...homeMarks(memoView, question));
         return item;
       }));
@@ -460,7 +514,7 @@ function homeRow(meeting, { next, now, supported, id, recording, stale, problem,
     if (memo.background || sources) {
       const background = textNode("p", "bg", "");
       if (memo.background) {
-        const text = textNode("span", "", memo.background);
+        const text = homeInline(textNode("span", "", ""), formatted(memo.background));
         text.append(...homeMarks(memoView, memo.background));
         background.append(text, " ");
       }

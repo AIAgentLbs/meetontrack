@@ -755,8 +755,8 @@ async function narrow(browser) {
     assert.ok(slot.top >= bar.bottom && slot.bottom <= dock.top, `${label}: the slot is in view ${JSON.stringify([slot, bar.bottom, dock.top])}`);
     // Stop stays in the bar with its short label, the only Stop: More never has one. Stopped, the same button is Resume
     // with its short label (N3).
-    assert.equal(await page.locator('#call-more-menu [role="menuitem"]').count(), 4, `${label}: four items in More`);
-    assert.equal(await visible(page, '#call-more-script'), false, `${label}: Script only with a script (MEETONTRACK-265)`);
+    assert.equal(await page.locator('#call-more-menu [role="menuitem"]').count(), 5, `${label}: five items in More`);
+    assert.equal(await visible(page, '#call-more-script'), false, `${label}: no script or teleprompter`);
     assert.equal(await page.locator('#call-more-stop').count(), 0);
     assert.equal(await visible(page, '#call-stop'), true, `${label}: Stop`);
     assert.equal(await page.locator('#call-stop').innerText(), fixture === 'stopped' ? 'Resume' : 'Stop', `${label}: short label`);
@@ -2008,6 +2008,58 @@ async function script(browser) {
   await page.context().close();
 }
 
+// MEETONTRACK-266: memo and per-call teleprompter, including calls with no script.
+async function memo(browser) {
+  for (const width of [1440, 400]) for (const scheme of ['light', 'dark']) for (const lang of ['ru', 'en']) {
+    const page = await callPage(browser, 'hint', { width, scheme, lang, data: lang });
+    const state = page.api.fixture.state, plan = state.call_plan;
+    const narrow = width < 700, ru = lang === 'ru';
+    const entry = name => narrow ? '#call-more-' + name : '#call-' + name + '-open';
+    if (narrow) await page.click('#call-more');
+    assert.equal(await visible(page, entry('memo')), false);
+    plan.memo_url = 'https://example.org/memo';
+    plan.talk_track_markdown = '**Start**';
+    await refresh(page);
+    assert.equal(await visible(page, entry('memo')), true);
+    plan.talk_track_markdown = '';
+    plan.memo_markdown = (ru ? [
+      '## Контекст', 'Команда проверила 3 площадки. ' + 'На каждой площадке нужен ответственный за запуск. '.repeat(4),
+      '**Цель встречи.** Согласовать **запуск пилота** с Линой Светловой до 15 мая [S1, S2]',
+      '## Вопросы к встрече', '1. Где начнем проверку? [S1]', '2. Кто подтвердит результат?',
+      '## Риски', '- Доступ к данным могут открыть только 18 мая. [S2]',
+    ] : [
+      '## Context', 'The team reviewed 3 sites. ' + 'Each site needs someone to lead the launch. '.repeat(4),
+      '**Meeting goal.** Agree on the **pilot launch** with Lina Bloom by May 15 [S1, S2]',
+      '## Questions to ask', '1. Which site goes first? [S1]', '2. Who confirms the results?',
+      '## Risks', '- Data access may be delayed until May 18. [S2]',
+    ]).join('\n');
+    state.teleprompter = { enabled: ru };
+    if (!ru) plan.script = { steps: [{ id: 's1', say: 'Welcome', status: 'open' }] };
+    await refresh(page);
+    await page.click(entry('memo'));
+    await page.waitForSelector('#call-memo');
+    const body = page.locator('#call-memo .memo-details');
+    assert.match(await body.locator('> :first-child').innerText(), ru ? /^Цель встречи/ : /^Meeting goal/);
+    assert.equal(await body.locator('.memo-goal strong').last().innerText(), ru ? 'запуск пилота' : 'pilot launch');
+    assert.equal(await body.locator('.memo-questions li').count(), 2);
+    assert.equal(await body.locator('.memo-risks li').count(), 1);
+    assert.equal(await body.locator('a').getAttribute('href'), plan.memo_url);
+    if (process.env.MEMO_SHOTS && ru && scheme === 'light') await page.screenshot({ path: '/tmp/memo-ru-' + width + '.png' });
+    await body.locator('button').click();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth &&
+      document.querySelector('#call-memo').scrollWidth <= document.querySelector('#call-memo').clientWidth));
+    await page.click('#call-back');
+    if (narrow) await page.click('#call-more');
+    await page.click(entry('script'));
+    const toggle = page.locator('#call-script [role=switch]');
+    assert.equal(await toggle.isChecked(), ru);
+    await toggle.click();
+    await expectPost(page, '/api/teleprompter', { meeting_id: 'm1', enabled: !ru });
+    assert.deepEqual(page.errors, []);
+    await page.context().close();
+  }
+}
+
 async function expectPost(page, path, body) {
   for (let tries = 0; tries < 50 && !posts(page, path).length; tries++) await page.waitForTimeout(20);
   assert.deepEqual(posts(page, path), [body]);
@@ -2017,7 +2069,7 @@ async function expectPost(page, path, body) {
   const browser = await chromium.launch();
   try {
     // ONLY=round3 runs one block of checks while working on it.
-    if (process.env.ONLY) { await { round3, round4, polish, script }[process.env.ONLY](browser); console.log(`${process.env.ONLY} passed`); return; }
+    if (process.env.ONLY) { await { round3, round4, polish, script, memo }[process.env.ONLY](browser); console.log(`${process.env.ONLY} passed`); return; }
     await functions(browser);
     await fixtures(browser);
     await interactions(browser);
@@ -2029,6 +2081,7 @@ async function expectPost(page, path, body) {
     await round3(browser);
     await round4(browser);
     await script(browser);
+    await memo(browser);
     console.log('call UI checks passed');
   } finally {
     await browser.close();
