@@ -1,4 +1,5 @@
 import os
+import select
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,31 @@ class ParentWatchTests(unittest.TestCase):
         finally:
             os.close(read)
         kill.assert_called_once_with(server.os.getpid(), signal.SIGINT)
+
+    @unittest.skipIf(os.name == "nt", "inherited SIGINT disposition is POSIX")
+    def test_parent_eof_exits_with_inherited_sigint_ignored(self):
+        # MEETONTRACK-240: wait for serve_forever before closing the parent's pipe.
+        code = """import os, sys, server
+sys.stdout = sys.stderr
+server.ThreadingHTTPServer.service_actions = lambda self: os.write(1, b"ready")
+server.main()
+"""
+        with tempfile.TemporaryDirectory() as home:
+            config = Path(home) / ".config/meeting-copilot"
+            config.mkdir(parents=True)
+            for name in ("SESSION.md", "repos.json", "active-repos.json"):
+                (config / name).write_text("{}")
+            with subprocess.Popen([sys.executable, "-c", code, "--port", "0", "--no-open", "--exit-with-parent"],
+                                  cwd=Path(server.__file__).parent, env={**os.environ, "HOME": home},
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN)) as child:
+                try:
+                    self.assertTrue(select.select([child.stdout], [], [], 30)[0], "server did not start")
+                    self.assertIn(b"ready", os.read(child.stdout.fileno(), 4096))
+                    child.stdin.close()
+                    self.assertEqual(child.wait(timeout=10), 0)
+                finally:
+                    child.kill()
 
     def test_a_server_stopped_while_the_app_holds_stdin_exits_cleanly(self):
         """MEETONTRACK-132: no "_enter_buffered_busy ... <stdin>" abort at interpreter shutdown."""

@@ -14,6 +14,7 @@ import mimetypes
 import os
 import plistlib
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -4250,7 +4251,6 @@ def watch_parent(fd: int = 0) -> threading.Thread:
     def gone():
         while os.read(fd, 65536):
             pass
-        import signal
         os.kill(os.getpid(), signal.SIGINT)  # serve_forever ends like Ctrl-C
     thread = threading.Thread(target=gone, name="parent-watch", daemon=True)
     thread.start()
@@ -4270,7 +4270,6 @@ def own_process_group() -> bool:
 
 def stop_process_group() -> None:
     """Terminate what this server started (AI CLIs, a printing browser); the server itself goes on to exit."""
-    import signal
     if os.name == "nt" or os.getpgrp() != os.getpid():
         return
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -4525,6 +4524,9 @@ def main() -> None:
     threading.Thread(target=MEMOS.loop, args=(TRANSCRIPT.stop, lambda: capture_recording() or TRANSCRIPT.status in ARCHIVE_BUSY,
                                               PLANS.agenda), name="memo-writer", daemon=True).start()
     if args.exit_with_parent:
+        if os.name != "nt":
+            # MEETONTRACK-240: background shells can leave SIGINT ignored, disabling the parent's EOF signal.
+            signal.signal(signal.SIGINT, signal.default_int_handler)
         watch_parent()
     url = f"http://{HOST}:{args.port}"
     print(f"MeetOnTrack: {url}", flush=True)
@@ -4546,7 +4548,6 @@ def main() -> None:
 if __name__ == "__main__":
     # Operator-only stack diagnostics on Unix; emits frames, never local values.
     import faulthandler
-    import signal
     if hasattr(signal, "SIGUSR1"):
         faulthandler.register(signal.SIGUSR1, all_threads=True)
     main()
