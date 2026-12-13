@@ -50,6 +50,17 @@ def _guests(event: dict) -> list[dict]:
             and not person.get("self") and not person.get("resource") and (person.get("name") or person.get("email"))]
 
 
+def _with_organizer(attendees: list[dict], organizer: dict, mine: set) -> list[dict]:
+    """Google leaves the organizer out of the attendee list when they only send the invite: someone who booked
+    a call with you is still the person on it (MEETONTRACK-262)."""
+    email = str(organizer.get("email") or "").strip().lower()
+    if (not email or organizer.get("self") or email in mine or email.endswith(("calendar.google.com",))
+            or any(str(person.get("email") or "").strip().lower() == email for person in attendees)):
+        return attendees
+    return attendees + [{"email": email[:200], "name": str(organizer.get("displayName") or "")[:200],
+                         "self": False, "resource": False}]
+
+
 def is_call(raw: dict, *, has_link: bool) -> bool:
     """Out-of-office, focus time and working-location blocks are never calls, and neither is an event marked
     "free" with no call link, such as a visit at home (MEETONTRACK-212). A free event with a call link stays a call;
@@ -68,7 +79,8 @@ class CalendarMeetings:
 
     READ_SECONDS = 5  # like the gws timeout: the live-state poll waits on this read and gives up after 8 s
 
-    def __init__(self, executable=None, enabled=None, oauth=None) -> None:
+    def __init__(self, executable=None, enabled=None, oauth=None, read_owner=False) -> None:
+        self.read_owner = read_owner  # the app reads the owner's send-as addresses in the background
         # oauth: returns the app's own Google sign-in (GoogleOAuth) when it is the chosen Google profile, else None.
         # Then the calendar is read only through it, never through gws, which may hold another account (MEETONTRACK-183).
         # executable: a gws path, or a callable giving the chosen profile's gws wrapper (None when there is none);
@@ -200,6 +212,53 @@ class CalendarMeetings:
                 and datetime.fromisoformat(event["start"]) - timedelta(minutes=15) <= started
                 <= datetime.fromisoformat(event["end"])]
 
+    def owner(self, oauth=None, gws=None) -> dict:
+        """The account owner's own addresses and names from Gmail send-as (MEETONTRACK-262): an invite to
+        your other address is not a guest, and your Meet tile ("Michael S") is not the person you talk to.
+        Read at most every 6 h; a failed read gives nothing for 10 minutes."""
+        with self._lock:
+            cached = self._cache.get("owner")
+            if cached and time.monotonic() - cached[0] < (21600 if cached[1]["emails"] else 600):
+                return cached[1]
+        if oauth is None and gws is None:
+            oauth, status = self._native()
+            oauth = oauth if status.get("ready") else None
+            gws = None if oauth is not None else self._gws()
+        found = {"emails": set(), "names": []}
+        params = {"userId": "me"}
+        try:
+            if oauth is not None:
+                from google_api import read
+                payload = read(oauth, ("gmail", "users", "settings", "sendAs", "list"), params)
+            elif gws:
+                result = subprocess.run([gws, "gmail", "users", "settings", "sendAs", "list", "--params", json.dumps(params)],
+                                        capture_output=True, text=True, timeout=self.READ_SECONDS, check=False)
+                payload = json_payload(result.stdout) if result.returncode == 0 else None
+            else:
+                payload = None
+            for alias in (payload or {}).get("sendAs") or []:
+                if isinstance(alias, dict) and alias.get("sendAsEmail"):
+                    found["emails"].add(str(alias["sendAsEmail"]).strip().lower())
+                    name = str(alias.get("displayName") or "").strip()
+                    if name and name not in found["names"]:
+                        found["names"].append(name)
+        except Exception:  # no Gmail grant or no answer: invites are read as before
+            found = {"emails": set(), "names": []}
+        with self._lock:
+            self._cache["owner"] = (time.monotonic(), found)
+        return found
+
+    def known_owner(self) -> dict:
+        """The owner as last read, never waiting on Gmail: the live-state poll gives up after 8 s.
+        Not read yet: read in the background for the next lookup."""
+        with self._lock:
+            cached = self._cache.get("owner")
+            reading = self._cache.get("owner-reading")
+            if self.read_owner and (not reading or time.monotonic() - reading[0] > 60):
+                self._cache["owner-reading"] = (time.monotonic(), None)
+                threading.Thread(target=self.owner, name="calendar-owner", daemon=True).start()
+        return cached[1] if cached else {"emails": set(), "names": []}
+
     def _day(self, day: date) -> list[dict]:
         if self.enabled is not None and not self.enabled():
             return []
@@ -240,6 +299,7 @@ class CalendarMeetings:
                       "attendees(email,displayName,self,resource))",
         }
         events: list[dict] = []
+        mine = self.known_owner()["emails"]
         try:
             if oauth is not None:
                 payload = self._read_signed_in(oauth, params, deadline)
@@ -288,13 +348,13 @@ class CalendarMeetings:
                                   "name": str(organizer.get("displayName") or "")[:200],
                                   "self": bool(organizer.get("self"))},
                     # Attendees as the calendar gives them (no response status or comments).
-                    "attendees": [
+                    "attendees": _with_organizer([
                         {"email": str(person.get("email") or "")[:200],
                          "name": str(person.get("displayName") or "")[:200],
-                         "self": bool(person.get("self")),
+                         "self": bool(person.get("self")) or str(person.get("email") or "").strip().lower() in mine,
                          "resource": bool(person.get("resource"))}
                         for person in (raw.get("attendees") or [])[:50] if isinstance(person, dict)
-                    ] if isinstance(raw.get("attendees"), list) else [],
+                    ] if isinstance(raw.get("attendees"), list) else [], organizer, mine),
                 })
         except (OSError, subprocess.TimeoutExpired, ValueError) as error:
             with self._lock:

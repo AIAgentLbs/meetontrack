@@ -142,6 +142,26 @@ class OAuthCalendarTests(unittest.TestCase):
         self.assertEqual(CalendarMeetings(executable="/bin/gws", oauth=lambda: mail_only).state(), "not_connected")
 
 
+class OwnerAndOrganizerTests(unittest.TestCase):
+    """MEETONTRACK-262: a booked call's organizer is the guest; the owner's other address is not."""
+
+    def test_organizer_is_a_guest_and_an_owner_alias_is_self(self):
+        booked = {**EVENT, "organizer": {"email": "pavel@example.org"},
+                  "attendees": [{"email": "me@alias.example"}, {"email": "me@example.com", "self": True}]}
+
+        class Gmail(FakeOAuth):
+            def request(self, permission, method, url, **kwargs):
+                if url.endswith("/settings/sendAs"):
+                    return {"sendAs": [{"sendAsEmail": "me@example.com"},
+                                       {"sendAsEmail": "Me@Alias.example", "displayName": "Michael S"}]}
+                return super().request(permission, method, url, **kwargs)
+
+        oauth = Gmail(answer={"items": [booked]})
+        calendar = CalendarMeetings(oauth=lambda: oauth)
+        self.assertEqual(calendar.owner()["names"], ["Michael S"])
+        self.assertEqual(calendar.attendees_at("2026-11-26T10:01:00+01:00"), ["pavel@example.org"])
+
+
 class NotACallTests(unittest.TestCase):
     """MEETONTRACK-212: free events and non-default event types are not calls."""
 

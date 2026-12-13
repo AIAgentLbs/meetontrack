@@ -4,10 +4,26 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from meet_participants import meet_active_speaker, meet_participant_labels
+from meet_participants import meet_active_speaker, meet_one_to_one_name, meet_participant_labels
 
 
 class MeetParticipantTests(unittest.TestCase):
+    def test_one_on_one_reads_an_account_name_with_digits_not_the_owners_tile(self):
+        # MEETONTRACK-262: a 2026-12-11 frame; the far tile is "Pavel4pm Mh", the owner's "Michael S".
+        observations = [
+            {"text": "Pavel4pm Mh", "x": 0.049, "y": 0.13, "width": 0.061},
+            {"text": "Michaers", "x": 0.814, "y": 0.132, "width": 0.036},
+            {"text": "Ask Gemini ® Only you", "x": 0.071, "y": 0.082, "width": 0.099},
+            {"text": "6:13 PM", "x": 0.05, "y": 0.88, "width": 0.04},
+        ]
+        labels = meet_participant_labels(observations)
+        self.assertEqual(labels, ["Pavel4pm Mh", "Michaers"])
+        frames = [{"participant_platform": "meet", "participant_labels": labels}] * 2
+        self.assertEqual(meet_one_to_one_name(frames, ["Michael S", "Михаил Садофьев"]), "Pavel4pm Mh")
+        self.assertEqual(meet_one_to_one_name(frames[:1], ["Michael S"]), "", "one frame is not enough")
+        self.assertEqual(meet_one_to_one_name(frames + [{"participant_platform": "meet",
+                                                         "participant_labels": ["Anna Lee"]}] * 2, ["Michael S"]), "")
+
     def test_tile_rows_exclude_single_caption_and_browser_text(self):
         observations = [
             {"text": "Chrome", "x": 0.2, "y": 0.95, "width": 0.1},

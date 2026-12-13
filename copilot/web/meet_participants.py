@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
+from difflib import SequenceMatcher
 from pathlib import Path
 
 
@@ -10,6 +12,7 @@ _UI_WORDS = (
     "meet", "chrome", "active", "portuguese", "english", "everyone",
     "captions", "settings", "sharing", "available", "recording",
     "japanese", "indonesian", "hindi", "estonian", "italian", "beta",
+    "gemini", "only you",
 )
 
 
@@ -21,7 +24,8 @@ def _label_observations(observations: list[dict]) -> list[dict]:
             continue
         if any(word in text.casefold() for word in _UI_WORDS):
             continue
-        if not all(char.isalpha() or char in " .'-’" for char in text):
+        # Account names carry digits ("Pavel4pm Mh", MEETONTRACK-262); a clock or a counter has no two letters.
+        if not all(char.isalnum() or char in " .'-’" for char in text) or sum(char.isalpha() for char in text) < 2:
             continue
         if re.fullmatch(r"[A-Za-zА-Яа-яЁё]\.?", text):
             continue
@@ -117,3 +121,19 @@ def meet_active_speaker(path: Path, observations: list[dict]) -> str:
         return max(matches)[1] if matches else ""
     except (ImportError, OSError, ValueError, TypeError):
         return ""
+
+
+def meet_one_to_one_name(frames: list[dict], owner_names: list[str]) -> str:
+    """The one Meet account on screen that is not the owner's own tile, seen in at least two frames
+    (MEETONTRACK-262). The owner's tile reads like a send-as name ("Michael S" read as "Michaers")."""
+    def mine(label: str) -> bool:
+        return any(SequenceMatcher(None, label.casefold(), name.casefold()).ratio() >= .75 for name in owner_names)
+    counts = Counter(label for frame in frames if frame.get("participant_platform") == "meet"
+                     for label in set(frame.get("participant_labels") or []) if not mine(label))
+    if not counts:
+        return ""
+    name, seen = counts.most_common(1)[0]
+    if any(SequenceMatcher(None, name.casefold(), other.casefold()).ratio() < .90
+           for other, times in counts.items() if times >= 2):
+        return ""
+    return name if seen >= 2 else ""

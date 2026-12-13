@@ -18,6 +18,7 @@ def read(oauth, command, params):
         ("calendar", "events", "list"): ("https://www.googleapis.com/calendar/v3/calendars/{calendarId}/events", ("calendarId",)),
         ("drive", "files", "list"): ("https://www.googleapis.com/drive/v3/files", ()),
         ("gmail", "users", "messages", "list"): ("https://gmail.googleapis.com/gmail/v1/users/{userId}/messages", ("userId",)),
+        ("gmail", "users", "settings", "sendAs", "list"): ("https://gmail.googleapis.com/gmail/v1/users/{userId}/settings/sendAs", ("userId",)),
         ("gmail", "users", "messages", "get"): ("https://gmail.googleapis.com/gmail/v1/users/{userId}/messages/{id}", ("userId", "id")),
         ("docs", "documents", "get"): ("https://docs.googleapis.com/v1/documents/{documentId}", ("documentId",)),
         ("sheets", "spreadsheets", "values", "get"): ("https://sheets.googleapis.com/v4/spreadsheets/{spreadsheetId}/values/{range}", ("spreadsheetId", "range")),

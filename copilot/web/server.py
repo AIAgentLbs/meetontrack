@@ -56,7 +56,7 @@ import markdown_export
 from question_quality import register_question, useful_question
 from journal_links import URL_RE, LINK_CATEGORIES, call_link, collapse_links
 from recording_health import default_guard, read_json
-from meet_participants import meet_active_speaker, meet_participant_labels
+from meet_participants import meet_active_speaker, meet_one_to_one_name, meet_participant_labels
 from teams_participants import teams_one_to_one_name, teams_participant_labels
 from first_run import AIReadiness
 from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, SignIns
@@ -1934,6 +1934,17 @@ class MeetingFrames:
                 if segment.get("source") == "system" and not segment.get("speaker"):
                     segment["speaker"] = teams_name
                     segment["speaker_confidence"] = "teams-one-on-one"
+        # The Meet account on screen names a one-on-one call; a name heard in speech or guessed from the
+        # invite does not outrank it, a person's own correction does (MEETONTRACK-262).
+        meet_name = meet_one_to_one_name(meeting_frames, PLANS.calendar.known_owner()["names"]) \
+            if PLANS.calendar else ""
+        if meet_name and len(acoustic_slots) <= 1:
+            for segment in segments:
+                if segment.get("source") == "system" and segment.get("speaker_identity") != "manual" and \
+                        segment.get("speaker_confidence") in {None, "", "recorder-naming", "calendar-one-on-one",
+                                                              "acoustic-diarization"}:
+                    segment["speaker"] = meet_name
+                    segment["speaker_confidence"] = "meet-one-on-one"
 
         # A speech model without diarization labels all call audio as one
         # voice. When frames show two or more different people talking, that
@@ -2585,7 +2596,7 @@ RECOGNITION_GUARD.hold = lambda: RECORDING_CONTROL.stopping is not None
 PLANS = CallPlans(PREPARATIONS_FILE, CALL_PLAN_STATE_FILE, ACTIVE_REPOS_FILE,
                  CalendarMeetings(lambda: GOOGLE_CONTEXT.executable,  # the chosen gws profile, never the default
                                   enabled=lambda: "calendar" in GOOGLE_CONTEXT.enabled_sources(),
-                                  oauth=lambda: GOOGLE_CONTEXT.native_oauth()),
+                                  oauth=lambda: GOOGLE_CONTEXT.native_oauth(), read_owner=True),
                  app_plans=lambda: MEMOS.plans(),  # late-bound: MEMOS is defined further down
                  bound_dir=BOUND_MEMOS_DIR)
 TRANSLATIONS = LiveTranslation(lambda text: AI.run("live_translation", text, timeout=90).text)

@@ -71,7 +71,9 @@ enum SpeakerNamer {
         let known = Set(
             (existing?.speakers ?? [:]).filter { $0.value.name != nil }.keys
         ).union(resolved.speakers.keys)
-        let asking = labels.filter { !known.contains($0) }
+        // "me" is the person holding the machine: their name comes from Settings or
+        // the account, never from what was said (MEETONTRACK-262).
+        let asking = labels.filter { !known.contains($0) && $0 != "me" }
 
         guard !asking.isEmpty else {
             log("naming — every speaker already has a name")
