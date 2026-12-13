@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from ai_providers import Reply, Ticket
 from call_plan import CallPlans, _script
@@ -106,7 +106,7 @@ Old words
         self.assertIn(plan["talk_track_markdown"], context)
         self.assertNotIn("Old words", context)
 
-    def test_bad_answers_use_fallback_without_repeated_runs(self):
+    def test_bad_answers_use_fallback_without_immediate_retries(self):
         for index, text in enumerate(("broken", '{"talk_track":[3]}', '{"talk_track":[-1]}',
                                       '{"talk_track":[true]}', '{"talk_track":"1"}')):
             with self.subTest(text=text):
@@ -131,13 +131,46 @@ Old words
         self.tick()
         self.assertEqual(self.plan()["talk_track_markdown"], "New content")
 
-    def test_failed_run_keeps_fallback_and_is_not_repeated(self):
+    def test_fenced_json_with_commentary(self):
+        self.ai.run.return_value = Reply('Here are the labels.\n```json\n{"talk_track":[1]}\n```', "actual", "")
+        self.tick()
+        self.assertEqual(self.plan()["talk_track_markdown"], "Hello Lina")
+
+    @patch("repo_preparations.time.time", return_value=10000)
+    def test_timeout_retries_after_pause_across_restart(self, clock):
         self.ai.run.side_effect = TimeoutError()
         self.tick()
         self.restart()
+        self.ai.run.side_effect = None
+        clock.return_value += 1799
         self.tick()
         self.ai.run.assert_called_once()
         self.assertIn("Fallback", self.plan()["talk_track_markdown"])
+        clock.return_value += 1
+        self.tick()
+        self.assertEqual(self.plan()["talk_track_markdown"], "Hello Lina")
+        clock.return_value += 3600
+        self.tick()
+        self.assertEqual(self.ai.run.call_count, 2)
+
+    @patch("repo_preparations.time.time", return_value=10000)
+    def test_three_failed_attempts_per_revision(self, clock):
+        self.ai.run.side_effect = [Reply("broken", "actual", ""), RuntimeError("offline"),
+                                   Reply('{"talk_track":[99]}', "actual", "")]
+        for attempt in range(1, 4):
+            self.tick()
+            entry = next(iter(json.loads(self.cache.read_text(encoding="utf-8")).values()))
+            self.assertEqual((entry["attempts"], entry["failed_at"]), (attempt, clock.return_value))
+            clock.return_value += 1800
+        self.restart()
+        self.ai.run.side_effect = None
+        self.tick()
+        self.assertEqual(self.ai.run.call_count, 3)
+        self.assertIn("Fallback", self.plan()["talk_track_markdown"])
+        self.source.write_text(self.text + " edit", encoding="utf-8")
+        self.tick()
+        self.assertEqual(self.ai.run.call_count, 4)
+        self.assertEqual(self.plan()["talk_track_markdown"], "Hello Lina")
 
     def test_busy_before_or_during_discovery(self):
         self.tick(lambda: True)
