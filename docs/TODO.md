@@ -74,7 +74,7 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
 - [ ] [MEETONTRACK-243](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-243/) (released in 0.1.46, in Review, high): mail subject and header in local time, not UTC (regression of 241).
 - [ ] [MEETONTRACK-244](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-244/) (Backlog, high): read the whole Zoom chat panel from the screen (5 of ~45 messages kept on a 2-hour talk).
 - [ ] [MEETONTRACK-245](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-245/) (Backlog, high): lost far-side track: 'говорящий не подтвержден' instead of a guest's name; speaker from the active Zoom tile label.
-- [ ] [MEETONTRACK-246](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-246/) (Backlog, high): the owner's name from Settings, never from speech recognition.
+- [ ] [MEETONTRACK-246](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-246/) (Ready to deploy, high): the owner's name from Settings, filled once from the Gmail send-as names and changeable; never from speech recognition.
 - [ ] [MEETONTRACK-247](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-247/) (Backlog, medium): talks and webinars: theses and Q&A in the summary, dominant speaker named.
 - [ ] [MEETONTRACK-248](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-248/) (Backlog, medium): fact check looks for the answer in the next ~10 minutes before 'not answered'.
 - [MEETONTRACK-208](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-208/) updated 2026-12-10 with roster noise from the same talk (OCR variants, slide titles as people).
