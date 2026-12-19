@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ title or 'MeetOnTrack Cloud' }}</title>
+<style>
+body { max-width: 56rem; margin: 3rem auto; padding: 0 1rem; font: 1rem/1.6 system-ui; color: #172635 }
+input,button { padding: .6rem; font: inherit }
+button { cursor: pointer }
+iframe,img,audio { width: 100%; border: 0 }
+iframe { height: 65vh }
+code { overflow-wrap: anywhere }
+form { margin: 1rem 0 }
+</style>
+<main>
+<a href="/">MeetOnTrack Cloud</a>
+{% if mid %}
+<h1>{{ title }}</h1>
+{% for name in files %}
+{% set src = url_for('file', mid=mid, name=name) %}
+{% if name == 'index.html' %}<h2>Report</h2><iframe title="Report" sandbox src="{{ src }}"></iframe>
+{% elif name == 'transcript.txt' %}<h2>Transcript</h2><iframe title="Transcript" sandbox src="{{ src }}"></iframe>
+{% elif name.startswith('audio-') %}<audio controls preload="metadata" src="{{ src }}"></audio><a href="{{ src }}" download>Download {{ name }}</a>
+{% else %}<img loading="lazy" src="{{ src }}" alt="Meeting screenshot {{ loop.index }}">
+{% endif %}
+{% endfor %}
+<form method="post" action="/meetings/{{ mid }}/delete">
+<button>Delete meeting for everyone in this workspace</button>
+</form>
+{% elif email %}
+<h1>Meetings</h1>
+<p>{{ email }}</p>
+<ul>{% for id,title in meetings %}<li><a href="/meetings/{{ id }}">{{ title }}</a></li>
+{% else %}<li>No meetings yet</li>{% endfor %}</ul>
+<form method="post" action="/app-token"><button>Get app sign-in token</button></form>
+<form method="post" action="/logout"><button>Sign out</button></form>
+<details><summary>Delete account</summary>
+<form method="post" action="/delete-account">
+{% for workspace in owned %}<input type="hidden" name="owned" value="{{ workspace }}">{% endfor %}
+<p>{% if owned %}This permanently deletes all meetings for everyone in each workspace where you are the last owner.
+{% else %}Your workspace meetings stay available to other members.{% endif %} Local recordings stay on your device.</p>
+<button>Delete my account permanently</button>
+</form></details>
+{% elif token %}
+<h1>Connect the app</h1>
+<p>Paste this private token into Settings → MeetOnTrack Cloud. It expires in 90 days.</p>
+<code>{{ token }}</code>
+{% elif verify %}
+<form method="post" action="/verify"><input type="hidden" name="token" value="{{ verify }}"><button>Confirm sign-in</button></form>
+{% elif sent %}
+<p>Check your email for a sign-in link. It expires in 15 minutes.</p>
+{% else %}
+<h1>Sign in or create an account</h1>
+<form method="post" action="/login">
+<label>Email <input type="email" name="email" required autocomplete="email"></label>
+<button>Email a sign-in link</button>
+</form>
+<p>We use your email for your account and a session cookie to keep you signed in for up to seven days.</p>
+{% endif %}
+</main>
+</html>

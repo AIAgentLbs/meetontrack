@@ -1,6 +1,16 @@
 name: CI
 on: [push, pull_request]
 jobs:
+  cloud:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r cloud/requirements.txt "moto[s3]==5.2.7"
+      - run: python cloud/test_service.py
+      - run: cd copilot/web && python -m unittest test_cloud_sync
   python:
     runs-on: macos-15
     steps:

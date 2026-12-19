@@ -111,6 +111,18 @@
           <button type="button" class="quiet-button" id="markdown-off" data-i18n="markdown.off" hidden>Не копировать</button>
           <p id="markdown-status" role="status"></p>
         </section>
+        <section aria-labelledby="cloud-heading">
+          <h3 id="cloud-heading">MeetOnTrack Cloud</h3>
+          <p id="cloud-account"></p>
+          <label><span data-i18n="cloud.server">Адрес сервера</span> <input type="url" id="cloud-url"></label>
+          <button type="button" class="quiet-button" id="cloud-login" data-i18n="cloud.login">Войти по email</button>
+          <label><span data-i18n="cloud.token">Токен приложения из личного кабинета</span>
+            <input id="cloud-token" type="password" autocomplete="off"></label>
+          <button type="button" class="quiet-button" id="cloud-connect" data-i18n="cloud.connect">Подключить</button>
+          <label class="switch-label"><input type="checkbox" id="cloud-sync" disabled>
+            <span data-i18n="cloud.sync">Загружать аудио, текст, отчет и снимки экрана новых встреч для всех участников рабочего пространства</span></label>
+          <p id="cloud-status" role="status"></p>
+        </section>
         <section id="kb-settings" aria-labelledby="kb-heading">
           <h3 id="kb-heading" data-i18n="kb.heading">База знаний</h3>
           <label class="switch-label"><input type="checkbox" id="kb-push" checked><span data-i18n="kb.push">Отправлять итоги звонков в удаленный репозиторий (git push)</span></label>

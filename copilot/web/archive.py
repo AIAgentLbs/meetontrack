@@ -1290,7 +1290,11 @@ class MeetingArchive:
                 continue
             matched_dirs.add(detail.get("recording_dir"))
             if self._library_matches(detail, query):
-                meetings.append(self._summary(detail))
+                summary = self._summary(detail)
+                cloud = _json(self.reports_root / detail["meeting_id"] / "cloud.json", {})
+                if cloud:
+                    summary["cloud_status"] = cloud.get("status")
+                meetings.append(summary)
         # Keep raw recording-only sessions visible even when no transcript was captured.
         for recording in self._recordings():
             if self._short_automatic({**recording, "recording_trigger": recording["meta"].get("trigger", ""),
@@ -1380,6 +1384,11 @@ class MeetingArchive:
             except Exception as exc:
                 self._record_report_failure(identity, exc)
                 raise
+            if self.after_report:
+                try:
+                    self.after_report(_safe(str(meta.get("meeting_id") or identity)))
+                except Exception:  # a copy elsewhere never fails the report
+                    traceback.print_exc()
             if meta.get("pdf_error"):
                 # Saved (and sent) as HTML: the PDF is still missing, shown and retried.
                 error = ReportPdfError(meta["pdf_error"])
@@ -1387,11 +1396,6 @@ class MeetingArchive:
                 raise error
             for folder in {identity, _safe(str(meta.get("meeting_id") or identity))}:
                 (self.reports_root / folder / REPORT_FAILURE).unlink(missing_ok=True)
-            if self.after_report:
-                try:
-                    self.after_report(_safe(str(meta.get("meeting_id") or identity)))
-                except Exception:  # a copy elsewhere never fails the report
-                    traceback.print_exc()
             meta.pop("meeting_id", None)
             return meta
 

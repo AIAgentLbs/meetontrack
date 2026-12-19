@@ -41,6 +41,7 @@ from meeting_boundaries import MeetingBoundaries, BoundaryConflict, BoundaryUnav
 from calendar_meetings import CalendarMeetings, CalendarUnavailable
 from google_context import GoogleContext
 import twenty_crm
+import cloud_sync
 from call_plan import CallPlans
 from live_translation import LiveTranslation, helper_path
 from teleprompter import Teleprompter
@@ -2607,7 +2608,14 @@ def copy_to_markdown(meeting_id: str | None = None) -> None:
                                  lambda: interface_preferences(CAPTURE_CONFIG_FILE).get("markdown_folder"))
 
 
-ARCHIVE.after_report = copy_to_markdown
+def after_report(meeting_id: str) -> None:
+    cloud_sync.schedule(ARCHIVE, CAPTURE_CONFIG_FILE, meeting_id)
+    copy_to_markdown(meeting_id)
+
+
+ARCHIVE.after_report = after_report
+
+
 def _archive_plan(detail: dict) -> dict | None:
     """The meeting's call plan, as the /api/archive route reads it."""
     return PLANS.snapshot({
@@ -3789,7 +3797,12 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": True, "sign_in": SIGN_INS.state()})
                 else:
                     self._json({"ok": False, "error": "A sign-in for this AI tool is already open."}, HTTPStatus.CONFLICT)
+            elif path == "/api/cloud/connect":
+                cloud_sync.connect(CAPTURE_CONFIG_FILE, payload)
+                self._json({"ok": True})
             elif path == "/api/preferences":
+                if "cloud_account" in payload or "cloud_since" in payload:
+                    raise ValueError("Use Cloud sign-in")
                 saved = save_preferences(CAPTURE_CONFIG_FILE, payload)
                 if saved.get("markdown_folder"):  # a folder just chosen gets the earlier meetings too
                     threading.Thread(target=copy_to_markdown, name="markdown-copy", daemon=True).start()

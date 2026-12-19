@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 from pathlib import Path
 
 from ai_providers import _file_lock
@@ -18,6 +19,10 @@ CHOICES = {
     and len(set(value)) == len(value),
     # Local MCP server (MEETONTRACK-214): AI apps on this computer may read meetings. Off unless set to true.
     "ai_apps_read": lambda value: isinstance(value, bool),
+    "cloud_account": lambda v: isinstance(v, dict) and set(v) == {"url", "email", "workspace"}
+    and all(isinstance(s, str) and 0 < len(s) <= 500 for s in v.values()),
+    "cloud_sync": lambda v: isinstance(v, bool),
+    "cloud_since": lambda v: isinstance(v, (int, float)) and v > 0,
     # Knowledge hub (MEETONTRACK-256): push the committed call outcome. On unless set to false.
     "kb_push": lambda value: isinstance(value, bool),
     # The owner's name for their own lines in the recorder (MEETONTRACK-246); "" leaves "me".
@@ -58,6 +63,10 @@ def save_preferences(config_path: Path, change) -> dict:
             raise ValueError(f"{config_path} is not valid JSON; fix it before saving interface preferences") from None
         if not isinstance(data, dict):
             raise ValueError(f"{config_path} must hold a JSON object")
+        if change.get("cloud_sync") and not data.get("cloud_sync"):
+            if not CHOICES["cloud_account"](data.get("cloud_account")):
+                raise ValueError("Sign in to MeetOnTrack Cloud first")
+            data["cloud_since"] = time.time()
         data.update(change)
         _atomic_write(config_path, json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
     return dict(change)

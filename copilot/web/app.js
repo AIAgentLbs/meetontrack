@@ -1074,6 +1074,11 @@ let recognitionResumeError = "";
 let noteBusy = false;
 let chatPinnedToLatest = true;
 Object.assign(translations.en, {
+  "cloud.server": "Server URL", "cloud.login": "Sign in by email", "cloud.connect": "Connect",
+  "cloud.token": "App token from your account", "cloud.invalid": "Enter an HTTPS server URL or a local server.",
+  "cloud.sync": "Share audio, transcript, report and screenshots of new meetings with everyone in the workspace",
+  "cloud.uploaded": "Cloud upload complete", "cloud.uploading": "Uploading to Cloud", "cloud.failed": "Cloud upload failed",
+  "cloud.expired": "Sign in to Cloud again", "cloud.full": "Cloud storage full",
   "kb.heading": "Knowledge base", "kb.push": "Push call outcomes to the remote repository (git push)",
   "kb.help": "A call outcome is written next to the client card its memo or event names, and committed. With this off the commit stays with you and you push yourself.",
   "ai_apps.heading": "AI apps", "ai_apps.read": "Let AI apps read your meetings",
@@ -1110,6 +1115,11 @@ Object.assign(translations.en, {
   "library.rebuild_failed": "Could not build the analysis. Check AI access in Getting started; it is retried automatically."
 });
 Object.assign(translations.ru, {
+  "cloud.server": "Адрес сервера", "cloud.login": "Войти по email", "cloud.connect": "Подключить",
+  "cloud.token": "Токен приложения из личного кабинета", "cloud.invalid": "Укажите адрес HTTPS или локального сервера.",
+  "cloud.sync": "Загружать аудио, текст, отчет и снимки экрана новых встреч для всех участников рабочего пространства",
+  "cloud.uploaded": "Загружено в облако", "cloud.uploading": "Загрузка в облако", "cloud.failed": "Ошибка загрузки в облако",
+  "cloud.expired": "Войдите в облако снова", "cloud.full": "В облаке нет места",
   "kb.heading": "База знаний", "kb.push": "Отправлять итоги звонков в удаленный репозиторий (git push)",
   "kb.help": "Итоги звонка записываются рядом с карточкой клиента, которую называет памятка или событие, и коммитятся. Без этого переключателя коммит остается у вас, а push вы делаете сами.",
   "ai_apps.heading": "ИИ-приложения", "ai_apps.read": "Разрешить ИИ-приложениям читать встречи",
@@ -3302,6 +3312,7 @@ function renderArchiveList() {
         : meeting.speaker_review ? speakerReviewText(meeting.speaker_review) : ""),
       textNode("span", "archive-item-preview", meeting.preview || ""),
       textNode("span", "archive-item-counts", [
+        ...(meeting.cloud_status ? [t(`cloud.${meeting.cloud_status}`)] : []),
         archiveDuration(meeting.duration_seconds), `${meeting.transcript_count} ${t("archive.utterances")}`,
         `${meeting.journal_count} ${t("archive.notes")}`,
         `${meeting.frame_count} ${t("archive.frames")}`,
@@ -4327,7 +4338,40 @@ kbPush?.addEventListener("change", () => {  // MEETONTRACK-256
   void savePreference({ kb_push: kbPush.checked }, document.querySelector("#kb-status"));
 });
 
+const cloudUrl = document.querySelector("#cloud-url");
+const cloudSync = document.querySelector("#cloud-sync");
+const cloudStatus = document.querySelector("#cloud-status");
+document.querySelector("#cloud-login")?.addEventListener("click", () => {
+  try {
+    const url = new URL(cloudUrl.value);
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname))) throw new Error();
+    window.open(url.origin, "_blank", "noopener,noreferrer");
+  } catch {
+    cloudStatus.textContent = t("cloud.invalid");
+  }
+});
+document.querySelector("#cloud-connect")?.addEventListener("click", async () => {
+  const field = document.querySelector("#cloud-token");
+  const token = field.value;
+  field.value = "";
+  try {
+    await post("/api/cloud/connect", { url: cloudUrl.value, token });
+    cloudStatus.textContent = "";
+    await state();
+  } catch (error) {
+    cloudStatus.textContent = plainError(error);
+  }
+});
+cloudSync?.addEventListener("change", () => void savePreference({ cloud_sync: cloudSync.checked }, cloudStatus));
+
 function applyPreferences(preferences) {
+  if (cloudSync) {
+    const account = preferences.cloud_account;
+    document.querySelector("#cloud-account").textContent = account ? `${account.email} · ${account.url}` : "";
+    if (!cloudUrl.value && document.activeElement !== cloudUrl) cloudUrl.value = account?.url || "";
+    cloudSync.disabled = !account;
+    cloudSync.checked = preferences.cloud_sync === true;
+  }
   // No en/ru saved (absent or the native "auto"): keep this browser's language, as before.
   const language = preferences.interface_language;
   if (["en", "ru"].includes(language)) switchUiLanguage(language);

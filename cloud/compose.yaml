@@ -1,0 +1,27 @@
+services:
+  minio:
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: ${AWS_ACCESS_KEY_ID:?set S3 access key}
+      MINIO_ROOT_PASSWORD: ${AWS_SECRET_ACCESS_KEY:?set S3 secret}
+      MINIO_KMS_SECRET_KEY: ${MINIO_KMS_SECRET_KEY:?set persistent encryption key}
+    volumes: [objects:/data]
+  web:
+    build: .
+    depends_on: [minio]
+    restart: on-failure
+    ports: ["127.0.0.1:18727:8000"]
+    volumes: [metadata:/data]
+    environment:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: meetings
+      INIT_BUCKET: "1"
+      CLOUD_URL: http://127.0.0.1:18727
+      DEV_LOGIN: "1"
+      QUOTA_BYTES: ${QUOTA_BYTES:-50000000000}
+volumes:
+  objects:
+  metadata:
