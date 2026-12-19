@@ -64,7 +64,8 @@ and repository excerpts to the AI tool you chose for that task.
   the meeting they came from (Past calls › Ask across all meetings);
 - optionally lets Claude Code, Codex, Cursor and other AI apps on the Mac read
   meetings through a local MCP server (Settings › AI apps, off by default,
-  read-only);
+  read-only); its tools and quality score are listed on
+  [Glama](https://glama.ai/mcp/servers/AIAgentLbs/meetontrack);
 - optionally saves each meeting as a Markdown file in a folder you choose, such
   as an Obsidian vault or a synced Dropbox or Google Drive folder (Settings ›
   Markdown copy, off by default, never overwrites files it did not write);
