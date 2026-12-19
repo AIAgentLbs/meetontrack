@@ -175,13 +175,14 @@ class VisualSpeakerTests(unittest.TestCase):
     def test_state_poll_snaps_only_current_meeting_once_per_label(self):
         from unittest import mock
         import server
+        import zoom_participants
         garbled = {**frame("00:00", "ость ompany&C"), "visual_text": "ость ompany&C\nGuest One"}
         full = {**frame("01:00", ""), "visual_text": "Гость из Company&Co\nGuest One"}
         other = {**frame("02:00", "ость ompany&C"), "meeting_id": "old", "visual_text": "Гость из Company&Co"}
         frames = MeetingFrames(Path(tempfile.mkdtemp()) / "frames.json")
         frames.items = [dict(full) for _ in range(300)] + [dict(garbled) for _ in range(300)] \
             + [dict(other) for _ in range(300)]
-        with mock.patch("server._label_fragment_of", wraps=server._label_fragment_of) as compare, \
+        with mock.patch("zoom_participants._label_fragment_of", wraps=zoom_participants._label_fragment_of) as compare, \
                 mock.patch("server.snap_zoom_speakers", wraps=server.snap_zoom_speakers) as snap:
             shown = frames.snapshot("m")
         self.assertEqual(len(snap.call_args.args[0]), 600)

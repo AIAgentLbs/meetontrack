@@ -1,0 +1,119 @@
+"""Synthetic Zoom frames for MEETONTRACK-197."""
+
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import server
+from archive import MeetingArchive
+from zoom_participants import zoom_one_to_one_name, zoom_participant_labels
+
+
+def chip(text, x=.025, y=.11, width=.10):
+    return {"text": text, "x": x, "y": y, "width": width, "height": .018}
+
+
+TOOLBAR = [chip("Mute", .02, .02), chip("Participants", .4, .02), chip("Share Screen", .55, .02)]
+OWNER = "Tavi Quill"
+GUEST = "Lina Mossvale"
+OTHER = "Orin Ashbell"
+
+
+def frame(*labels):
+    return {"meeting_id": "pilot", "participant_platform": "zoom", "participant_labels": list(labels)}
+
+
+class ZoomParticipantTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.frames = server.MeetingFrames(self.root / "frames.json")
+
+    def test_desktop_gallery(self):
+        observations = TOOLBAR + [chip(OWNER, .04, .51), chip("🔇 " + GUEST, .52, .514),
+                                  chip("Share Screen"), chip("Room 12"), chip("Talking: " + OTHER),
+                                  chip("Quarterly Goals", .31, .37), chip("Project Overview", .03, .12, .42)]
+        self.assertEqual(zoom_participant_labels(observations), [OWNER, GUEST])
+
+    def test_speaker_view_requires_meeting_evidence(self):
+        main = [chip(GUEST), chip("Talking: " + OTHER, .5, .76)]
+        self.assertEqual(zoom_participant_labels(main + TOOLBAR), [GUEST])
+        self.assertEqual(zoom_participant_labels(main + [chip("https://app.zoom.us/wc/123/join", .2, .94)]), [GUEST])
+        self.assertEqual(zoom_participant_labels(main + [chip("app.zoom.us/wc/123", .2, .4)]), [])
+        self.assertEqual(zoom_participant_labels(main + [chip("Mute", .2, .6), chip("Chat", .3, .7)]), [])
+
+    def test_missing_coordinates_do_not_count_as_toolbar_or_chips(self):
+        self.assertEqual(zoom_participant_labels([chip(GUEST), {"text": "Chat"}, {"text": "Mute"}]), [])
+        self.assertEqual(zoom_participant_labels(TOOLBAR + [{"text": GUEST, "y": .1, "width": .1}]), [])
+
+    def test_shared_slide_is_not_a_gallery(self):
+        slide = [chip("Product Plan"), chip("Customer Goals", .5, .11)]
+        self.assertEqual(zoom_participant_labels(TOOLBAR + [chip("View Options", .45, .91)] + slide), [])
+
+    def test_capture_preserves_platform_and_labels(self):
+        helper = self.root / "helper"
+        helper.touch()
+
+        def run(command, **kwargs):
+            if command[0] == "/usr/sbin/screencapture":
+                Path(command[-1]).write_bytes(b"x" * 11000)
+            output = {"id": 1, "title": "Pilot"} if len(command) == 1 else TOOLBAR + [chip(GUEST)]
+            return subprocess.CompletedProcess(command, 0, json.dumps(output))
+
+        with patch.object(self.frames, "_active_recording_dir", return_value=self.root), \
+                patch.object(self.frames, "_speaker_from_frame", return_value=("", "")), \
+                patch.object(server, "WINDOW_FINDER", helper), patch.object(server, "FRAME_INSPECTOR", helper), \
+                patch.object(server.subprocess, "run", side_effect=run), patch.object(server.AI, "resolve") as resolve, \
+                patch.object(server, "frame_relevance", return_value=(True, "meeting")), patch.object(server, "MEETING_CHAT"):
+            resolve.return_value.state = "ready"
+            self.frames.capture({"meeting_id": "pilot"})
+        saved = self.frames.snapshot("pilot")[0]
+        self.assertEqual((saved["participant_platform"], saved["participant_labels"]), ("zoom", [GUEST]))
+
+    def test_snap_across_frames_only_and_require_two_distinct_frames(self):
+        short = "Lin Mossval"
+        self.assertEqual(zoom_one_to_one_name([frame(short), frame(GUEST)], []), GUEST)
+        self.assertEqual(zoom_one_to_one_name([frame(short, GUEST), frame(GUEST)], []), "")
+        self.assertEqual(zoom_one_to_one_name([frame(GUEST, GUEST)], []), "")
+        self.assertEqual(zoom_one_to_one_name([frame(OWNER)] * 2, [OWNER]), "")
+
+    def annotate(self, frames, *segments):
+        self.frames.items = frames
+        with patch.object(server.PLANS.calendar, "known_owner", return_value={"names": [OWNER]}):
+            return self.frames.annotate({"meeting_id": "pilot", "segments": [
+                {"timestamp": "2026-12-19T10:00:00Z", "source": "system", "voice_id": "remote-1",
+                 "text": "Hi", **segment} for segment in segments]})["segments"]
+
+    def test_one_remote_preserves_manual_and_microphone(self):
+        manual, remote, mic = self.annotate([frame(OWNER, GUEST)] * 2,
+            {"speaker_identity": "manual", "speaker": OTHER},
+            {"speaker": "Remote", "speaker_confidence": "acoustic-diarization"},
+            {"source": "microphone", "voice_id": "me"})
+        self.assertEqual(manual["speaker"], OTHER)
+        self.assertEqual((remote["speaker"], remote["speaker_confidence"]), (GUEST, "zoom-one-on-one"))
+        self.assertNotIn("speaker", mic)
+
+    def test_undiarized_guest_is_not_replaced_by_the_highlighted_owner(self):
+        tile = dict(frame(OWNER, GUEST), speaker=OWNER, speaker_confidence="visual-active-speaker",
+                    captured_at="2026-12-19T10:00:00Z")
+        remote, = self.annotate([tile, frame(GUEST)], {"voice_id": ""})
+        self.assertEqual((remote["speaker"], remote["speaker_confidence"]), (GUEST, "zoom-one-on-one"))
+
+    def test_no_one_to_one_with_another_guest_or_voice(self):
+        frames = [frame(GUEST)] * 2
+        self.assertNotIn("speaker", self.annotate(frames + [frame(OTHER)], {})[0])
+        self.assertFalse(any(s.get("speaker") for s in self.annotate(frames, {}, {"voice_id": "remote-2"})))
+
+    def test_roster_and_twenty_use_repeated_chips_without_speech(self):
+        detail = {"meeting_id": "pilot", "frames": [frame(OWNER, GUEST, OTHER), frame(OWNER, "Lin Mossval")]}
+        people, _ = MeetingArchive._front_participants(detail)
+        self.assertEqual({p["name"]: p["seen"] for p in people}, {OWNER: {"аккаунт Zoom"}, GUEST: {"аккаунт Zoom"}})
+        archive = MeetingArchive(*(self.root / name for name in ("recordings", "archive", "reports", "config")))
+        archive.owner_names = lambda: [OWNER]
+        with patch.object(archive.delivery_settings, "twenty_client"), patch("twenty_crm.deliver") as deliver:
+            archive._deliver_twenty(detail, {}, None, lambda: None)
+        self.assertEqual(deliver.call_args.kwargs["attendees"], [GUEST])

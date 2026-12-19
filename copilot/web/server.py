@@ -59,6 +59,8 @@ from journal_links import URL_RE, LINK_CATEGORIES, call_link, collapse_links
 from recording_health import default_guard, read_json
 from meet_participants import meet_active_speaker, meet_one_to_one_name, meet_participant_labels
 from teams_participants import teams_one_to_one_name, teams_participant_labels
+from zoom_participants import (ZOOM_CONTROL_LABELS, is_zoom_meeting, snap_zoom_label, zoom_one_to_one_name,
+                               zoom_participant_labels)
 from first_run import AIReadiness
 from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, SignIns
 import contact_cards
@@ -1483,36 +1485,7 @@ class TranscriptState:
             self.trigger.clear()
 
 
-ZOOM_CONTROL_LABELS = {
-    "unmute", "mute", "video", "start video", "stop video", "participants", "chat",
-    "share", "share screen", "record", "reactions", "apps", "more", "leave", "end",
-    "security", "raise hand", "включить звук", "выключить звук", "начать видео",
-    "остановить видео", "участники", "чат", "демонстрация экрана", "запись",
-    "реакции", "ещё", "еще", "выйти", "завершить",
-}
 ZOOM_OCR_SPEAKERS = {"visual-active-speaker", "zoom-floating-speaker"}
-
-
-def _label_fragment_of(short: str, full: str) -> bool:
-    """True when OCR `short` reads like `full` with word edges dropped
-    ("ат umar&Sol" from "Катя из Kumar&Solo"): every short word sits inside a
-    later full word, at least one is cut, and half the letters survive. Whole
-    words alone ("Anna" vs "Anna Smith") may be another person: no match."""
-    words, targets = short.casefold().split(), full.casefold().split()
-    if not words or len(targets) > 6 or any(char.isdigit() for char in full):
-        return False
-    letters = len("".join(words))
-    if letters < 4 or letters < len("".join(targets)) * 0.5:
-        return False
-    index, cut = 0, False
-    for word in words:
-        while index < len(targets) and word not in targets[index]:
-            index += 1
-        if index == len(targets):
-            return False
-        cut = cut or word != targets[index]
-        index += 1
-    return cut
 
 
 def snap_zoom_speakers(frames: list[dict]) -> list[dict]:
@@ -1539,10 +1512,7 @@ def snap_zoom_speakers(frames: list[dict]) -> list[dict]:
         key = (str(frame.get("meeting_id", "")), speaker)
         if key not in snapped:
             meeting = [labels for _, labels in seen.get(key[0], [])]
-            together = set().union(*(labels for labels in meeting if speaker in labels))
-            candidates = set().union(*meeting) - together
-            matches = {label for label in candidates if _label_fragment_of(speaker, label)}
-            snapped[key] = matches.pop() if len(matches) == 1 else ""
+            snapped[key] = snap_zoom_label(speaker, meeting)
         if snapped[key]:
             frame["speaker"] = snapped[key]
     return frames
@@ -1642,6 +1612,7 @@ class MeetingFrames:
                     "speaker": item.get("speaker", ""),
                     "speaker_confidence": item.get("speaker_confidence", ""),
                     "participant_labels": item.get("participant_labels", []),
+                    "participant_platform": item.get("participant_platform", ""),
                     "window_title": item.get("window_title", ""),
                     "url": f"/api/frames/{item.get('id', '')}",
                 }
@@ -1856,11 +1827,15 @@ class MeetingFrames:
             visual_lines = sanitised_visual_lines(observations)
             visual_text = "\n".join(visual_lines)
             is_meet = "meet.google.com" in visual_text.casefold() or str(window.get("title", "")).casefold().startswith("meet -")
-            participant_labels = meet_participant_labels(observations) if is_meet else []
-            teams_labels = teams_participant_labels(observations)
-            if teams_labels:
-                participant_labels = teams_labels
-            if participant_labels and is_meet and not teams_labels:
+            participant_labels = teams_participant_labels(observations)
+            platform = "teams" if participant_labels else ""
+            if not platform and is_meet:
+                platform = "meet"
+                participant_labels = meet_participant_labels(observations)
+            elif not platform and is_zoom_meeting(observations):
+                platform = "zoom"
+                participant_labels = zoom_participant_labels(observations)
+            if participant_labels and platform == "meet":
                 meet_speaker = meet_active_speaker(path, observations)
                 if meet_speaker:
                     speaker, confidence = meet_speaker, "meet-active-tile"
@@ -1874,7 +1849,7 @@ class MeetingFrames:
                 "speaker": speaker,
                 "speaker_confidence": confidence,
                 "participant_labels": participant_labels,
-                "participant_platform": "teams" if teams_labels else ("meet" if is_meet else ""),
+                "participant_platform": platform,
                 "window_title": str(window.get("title", "Zoom")),
                 "path": str(path),
                 "visual_text": visual_text,
@@ -1935,17 +1910,17 @@ class MeetingFrames:
                 if segment.get("source") == "system" and not segment.get("speaker"):
                     segment["speaker"] = teams_name
                     segment["speaker_confidence"] = "teams-one-on-one"
-        # The Meet account on screen names a one-on-one call; a name heard in speech or guessed from the
-        # invite does not outrank it, a person's own correction does (MEETONTRACK-262).
-        meet_name = meet_one_to_one_name(meeting_frames, PLANS.calendar.known_owner()["names"]) \
-            if PLANS.calendar else ""
-        if meet_name and len(acoustic_slots) <= 1:
+        # Repeated account chips outrank inferred names, never a correction (MEETONTRACK-262, MEETONTRACK-197).
+        owners = PLANS.calendar.known_owner()["names"] if PLANS.calendar else []
+        meet_name = meet_one_to_one_name(meeting_frames, owners) if PLANS.calendar else ""
+        account = meet_name or zoom_one_to_one_name(meeting_frames, owners)
+        if account and len(acoustic_slots) <= 1:
             for segment in segments:
                 if segment.get("source") == "system" and segment.get("speaker_identity") != "manual" and \
                         segment.get("speaker_confidence") in {None, "", "recorder-naming", "calendar-one-on-one",
                                                               "acoustic-diarization"}:
-                    segment["speaker"] = meet_name
-                    segment["speaker_confidence"] = "meet-one-on-one"
+                    segment["speaker"] = account
+                    segment["speaker_confidence"] = "meet-one-on-one" if meet_name else "zoom-one-on-one"
 
         # A speech model without diarization labels all call audio as one
         # voice. When frames show two or more different people talking, that
@@ -2113,7 +2088,8 @@ class MeetingFrames:
             if segment.get("source") == "microphone" and segment.get("speaker_confidence") == "capture-channel-loss":
                 for key in ("speaker_identity", "speaker_confidence", "speaker"):
                     segment.pop(key, None)
-            if segment.get("source") != "system" or not segment.get("timestamp"):
+            if (segment.get("source") != "system" or not segment.get("timestamp")
+                    or segment.get("speaker_identity") == "manual" or segment.get("speaker_confidence") == "zoom-one-on-one"):
                 continue
             voice_id = str(segment.get("voice_id") or "")
             if voice_id and voice_id in voice_names:
@@ -2648,6 +2624,7 @@ def _archive_plan(detail: dict) -> dict | None:
 
 # The memo check (MEETONTRACK-163): offline only, on the one AI choice.
 ARCHIVE.memo_plan = _archive_plan
+ARCHIVE.owner_names = lambda: PLANS.calendar.known_owner()["names"] if PLANS.calendar else []
 
 
 def _archive_events(detail: dict) -> list[dict]:

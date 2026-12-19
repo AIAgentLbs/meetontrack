@@ -39,6 +39,7 @@ from meeting_boundaries import interval_contains
 from live_translation import echoes
 from after_state import AfterState
 from respell import original_segments, respell_segments
+from zoom_participants import zoom_label_counts
 
 
 ZOOM_ROOM = re.compile(r"^(.{2,80}?)['’]s Personal Meeting Room\b")
@@ -266,6 +267,7 @@ class MeetingArchive:
         # The memo check (MEETONTRACK-163): the server wires the meeting's plan and the check on ai.choice.
         self.memo_plan: Callable[[dict], dict | None] = lambda detail: None
         # The calendar events a meeting may belong to (calendar_meetings.events_at); the server wires it (MEETONTRACK-204).
+        self.owner_names: Callable[[], list[str]] = lambda: []
         self.call_events: Callable[[dict], list[dict]] = lambda detail: []
         self.memo_checker: Callable[[dict], dict | None] | None = None
         # meeting_id -> (meeting.json, report.json) versions already found up to date.
@@ -2864,6 +2866,11 @@ class MeetingArchive:
         # A full name finds the person only when exactly one record has it (twenty_crm._people).
         heard = list(dict.fromkeys(str(item.get("speaker")) for item in detail.get("transcript") or []
                                    if item.get("speaker_confidence") == "recorder-naming" and item.get("speaker")))
+        # Repeated remote Zoom chips also identify guests who never spoke (MEETONTRACK-197).
+        zoom = [frame for frame in detail.get("frames") or [] if frame.get("participant_platform") == "zoom"]
+        if zoom:
+            heard += [name for name, count in zoom_label_counts(zoom, self.owner_names()).items()
+                      if count >= 2 and self._known_speaker(name) and name not in heard]
         attendees += [name for name in heard if name not in attendees]
         names += heard
         # MEETONTRACK-204: the call's own calendar event and memo, read again now, not only what the live
@@ -2987,17 +2994,19 @@ class MeetingArchive:
                 entry["seen"].add("хозяин комнаты Zoom по заголовку окна"
                                   if item.get("speaker_confidence") == "zoom-room-host" else "стенограмма")
 
-        meet_label_counts: Counter[str] = Counter()
-        for item in detail.get("frames", []):
-            meet_label_counts.update({str(label).strip() for label in item.get("participant_labels", []) if label})
+        accounts = Counter()
         for item in detail.get("frames", []):
             name = str(item.get("speaker") or "").strip()
             if cls._known_speaker(name):
                 person(name)["seen"].add("активная плитка Meet" if item.get("speaker_confidence") == "meet-active-tile" else "кадр встречи")
-            for label in item.get("participant_labels", []):
-                label = str(label or "").strip()
-                if cls._known_speaker(label) and meet_label_counts[label] >= 2:
-                    person(label)["seen"].add("аккаунт Teams" if item.get("participant_platform") == "teams" else "аккаунт Meet")
+            if item.get("participant_platform") != "zoom":
+                platform = "Teams" if item.get("participant_platform") == "teams" else "Meet"
+                accounts.update({(platform, str(label).strip()) for label in item.get("participant_labels", []) if label})
+        for label, count in zoom_label_counts(detail.get("frames", [])).items():
+            accounts["Zoom", label] = count
+        for (platform, label), count in accounts.items():
+            if count >= 2 and cls._known_speaker(label):
+                person(label)["seen"].add(f"аккаунт {platform}")
 
         for item in detail.get("meeting_chat", []):
             name = str(item.get("sender") or "").strip()
