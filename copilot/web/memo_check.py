@@ -12,7 +12,7 @@ import json
 from typing import Callable
 
 from ai_providers import AIChoiceError
-from speaker_edits import segment_id
+from speaker_edits import _seconds, segment_id
 
 TIMEOUT = 90
 MAX_PROMPT = 200_000
@@ -31,8 +31,15 @@ def _speaker(segment: dict) -> str:
     return str(segment.get("speaker") or segment.get("speaker_label") or "")
 
 
+def owner_line(segment: dict) -> bool:
+    return segment.get("speaker_id") == "self" or (
+        segment.get("source") == "microphone" and segment.get("speaker_identity") != "manual")
+
+
 def current(memo, segments: list[dict]):
     """A stored check with each quote's speaker as the transcript names that line now."""
+    if isinstance(memo, dict) and memo.get("incoming_only"):
+        return None  # The journal has the results. No prepared memo was checked.
     if not isinstance(memo, dict) or memo.get("state") != "done":
         return memo
     names = {str(segment.get("segment_id") or segment_id(segment)): _speaker(segment) for segment in segments}
@@ -54,7 +61,7 @@ def _memo(plan: dict) -> str:
     return str(plan.get("memo_markdown") or "")[:MEMO_CHARS]
 
 
-def prompt(plan: dict, segments: list[dict]) -> str:
+def prompt(plan: dict, segments: list[dict], incoming=()) -> str:
     questions = "\n".join(f"{item['id']}: {' '.join(str(item['text']).split())}" for item in memo_questions(plan))
     lines = "\n".join(f"[{index}] {' '.join(str(segment.get('speaker') or 'Speaker').split())}: "
                       f"{' '.join(str(segment.get('text') or '').split())}" for index, segment in enumerate(segments))
@@ -72,12 +79,24 @@ def prompt(plan: dict, segments: list[dict]) -> str:
         "Put in differs only a statement made on the call that contradicts a statement in the memo. "
         "Leave a list empty when nothing applies."
     )
+    if incoming:
+        text += (
+            "\nAlso return an incoming array with one entry per incoming question in the language of the call. "
+            'Each entry has {"id":"...", "question":"self-contained question with its subject", '
+            '"status":"answered" or "open", "answer":"gist of the owner’s actual answer", '
+            '"segment":<answer line index>, "quote":"verbatim answer from that line"}. '
+            "Read the entire transcript. Only a later answer by the owner counts. Never invent a reply. "
+            "For open questions leave answer and quote empty. Owner line indexes: "
+            + ", ".join(str(i) for i, segment in enumerate(segments) if owner_line(segment))
+            + "\nIncoming questions (id, time, wording, original words):\n"
+            + "\n".join(f"{q['id']} {q.get('anchor_at', '')} {q.get('question', '')} {q['text']}" for q in incoming)
+        )
     if len(text) > MAX_PROMPT:
         raise ValueError("too_long")
     return text
 
 
-def parse(text: str, plan: dict, segments: list[dict]) -> dict:
+def parse(text: str, plan: dict, segments: list[dict], incoming=()) -> dict:
     start, end = text.find("{"), text.rfind("}")
     try:
         data = json.loads(text[start:end + 1]) if 0 <= start < end else None
@@ -123,22 +142,47 @@ def parse(text: str, plan: dict, segments: list[dict]) -> dict:
             continue
         key = "differs:" + hashlib.sha256((memo + hit[0]).encode("utf-8")).hexdigest()[:12]
         differs.setdefault(key, {"key": key, "memo": memo, "quote": hit[0], **where(hit[1])})
-    return {"state": "done", "questions": questions, "differs": list(differs.values())}
+    result = {"state": "done", "questions": questions, "differs": list(differs.values())}
+    if incoming:
+        entries = data.get("incoming")
+        by_id = {str(e.get("id")): e for e in entries if isinstance(e, dict)} if isinstance(entries, list) else {}
+        result["incoming"] = []
+        for item in incoming:
+            entry = by_id.get(item["id"], {})
+            if entry.get("status") not in ("answered", "open"):
+                continue  # An omitted verdict must not erase a verified live answer.
+            hit = found(entry) if entry["status"] == "answered" else None
+            if hit:
+                asked, said = _seconds(item.get("anchor_at")), _seconds(hit[1].get("timestamp"))
+                if not owner_line(hit[1]) or (asked is not None and said is not None and said < asked):
+                    hit = None
+            result["incoming"].append({
+                "id": item["id"], "question": str(entry.get("question") or "").strip()[:500]
+                or item.get("question") or item["text"],
+                "status": "resolved" if hit else "open",
+                "answer": (str(entry.get("answer") or "").strip() or hit[0])[:500] if hit else "",
+                "answer_quote": hit[0][:400] if hit else "",
+            })
+    return result
 
 
 def check(detail: dict, plan: dict | None, run: Callable[[str], object]) -> dict | None:
-    """None without memo questions (no AI call); otherwise the outcome to keep with the report.
+    """Check memo and incoming questions together, skipping the AI when both lists are empty.
 
     ``run`` answers with the AI service's reply (text and the model that wrote it) or plain text.
     A verdict the AI gave keeps that exact model (the owner's audit-trail rule)."""
-    if not memo_questions(plan):
+    incoming = [q for q in detail.get("journal", []) if q.get("category") == "INCOMING_QUESTION"
+                and q.get("id") and q.get("text") and q.get("status_source") != "manual"]
+    has_memo = bool(memo_questions(plan))
+    if not has_memo and not incoming:
         return None
+    plan = plan or {}
     segments = list(detail.get("transcript") or [])
     model = ""
     try:
-        reply = run(prompt(plan, segments))
+        reply = run(prompt(plan, segments, incoming))
         model = str(getattr(reply, "model", "") or "")
-        result = parse(str(getattr(reply, "text", reply) or ""), plan, segments)
+        result = parse(str(getattr(reply, "text", reply) or ""), plan, segments, incoming)
     except AIChoiceError as error:
         # No complete choice, or the chosen AI cannot run now (signed out, model gone): say which.
         result = ({"state": "unavailable", "reason": "ai_needs_choice"} if error.state == "needs_choice"
@@ -150,6 +194,8 @@ def check(detail: dict, plan: dict | None, run: Callable[[str], object]) -> dict
         result = {"state": "failed", "reason": reason}
     except Exception:  # noqa: BLE001 - any other failure is a failed check, never a lost report
         result = {"state": "failed", "reason": "error"}
+    if not has_memo:
+        result["incoming_only"] = True
     if model:
         result["model"] = model
     print(f"memo check {detail.get('meeting_id')}: {result['state']}", flush=True)

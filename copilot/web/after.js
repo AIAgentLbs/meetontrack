@@ -47,9 +47,9 @@ function afterBoard(state, after) {
   const unchecked = Boolean(memo) && !checked && memo.state !== "waiting";
   for (const item of questions) {
     const found = checked?.find(entry => entry.id === item.id);
-    const answered = !unchecked && (checked ? found?.status === "answered" : item.status === "resolved");
+    const answered = item.source === "manual" ? item.status === "resolved" : !unchecked && (checked ? found?.status === "answered" : item.status === "resolved");
     const quote = answered && found ? { quote: String(found.quote || ""), speaker: String(found.speaker || ""), at: found.at } : {};
-    put("ask", row(`memo:${item.id}`, item.text, unchecked ? "" : answered ? "answered" : "no_answer", { memo: true, ...quote }), answered);
+    put("ask", row(`memo:${item.id}`, item.text, unchecked && item.source !== "manual" ? "" : answered ? "answered" : "no_answer", { memo: true, ...quote }), answered);
   }
 
   // Removed journal items of a past meeting come only with /api/after.
@@ -65,7 +65,10 @@ function afterBoard(state, after) {
       // An ask that says a memo question again is that question (the board's own de-duplication in Call).
       if (open && !questions.some(question => callSame(callLine(question.text).rest, callLine(item.text).rest))) put("ask", row(key, item.text, "no_answer", extra));
     } else if (item.category === "INCOMING_QUESTION" || item.category === "OPEN_QUESTION") {
-      put("asked", row(key, item.text, open ? "no_answer" : "answered", extra), !open);
+      put("asked", row(key, item.question || item.text, open ? "no_answer" : "answered", {
+        ...extra, at: item.anchor_at || item.created_at, reply: questionReply(item),
+        answerQuote: !open && item.answer_quote !== item.answer ? item.answer_quote : "",
+      }, true), !open);
     } else if (item.category === "RISK" || item.category === "OBJECTION") {
       put("risks", row(key, item.text, item.category.toLowerCase(), extra));
     } else if (item.category === "CONTRADICTION") {
@@ -301,6 +304,8 @@ function afterRow(row) {
   const quote = afterQuote(row);
   // A differing row is two quotes, what was said and what it differs from; any other row is its text.
   if (row.tag !== "differs" || !quote) item.append(textNode("p", "btext", row.text));
+  if (row.reply) item.append(textNode("p", "bquote", row.reply));
+  if (row.answerQuote) item.append(textNode("p", "bquote", t("after.quoted", { text: row.answerQuote })));
   if (quote) item.append(textNode("p", "bquote", quote));
   if (row.tag === "differs" && row.other) item.append(textNode("p", "bquote", row.other));
   const meta = document.createElement("p");

@@ -98,6 +98,40 @@ class MemoCheckTests(unittest.TestCase):
         failed = memo_check.check(detail, PLAN, lambda prompt: Reply("no json", "synthetic-model-7", ""))
         self.assertEqual(failed, {"state": "failed", "reason": "ai_no_answer", "model": "synthetic-model-7"})
 
+    def test_incoming_without_plan_and_manual_change_during_final_pass(self):
+        import server
+        from ai_providers import Reply
+        with tempfile.TemporaryDirectory() as folder:
+            journal = server.MeetingJournal(Path(folder) / "journal.json")
+            questions = [journal.add("INCOMING_QUESTION", text, "m1", "Test", "transcript",
+                                     evidence=text, anchor_at="2026-11-20T10:00:00Z")
+                         for text in ("Already live?", "Which region?", "When?")]
+            detail = {"meeting_id": "m1", "journal": journal.snapshot("m1"), "transcript": [
+                {"source": "system", "text": "In the west."},
+                {"source": "microphone", "text": "The export shipped on Friday."}]}
+
+            def run(task, prompt, **kwargs):
+                self.assertEqual(task, "memo_check")
+                self.assertIn("Already live?", prompt)
+                self.assertIn("The export shipped on Friday.", prompt)
+                journal.set_status("m1", questions[2]["id"], "clarify")
+                return Reply(json.dumps({"incoming": [
+                    dict(id=q["id"], status="answered", question="Is the export live?", answer="Shipped Friday.",
+                         segment=i, quote=detail["transcript"][i]["text"]) for q, i in zip(questions, [1, 0, 1])
+                ]}), "synthetic-model", "")
+
+            with patch.object(server, "JOURNAL", journal), patch.object(server.ARCHIVE, "memo_plan", return_value=None), \
+                    patch.object(server.AI, "run", side_effect=run) as ai:
+                result = server.ARCHIVE.memo_checker(detail)
+            ai.assert_called_once()
+            self.assertIsNone(memo_check.current(result, detail["transcript"]))
+            manual, unknown, answered = server.MeetingJournal(journal.path).snapshot("m1")
+            self.assertEqual((manual["status"], manual["status_source"]), ("clarify", "manual"))
+            self.assertEqual((unknown["status"], unknown["answer"]), ("open", ""))
+            self.assertEqual((answered["question"], answered["answer"]), ("Is the export live?", "Shipped Friday."))
+            self.assertEqual(answered["answer_quote"], detail["transcript"][1]["text"])
+            self.assertEqual(answered["answer_model"], "synthetic-model")
+
     def test_server_passes_the_reply_with_its_model(self):
         import server
         from ai_providers import Reply

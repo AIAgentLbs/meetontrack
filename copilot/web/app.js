@@ -1779,6 +1779,7 @@ Object.assign(translations.ru, {
   "board.risks": "Риски и возражения", "board.open": "Открыто", "board.clarify": "Нужно уточнение",
   "board.resolved": "Закрыто", "board.count": "{open} открыто · {closed} закрыто",
   "board.details": "Основание и источник", "board.prepared": "Подготовка", "board.live": "По ходу звонка",
+  "board.suggestion": "Возможный ответ", "board.answer": "Ваш ответ",
   "board.to_me": "Ко мне", "board.general": "Общий вопрос", "board.risk": "Риск", "board.objection": "Возражение",
   "board.empty.mine": "Здесь появятся вопросы из подготовки и подсказки, что спросить.",
   "board.empty.incoming": "Здесь появятся вопросы собеседников из расшифровки.",
@@ -1793,6 +1794,7 @@ Object.assign(translations.en, {
   "board.risks": "Risks & objections", "board.open": "Open", "board.clarify": "Needs clarification",
   "board.resolved": "Closed", "board.count": "{open} open · {closed} closed",
   "board.details": "Evidence & source", "board.prepared": "Preparation", "board.live": "During this call",
+  "board.suggestion": "Suggested reply", "board.answer": "Your answer",
   "board.to_me": "To me", "board.general": "General question", "board.risk": "Risk", "board.objection": "Objection",
   "board.empty.mine": "Prepared questions and suggestions for what to ask appear here.",
   "board.empty.incoming": "Questions captured from the conversation appear here.",
@@ -2823,6 +2825,12 @@ function renderCallPlan(plan) {
 // "0 открыто · 2 закрыто" -> "2 закрыто": every counter template puts the number first.
 const nonZero = (text) => text.split(" · ").filter((part) => !/^0\s/u.test(part)).join(" · ");
 
+function questionReply(item) {
+  const resolved = item.status === "resolved";
+  const text = resolved ? item.answer : item.reply;
+  return text ? `${t(resolved ? "board.answer" : "board.suggestion")}: ${text}` : "";
+}
+
 function renderCallBoard(plan, journal) {
   currentJournal = journal;
   const call = document.body.dataset.view === "call";
@@ -2928,7 +2936,7 @@ function renderCallBoard(plan, journal) {
       light.setAttribute("aria-label", t(`board.${item.status}`));
       light.title = t(`board.${item.status}`);
       heading.append(light);
-      const mainText = readableAnswer(item.text).split(/\n|(?:Основание|Источник|Evidence|Source):/u)[0].trim();
+      const mainText = readableAnswer(item.question || item.text).split(/\n|(?:Основание|Источник|Evidence|Source):/u)[0].trim();
       heading.append(textNode("p", "", mainText));
       const controls = document.createElement("div");
       controls.className = "board-item-controls";
@@ -2958,7 +2966,14 @@ function renderCallBoard(plan, journal) {
         } finally { select.disabled = false; }
       });
       controls.append(select);
-      card.append(heading, controls);
+      card.append(heading);
+      if (lane === "incoming") {
+        const at = afterTime(item.anchor_at || item.created_at, activeTranscript?.started_at || callStartIso(window.appState));
+        if (at) controls.prepend(textNode("small", "", at));
+        const reply = questionReply(item);
+        if (reply) card.append(textNode("p", "board-evidence", reply));
+      }
+      card.append(controls);
       const detail = document.createElement("details");
       const key = `${activeTranscript?.meeting_id}:${item.origin}:${item.id}`;
       detail.open = boardExpanded.has(key);
@@ -2966,6 +2981,9 @@ function renderCallBoard(plan, journal) {
       const body = readableAnswer(item.text);
       detail.append(textNode("summary", "", t(call ? "call.where" : "board.details")), // one name across Call (H2)
         textNode("p", "", call ? body.replace(/(?:Основание|Evidence):/gu, `${t("call.board_details")}:`) : body));
+      if (item.status === "resolved" && item.answer_quote) {
+        detail.append(textNode("p", "board-evidence", t("after.quoted", { text: item.answer_quote })));
+      }
       if (item.evidence) detail.append(textNode("p", "board-evidence", t("plan.evidence", { quote: item.evidence })));
       if (item.origin === "plan" && plan.source_label) detail.append(textNode("small", "", plan.source_label));
       if (item.speaker) detail.append(textNode("small", "", item.speaker));

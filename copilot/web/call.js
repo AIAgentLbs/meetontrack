@@ -103,7 +103,7 @@ function hintCandidates(state) {
       // A source that only repeats the question is left out: the question shows once (B6).
       if (callSame(parts.raw, String(item.text || ""))) parts.source = "";
       parts.detail = parts.detail.filter(line => line !== speaker); // who asked shows above the answer already (N1)
-      hints.push({ kind: "answer", tier: 1, at, label, question: String(item.text || ""), speaker,
+      hints.push({ kind: "answer", tier: 1, at, label, question: String(item.question || item.text || ""), speaker,
         ...callCut(callLine(item.reply).line), ...parts });
     } else if (item.category === "CONTRADICTION" && open) {
       const line = callLine(item.text);
