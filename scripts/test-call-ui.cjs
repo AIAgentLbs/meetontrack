@@ -1424,6 +1424,13 @@ async function round3(browser) {
     const lane = name => page.locator(`#call-board [data-board-list="${name}"] .board-item`).allInnerTexts();
     assert.equal((await lane('incoming')).filter(item => item.includes(prepared)).length, 1, 'the incoming question stays');
     assert.equal((await lane('mine')).filter(item => item.includes(prepared)).length, 1, 'the prepared one shows once');
+    const incoming = state.journal.find(item => item.id === 'j-in');
+    Object.assign(incoming, { question: 'Who approves the pilot?', reply: 'Check the schedule.' });
+    await refresh(page);
+    assert.ok((await lane('incoming')).some(text => text.includes(incoming.question) && text.includes(incoming.reply)));
+    Object.assign(incoming, { status: 'resolved', answer: 'The buyer approves.' });
+    await refresh(page);
+    assert.ok((await lane('incoming')).some(text => text.includes(incoming.answer) && !text.includes(incoming.reply)));
     await page.context().close();
   }
   // J5: Transcript in Call always opens the transcript itself, never Frames carried over from After.

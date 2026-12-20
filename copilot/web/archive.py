@@ -1443,6 +1443,9 @@ class MeetingArchive:
         if result is None:
             return None
         with self.lock:
+            if result.get("incoming"):
+                # The final check wrote the journal during this history pass (MEETONTRACK-194).
+                getattr(self._index_state, "values", {}).pop("journal.json", None)
             path = self.reports_root / detail["meeting_id"] / "report.json"
             stored = _json(path, None)
             if isinstance(stored, dict):

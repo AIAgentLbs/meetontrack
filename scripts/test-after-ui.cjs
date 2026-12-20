@@ -25,6 +25,18 @@ async function functions(browser) {
   assert.match(ask.folded[0].at, /^\d\d:\d\d$/);
   assert.equal(ask.folded[0].at, '05:12', 'elapsed call time, not the wall clock');
   assert.deepEqual(asked.rows.map(row => [row.key, row.tag, row.text]), [['journal:j-incoming_question', 'no_answer', 'When can you start the pilot?']]);
+  const incoming = await page.evaluate(({ state, after }) => {
+    const item = state.journal.find(entry => entry.category === 'INCOMING_QUESTION');
+    Object.assign(item, { text: 'Already?', question: 'Is export live?', reply: 'Check the release.',
+      anchor_at: new Date(Date.parse(state.transcript.started_at) + 62000).toISOString() });
+    const lane = () => afterBoard(state, after).lanes.find(entry => entry.lane === 'asked');
+    const open = lane().rows[0];
+    Object.assign(item, { status: 'resolved', answer: 'Shipped Friday.', answer_quote: 'We shipped on Friday.' });
+    const closed = lane().folded[0];
+    return [open.text, open.reply, closed.at, closed.reply, closed.answerQuote];
+  }, data);
+  assert.deepEqual(incoming, ['Is export live?', 'Suggested reply: Check the release.', '01:02',
+    'Your answer: Shipped Friday.', 'We shipped on Friday.']);
   assert.deepEqual(risks.rows.map(row => row.tag), ['risk', 'objection']);
   assert.equal(risks.rows[0].text, 'The start slips if the committee does not meet this Thursday.', 'the first line, whole');
   assert.deepEqual(facts.rows.map(row => [row.key, row.tag]), [['fact:fc-1', 'differs'], ['differs:0123456789ab', 'differs']]);

@@ -10,6 +10,7 @@ import difflib
 import hashlib
 import json
 import locale
+import logging
 import mimetypes
 import os
 import plistlib
@@ -32,7 +33,7 @@ from urllib.parse import urldefrag, urlparse, urlsplit, urlunsplit, parse_qs
 import hidden_consoles
 hidden_consoles.install()  # before any helper starts: no console windows on Windows
 from after_state import after_payload
-from archive import MeetingArchive, _safe as archive_safe
+from archive import MeetingArchive, _atomic_json, _safe as archive_safe
 from permissions import RecorderProbe, open_settings
 from skip_recording import SkipRecording
 from analysis_rebuild import WINDOW as ANALYSIS_WINDOW, AnalysisRebuilds, chunk_key, transcript_chunks, transcript_signature
@@ -42,7 +43,7 @@ from calendar_meetings import CalendarMeetings, CalendarUnavailable
 from google_context import GoogleContext
 import twenty_crm
 import cloud_sync
-from call_plan import CallPlans
+from call_plan import CallPlans, PROTOCOL_LINE, updates, _normal
 from live_translation import LiveTranslation, helper_path
 from teleprompter import Teleprompter
 from frame_relevance import frame_relevance
@@ -67,7 +68,7 @@ from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, SignIns
 import contact_cards
 import memo_check
 from fact_check import FactChecks, extraction_rules, fetch_text, parse_claims, strip_claims, verify as verify_fact, with_speakers
-from speaker_edits import base_speaker
+from speaker_edits import base_speaker, _seconds
 from stt import STTService
 from local_context import LocalContext
 from memo_writer import MemoWriter, company_from, folder_sources, moment, outside_attendees, past_reports, search_words
@@ -880,6 +881,9 @@ class MeetingJournal:
         evidence: str = "",
         speaker: str = "",
         reply: str = "",
+        question: str = "",
+        answer: str = "",
+        answer_quote: str = "",
     ) -> dict | None:
         clean = text.strip()
         if not clean or not register_question({"category": category, "source": source, "text": clean}):
@@ -903,6 +907,10 @@ class MeetingJournal:
             item["evidence"] = evidence[:400]
         if speaker:
             item["speaker"] = speaker[:120]
+        if question:
+            item["question"] = question[:500]
+        if answer_quote:
+            item.update(answer=answer[:500], answer_quote=answer_quote[:400], status="resolved", status_source="analysis")
         if reply.strip():
             item["reply"] = reply.strip()[:200]
         with self.lock:
@@ -910,6 +918,7 @@ class MeetingJournal:
                 existing.get("category") == category
                 and existing.get("text") == clean
                 and existing.get("meeting_id") == meeting_id
+                and (category != "INCOMING_QUESTION" or existing.get("anchor_at", "") == anchor_at)
                 and (source != "meeting_chat" or existing.get("speaker", "") == speaker)
                 for existing in self.items
             ):
@@ -919,14 +928,7 @@ class MeetingJournal:
             ):
                 return None  # A call link, or a link this meeting already shows.
             self.items.append(item)
-            payload = json.dumps(
-                {"version": 1, "items": self.items}, ensure_ascii=False, indent=2
-            ) + "\n"
-            private_dir(self.path.parent)
-            temporary = self.path.with_suffix(".tmp")
-            temporary.write_text(payload, encoding="utf-8")
-            temporary.chmod(0o600)
-            temporary.replace(self.path)
+            self._save()
         return item
 
     def add_answer(self, answer: str, meeting_id: str, meeting: str) -> None:
@@ -939,42 +941,71 @@ class MeetingJournal:
             else:
                 self.add(category, text, meeting_id, meeting, "copilot")
 
+    def _save(self):
+        _atomic_json(self.path, {"version": 1, "items": self.items})
+
+    def settle(self, result: dict):
+        verdicts = {entry["id"]: entry for entry in result.get("incoming", [])}
+        if not verdicts:
+            return
+        with self.lock:
+            for item in self.items:
+                verdict = verdicts.get(item.get("id"))
+                if verdict and item.get("category") == "INCOMING_QUESTION" and item.get("status_source") != "manual":
+                    item.update(verdict, evidence=item["text"], status_source="final", answer_model=result.get("model", ""))
+            self._save()
+
+    @staticmethod
+    def _owner_quote(segments, quote, anchor):
+        words = _normal(quote)
+        asked = _seconds(anchor)
+        return bool(words) and any(
+            memo_check.owner_line(line) and not line.get("provisional")
+            and (asked is None or (_seconds(line.get("timestamp")) or 0) >= asked)
+            and f" {words} " in f" {_normal(str(line.get('text') or ''))} " for line in segments)
+
     def capture_questions(self, transcript: dict, answer: str) -> int:
         captured = 0
-        for raw in re.findall(r"(?m)^QUESTION_CAPTURE\s*[:—-]\s*(\{[^\n]*\})\s*$", answer):
-            try:
-                question = json.loads(raw)
-                quote = str(question.get("evidence") or "").strip()
-                normalized = " ".join(re.findall(r"\w+", quote.casefold()))
-                direction = question.get("direction")
-                if (direction not in {"incoming", "general"} or not normalized
-                        or question.get("kind") != "substantive" or not useful_question(quote)):
-                    continue
-                segment = next((segment for segment in transcript.get("segments", [])
-                                if not segment.get("provisional") and normalized in " ".join(
-                                    re.findall(r"\w+", str(segment.get("text") or "").casefold()))), None)
-                if segment is None:
-                    continue
-                # The user's own words are never incoming. A call-audio line the diarizer did not name is still
-                # the other side; an unnamed microphone line may be the user.
-                speaker_id = segment.get("speaker_id")
-                if direction == "incoming" and (speaker_id == "self" or segment.get("source") != "system"
-                                                and speaker_id in {None, "", "unassigned"}):
-                    direction = "general"
-                reply = question.get("reply") if direction == "incoming" else ""
-                item = self.add("INCOMING_QUESTION" if direction == "incoming" else "OPEN_QUESTION",
-                                quote, str(transcript.get("meeting_id") or ""),
-                                str(transcript.get("meeting") or ""), "transcript",
-                                evidence=quote, speaker=str(segment.get("speaker") or ""),
-                                anchor_at=str(segment.get("timestamp") or ""),
-                                reply=reply if isinstance(reply, str) else "")
-                captured += int(item is not None)
-            except (ValueError, TypeError, AttributeError):
+        segments = transcript.get("segments", [])
+        for data in updates(answer, "QUESTION_CAPTURE"):
+            quote = data.get("evidence", "")
+            direction = data.get("direction")
+            if (direction not in {"incoming", "general"} or data.get("kind") != "substantive"
+                    or not useful_question(quote)):
                 continue
+            words = _normal(quote)
+            question = data.get("question") or quote
+            context = set(_normal(question).split())
+            # Prefer the named moment and speaker side, then matching context and the latest occurrence.
+            matches = []
+            for index, line in enumerate(segments):
+                text = _normal(str(line.get("text") or ""))
+                if line.get("provisional") or f" {words} " not in f" {text} ":
+                    continue
+                remote = not memo_check.owner_line(line) and (
+                    line.get("source") == "system" or line.get("speaker_id") not in {None, "", "unassigned"})
+                matches.append((bool(data.get("timestamp") and data["timestamp"] == line.get("timestamp")),
+                                direction == "incoming" and remote, len(context.intersection(text.split())),
+                                text == words, index))
+            if not matches:
+                continue
+            _, incoming, _, _, index = max(matches)
+            segment = segments[index]
+            anchor = str(segment.get("timestamp") or "")
+            proof = data.get("answer_quote") or data.get("answer", "")
+            if not incoming or not self._owner_quote(segments[index + 1:], proof, ""):
+                proof = ""
+            item = self.add("INCOMING_QUESTION" if incoming else "OPEN_QUESTION",
+                            quote, str(transcript.get("meeting_id") or ""),
+                            str(transcript.get("meeting") or ""), "transcript",
+                            evidence=quote, speaker=str(segment.get("speaker") or ""), anchor_at=anchor,
+                            reply=data.get("reply", "") if incoming else "", question=question,
+                            answer=data.get("answer") or proof, answer_quote=proof)
+            captured += int(item is not None)
         return captured
 
     def set_status(self, meeting_id: str, item_id: str, status: str, *,
-                   evidence: str = "", source: str = "manual") -> dict:
+                   evidence: str = "", source: str = "manual", answer: str = "") -> dict:
         if status not in {"open", "resolved", "clarify"}:
             raise ValueError("Некорректный статус")
         with self.lock:
@@ -983,48 +1014,52 @@ class MeetingJournal:
                          and item.get("category") in self.ACTIONABLE), None)
             if item is None:
                 raise ValueError("Пункт не найден в текущей встрече")
-            if source != "manual" and item.get("status_source") == "manual":
+            if source == "analysis" and item.get("status_source") in {"manual", "final"}:
                 return dict(item)
-            item.update(status=status, status_source=source, evidence=evidence[:400],
+            item.update(status=status, status_source=source,
                         status_updated_at=datetime.now().astimezone().isoformat(timespec="seconds"))
-            private_dir(self.path.parent)
-            temporary = self.path.with_suffix(".tmp")
-            temporary.write_text(json.dumps({"version": 1, "items": self.items},
-                                           ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            temporary.chmod(0o600)
-            temporary.replace(self.path)
+            if item["category"] == "INCOMING_QUESTION":
+                if source == "analysis" and status == "resolved":
+                    item.update(answer=(answer or evidence)[:500], answer_quote=evidence[:400])
+            else:
+                item["evidence"] = evidence[:400]
+            self._save()
             return dict(item)
 
     def apply_analysis(self, transcript: dict, answer: str, chat: list[dict] | None = None) -> int:
-        speech = " ".join(re.findall(r"\w+", " ".join(
-            str(segment.get("text") or "") for segment in transcript.get("segments", [])
-            if not segment.get("provisional")
-        ).casefold()))
+        speech = _normal(" ".join(str(line.get("text") or "") for line in transcript.get("segments", [])
+                                if not line.get("provisional")))
         changed = 0
-        for raw in re.findall(r"(?m)^SIGNAL_UPDATE\s*[:—-]\s*(\{[^\n]*\})\s*$", answer):
+        meeting_id = str(transcript.get("meeting_id") or "")
+        for update in updates(answer, "SIGNAL_UPDATE"):
+            evidence = update.get("answer_quote") or update.get("evidence") or update.get("answer", "")
+            quote = _normal(evidence)
+            status = update.get("status", "").lower()
+            target = next((item for item in self.snapshot(meeting_id) if item.get("id") == update.get("id")), {})
             try:
-                update = json.loads(raw)
-                evidence = str(update.get("evidence") or "").strip()
-                quote = " ".join(re.findall(r"\w+", evidence.casefold()))
-                chat_match = next((message for message in chat or [] if quote and quote in
-                                   " ".join(re.findall(r"\w+", str(message.get("text") or "").casefold()))), None)
-                target = next((item for item in self.snapshot(str(transcript.get("meeting_id") or ""))
-                               if item.get("id") == update.get("id")), {})
-                if update.get("status") not in {"resolved", "clarify"} or len(quote) < 12 or (quote not in speech and not chat_match):
-                    continue
-                if quote in " ".join(re.findall(r"\w+", str(target.get("text") or "").casefold())):
-                    continue
-                if chat_match:
-                    evidence = f"Чат · {chat_match['sender']} · {chat_match.get('displayed_at') or 'время неизвестно'} · {chat_match['id']}: {evidence}"
+                if not target or status not in {"resolved", "clarify"} or not quote:
+                    raise ValueError("invalid target, status or evidence")
+                if target.get("category") == "INCOMING_QUESTION":
+                    if not self._owner_quote(transcript.get("segments", []), evidence, target.get("anchor_at")):
+                        raise ValueError("no matching owner speech")
                 else:
-                    segment = next((segment for segment in transcript.get("segments", []) if quote in
-                                    " ".join(re.findall(r"\w+", str(segment.get("text") or "").casefold()))), {})
-                    evidence = f"Речь · {segment.get('timestamp', '')}: {evidence}"
-                self.set_status(str(transcript.get("meeting_id") or ""), str(update.get("id") or ""),
-                                update["status"], evidence=evidence, source="analysis")
+                    chat_match = next((message for message in chat or [] if quote in
+                                       _normal(str(message.get("text") or ""))), None)
+                    if len(quote) < 12 or (quote not in speech and not chat_match) or quote in _normal(target["text"]):
+                        raise ValueError("unverified evidence")
+                    if chat_match:
+                        evidence = f"Чат · {chat_match['sender']} · {chat_match.get('displayed_at') or 'время неизвестно'} · {chat_match['id']}: {evidence}"
+                    else:
+                        segment = next((line for line in transcript.get("segments", []) if quote in
+                                        _normal(str(line.get("text") or ""))), {})
+                        evidence = f"Речь · {segment.get('timestamp', '')}: {evidence}"
+                saved = self.set_status(meeting_id, target["id"], status, evidence=evidence,
+                                        source="analysis", answer=update.get("answer", ""))
+                if saved.get("status_source") != "analysis":
+                    raise ValueError("manual or final verdict")
                 changed += 1
-            except (ValueError, TypeError, AttributeError):
-                continue
+            except ValueError as error:
+                logging.warning("Dropped SIGNAL_UPDATE: %s", error)
         return changed
 
 
@@ -2185,9 +2220,6 @@ class MeetingFrames:
             self.stop.wait(15)
 
 
-PROTOCOL_LINE = re.compile(r"(?m)^(?:PLAN_UPDATE|SIGNAL_UPDATE|QUESTION_CAPTURE)\s*[:—-]\s*\{[^\n]*\}\s*$")
-
-
 def strip_protocol(answer: str) -> str:
     """Drop the machine lines (claims, register and plan updates) a person must never see."""
     return PROTOCOL_LINE.sub("", strip_claims(answer)).strip()
@@ -2658,9 +2690,17 @@ def knowledge_roots() -> list[tuple[str, str]]:
     roots += [(Path(str(row.get("path"))).name, str(row.get("path"))) for row in LOCAL_CONTEXT.snapshot()
               if isinstance(row, dict) and row.get("path")]
     return roots
-ARCHIVE.memo_checker = lambda detail: memo_check.check(
-    detail, ARCHIVE.memo_plan(detail),
-    lambda prompt: AI.run("memo_check", prompt, web=False, timeout=memo_check.TIMEOUT))
+
+
+def check_call(detail):
+    result = memo_check.check(detail, ARCHIVE.memo_plan(detail),
+                              lambda prompt: AI.run("memo_check", prompt, web=False, timeout=memo_check.TIMEOUT))
+    if result:
+        JOURNAL.settle(result)
+    return result
+
+
+ARCHIVE.memo_checker = check_call
 DELIVERY_RETRY = DeliveryRetry(ARCHIVE)
 GOOGLE_CONTEXT.delivery_settings = ARCHIVE.delivery_settings
 
@@ -3032,7 +3072,7 @@ def analysis_context(snap: dict, transcript: str) -> tuple[str, list[dict]]:
 def analysis_question(snap: dict, context: str) -> tuple[str, str]:
     """The live analysis question for this meeting, and the context with any read-only repository preparation."""
     question = (
-        "Проверь только новый текущий контекст. Покажи максимум пять действительно "
+        "Для новых сигналов проверь новый контекст. Для SIGNAL_UPDATE и PLAN_UPDATE проверь всё окно стенограммы. Покажи максимум пять действительно "
         "важных FACT, CONTRADICTION, HISTORY, RISK, OBJECTION, COMMITMENT, DECISION, ASK, URL, "
         "PRODUCT или SERVICE. URL сохраняй без query/fragment; не повторяй уже "
         "названные продукты и сервисы. "
@@ -3053,7 +3093,10 @@ def analysis_question(snap: dict, context: str) -> tuple[str, str]:
         "('закончили проверку документов?') может быть содержательным. "
         "Если вопрос не требует ответа по делу — пропусти его, а не придумывай смысл. "
         "Отдельно фиксируй только содержательные реальные вопросы из новой речи строками QUESTION_CAPTURE: "
-        '{"kind":"substantive","direction":"incoming"|"general","evidence":"дословный вопрос из одной реплики","reply":"..."}. '
+        '{"kind":"substantive","direction":"incoming"|"general","question":"самостоятельный вопрос с предметом из контекста",'
+        '"timestamp":"время реплики как в стенограмме","evidence":"дословный вопрос из одной реплики",'
+        '"reply":"подсказка","answer":"суть уже данного пользователем ответа","answer_quote":"дословная цитата ответа"}. '
+        "Если пользователь уже ответил в этом окне, заполни answer и answer_quote из его речи. Иначе оставь их пустыми. "
         "incoming — вопрос собеседника к пользователю: в звонке один на один каждый вопрос собеседника адресован пользователю; "
         "general — вопрос группе, когда собеседников несколько и адресат не установлен. Не выдавай ASK, "
         "вопрос пользователя к Copilot, риторический вопрос или подготовку за вопрос собеседника. "
@@ -3065,9 +3108,10 @@ def analysis_question(snap: dict, context: str) -> tuple[str, str]:
     if live_items:
         question += (
             "\nОткрытые пункты реестра:\n" + "\n".join(
-                f"{item['id']} [{item['category']}]: {item['text']}" for item in live_items
+                f"{item['id']} [{item['category']}]: {item.get('question') or item['text']}" for item in live_items
             ) + '\nЕсли есть прямой ответ/снятие риска или уточнение, добавь SIGNAL_UPDATE: '
-            '{"id":"...","status":"resolved"|"clarify","evidence":"дословная цитата ответа из текущей стенограммы или чата"}. '
+            '{"id":"...","status":"resolved"|"clarify","evidence":"дословная цитата ответа из текущей стенограммы или чата","answer":"суть ответа"}. '
+            "Для INCOMING_QUESTION учитывай только ответ самого пользователя после вопроса во всём окне, включая ранее прочитанные реплики. "
             "Закрывай только при явном ответе или снятии риска/возражения, не по догадке."
         )
     question += extraction_rules(FACT_CHECKS.claims(snap["meeting_id"]))
@@ -3129,7 +3173,7 @@ def rebuild_analysis(meeting_id: str, skip=frozenset(), progress=lambda key, don
             scope = REPOSITORIES.resolve(snap["meeting"], context, meeting_id=meeting_id)
             question, context = analysis_question(snap, context)
             answer = session.ask(question, context, snap["meeting"], meeting_id, scope, kind="insight", show_user=False)
-            apply_analysis(snap, answer, chat)
+            apply_analysis({**snap, "segments": window}, answer, chat)
         progress(key, number, len(windows))
     return transcript_signature(segments)
 

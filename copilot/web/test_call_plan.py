@@ -104,6 +104,13 @@ class CallPlanTests(unittest.TestCase):
         self.assertEqual(self.plan.apply_analysis(self.meeting, 'PLAN_UPDATE: {"id":"r1","status":"resolved","evidence":"not in captured speech"}'), 0)
         self.assertEqual(self.plan.snapshot(self.meeting)["items"][1]["status"], "open")
 
+    def test_formatting_and_one_diagnostic_per_rejected_update(self):
+        line = '  1. **plan_update** — {"ID":"q1", "status":" Resolved ", "evidence":"We use PDF scans",}'
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertEqual(self.plan.apply_analysis(self.meeting, line + '\nPLAN_UPDATE: bad\nPLAN_UPDATE: {}'), 1)
+        self.assertEqual(len(logs.output), 2)
+        self.assertTrue(all("PLAN_UPDATE" in line for line in logs.output))
+
     def test_manual_override_is_persistent_and_wins(self):
         self.plan.manual_status(self.meeting, "q1", "clarify")
         fresh = CallPlans(self.config, self.state)

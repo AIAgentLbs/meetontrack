@@ -50,6 +50,42 @@ class CallBoardTests(unittest.TestCase):
         self.journal.add_answer("INCOMING_QUESTION — Придуманный вопрос?", "one", "Test")
         self.assertEqual(len(self.journal.snapshot("one")), 1)
 
+    def test_fragment_and_answer_in_one_window(self):
+        lines = [
+            {"text": "Search is live already?", "source": "system", "timestamp": "2026-12-01T10:01:00Z"},
+            {"text": "Is the export live already?", "source": "system", "timestamp": "2026-12-01T10:05:00Z"},
+            {"text": "Yes, we shipped on Friday.", "source": "microphone", "timestamp": "2026-12-01T10:06:00Z"},
+        ]
+        data = dict(direction="incoming", kind="substantive", question="Is the export live already?",
+                    evidence="live already?", answer="The export shipped Friday.", answer_quote=lines[2]["text"])
+        self.assertEqual(self.journal.capture_questions(dict(meeting_id="one", segments=lines),
+                                                        "QUESTION_CAPTURE: " + json.dumps(data)), 1)
+        item, = MeetingJournal(self.path).snapshot("one")
+        self.assertEqual(item["anchor_at"], lines[1]["timestamp"])
+        self.assertEqual(item["status"], "resolved")
+        for field in ("question", "evidence", "answer", "answer_quote"):
+            self.assertEqual(item[field], data[field])
+
+    def test_next_pass_keeps_question_and_checks_owner_quote(self):
+        import server
+        question, answer = self.transcript["segments"]
+        data = dict(kind="substantive", direction="incoming", question="Когда начнется пилот?",
+                    evidence=question["text"], reply="Уточним дату.")
+        self.journal.capture_questions({**self.transcript, "segments": [question]}, "QUESTION_CAPTURE: " + json.dumps(data))
+        item, = self.journal.snapshot("one")
+        update = dict(id=item["id"], status="RESOLVED", answer="В понедельник.", evidence=answer["text"])
+        line = "  - **SIGNAL_UPDATE:** " + json.dumps(update)
+        self.assertEqual(server.strip_protocol(line), "")
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertEqual(self.journal.apply_analysis(self.transcript, "SIGNAL_UPDATE: broken\nSIGNAL_UPDATE: "
+                             + json.dumps(dict(update, evidence=question["text"]))), 0)
+        self.assertEqual(len(logs.output), 2)
+        self.assertEqual(self.journal.apply_analysis(self.transcript, line), 1)
+        stored, = MeetingJournal(self.path).snapshot("one")
+        self.assertEqual(stored["evidence"], question["text"])
+        self.assertEqual(stored["answer_quote"], answer["text"])
+        self.assertEqual(stored["answer"], update["answer"])
+
     def test_owner_question_is_not_incoming_and_user_request_is_not_actionable(self):
         self.transcript["segments"].append({"text": "Когда вы сможете передать данные?", "speaker_id": "self"})
         answer = 'QUESTION_CAPTURE: ' + json.dumps({"kind": "substantive", "direction": "incoming", "evidence": self.transcript["segments"][-1]["text"]})

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import threading
 from datetime import date, datetime, time, timedelta
@@ -20,8 +21,23 @@ from private_dirs import private_dir
 
 KINDS = {"question", "risk", "objection"}
 STATUSES = {"open", "resolved", "clarify"}
-UPDATE_RE = re.compile(r"(?m)^PLAN_UPDATE\s*[:—-]\s*(\{[^\n]*\})\s*$")
 MEMO_LIMIT = 60_000
+PROTOCOL_LINE = re.compile(
+    r"(?im)^[ \t>*#•`_+-]*(?:\d+[.)][ \t]*)?[*_`]*(PLAN_UPDATE|SIGNAL_UPDATE|QUESTION_CAPTURE)\b(.*)$"
+)
+
+
+def updates(answer: str, kind: str):
+    """Allow Markdown wrappers and alternate separators. Never log meeting text."""
+    for match in PROTOCOL_LINE.finditer(answer):
+        if match[1].upper() != kind:
+            continue
+        raw = match[2]
+        try:
+            data = json.loads(re.sub(r",\s*}$", "}", raw[raw.index("{"):raw.rindex("}") + 1]))
+            yield {k.strip().lower(): v.strip() for k, v in data.items() if isinstance(v, str)}
+        except ValueError:
+            logging.warning("Dropped %s: invalid JSON", kind)
 
 
 def _normal(value: str) -> str:
@@ -587,6 +603,8 @@ class CallPlans:
         with self.lock:
             plan = self.snapshot(transcript)
             if plan is None:
+                for _ in updates(answer, "PLAN_UPDATE"):
+                    logging.warning("Dropped PLAN_UPDATE: no bound plan")
                 return 0
             valid_items = {item["id"]: item for item in plan["items"]}
             speech = _normal(" ".join(
@@ -596,15 +614,9 @@ class CallPlans:
             state = self._state()
             meeting_items = state["meetings"][plan["meeting_id"]]["items"]
             updated = 0
-            for raw in UPDATE_RE.findall(answer):
-                try:
-                    update = json.loads(raw)
-                except ValueError:
-                    continue
-                if not isinstance(update, dict):
-                    continue
-                item_id = str(update.get("id") or "")
-                status = str(update.get("status") or "")
+            for update in updates(answer, "PLAN_UPDATE"):
+                item_id = update.get("id", "")
+                status = update.get("status", "").lower()
                 evidence = str(update.get("evidence") or "").strip()
                 quote = _normal(evidence)
                 if (
@@ -612,6 +624,7 @@ class CallPlans:
                     or len(quote) < 12 or quote not in speech
                     or meeting_items.get(item_id, {}).get("source") == "manual"
                 ):
+                    logging.warning("Dropped PLAN_UPDATE: invalid target, status, evidence or manual override")
                     continue
                 meeting_items[item_id] = {
                     "status": status, "evidence": evidence[:400],
