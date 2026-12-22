@@ -15,6 +15,8 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
 2026-10-21: public 0.1.12 Mac/Windows pre-releases (one AI choice, Mac speech choice):
 [0.1.12 distribution acceptance](releases/2026-10-21-0.1.12-distribution.md).
 
+- [ ] [MEETONTRACK-279](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-279/) (urgent, merged 2026-12-22, waits for 0.1.51): the live window lost the server during a call because abandoned `/api/state` polls piled up.
+  Accepted when the window works on a real call with the owner's usual Chrome tabs open. Same call: 3 screenshots instead of 130-330, and screenshot times still to be checked against the audio track.
 - [ ] [MEETONTRACK-161](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-161/) (shipped in v0.1.34 on 2026-11-22, in Review): Home screen: today's and tomorrow's calendar meetings, each with 2-3 lines of its memo and sources; honest empty states (calendar not connected, no meetings, memo not ready).
   Design: [call flow redesign](superpowers/specs/2026-11-20-call-flow-redesign-design.md). Accepted at 30/40 or more on the Impeccable critique.
 - [ ] [MEETONTRACK-162](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-162/) (shipped in v0.1.34 on 2026-11-22, in Review): Call screen: one feed with a single large hint, a heartbeat for both sides of the call, short-lived hints with a history drawer, a 'question heard' state, transcript behind a toggle, undo on ending the call.
