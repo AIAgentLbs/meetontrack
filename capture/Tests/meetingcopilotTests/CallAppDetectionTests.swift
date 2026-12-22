@@ -33,6 +33,15 @@ struct CallAppDetectionTests {
         #expect(result.families == ["us.zoom.xos"])
     }
 
+    @Test("Only output in the mic holder’s family counts, including helpers")
+    func outputFamily() {
+        let mic = process("com.google.Chrome", name: "Chrome", input: true)
+        let other = process("us.zoom.xos", name: "zoom.us", output: true)
+        let helper = process("com.google.Chrome.helper", name: "Helper", output: true)
+        #expect(!MicActivityMonitor.evaluate(processes: [mic, other], callApps: callApps).hasOutput)
+        #expect(MicActivityMonitor.evaluate(processes: [mic, helper], callApps: callApps).hasOutput)
+    }
+
     @Test("An ignore entry written against a helper's own name still applies")
     func ignoreByRawHelperName() {
         let helper = AudioProcesses.Process(

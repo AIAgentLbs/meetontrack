@@ -191,6 +191,30 @@ public sealed class AutoRecordPolicyTests
             policy.Observe(Observation(Noon.AddMinutes(21).AddSeconds(12), micOwner: "Zoom.exe")));
     }
 
+    [Theory]
+    [InlineData("silence", false, true)]
+    [InlineData("no-call-audio", false, true)]
+    [InlineData("manual", false, false)]
+    [InlineData("max-duration", false, false)]
+    [InlineData("silence", true, false)]
+    public void Only_quiet_stops_rearm_on_sustained_new_output(string reason, bool skip, bool restart)
+    {
+        var policy = Policy();
+        policy.RecordingStopped(reason);
+        if (skip) policy.Skipped(Noon);
+        AutoRecordDecision Tick(int seconds, bool sound = true) =>
+            policy.Observe(Observation(Noon.AddSeconds(seconds), "chrome.exe") with { CallAudioHasSound = sound });
+
+        Assert.Equal(AutoRecordDecision.None, Tick(0));
+        Assert.Equal(AutoRecordDecision.None, Tick(20));
+        Assert.Equal(AutoRecordDecision.None, Tick(21, false));
+        Assert.Equal(AutoRecordDecision.None, Tick(22));
+        Assert.Equal(AutoRecordDecision.None, Tick(32, false));
+        Assert.Equal(AutoRecordDecision.None, Tick(33));
+        Assert.Equal(AutoRecordDecision.None, Tick(44));
+        Assert.Equal(restart ? AutoRecordDecision.Start : AutoRecordDecision.None, Tick(45));
+    }
+
     [Fact]
     public void The_duration_ceiling_stops_a_manual_recording_too()
     {

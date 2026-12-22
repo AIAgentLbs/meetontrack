@@ -40,8 +40,8 @@ public enum AutoRecordPhase
     Recording,
     /// <summary>
     /// A recording ended while its call may well still be going — the person
-    /// stopped it, or a backstop did. Nothing starts again until the mic has been
-    /// let go for the stop delay: the call is over, and the next one is a new call.
+    /// stopped it, or a backstop did. Only a quiet stop can rearm on new output
+    /// before the microphone is released.
     /// </summary>
     StandingDown,
     /// <summary>A start failed. Nothing is tried again before the wait is over.</summary>
@@ -74,7 +74,8 @@ public sealed class AutoRecordPolicy(AutoRecordOptions initial)
     private DateTimeOffset? recordingStartedAt;
     private DateTimeOffset? backingOffUntil;
     private bool manualRecording;
-    private bool standingDownAfterManualStop;
+    private string? standDownReason;
+    private string? quietOwner;
     private int startFailures;
 
     public AutoRecordPhase Phase { get; private set; } = AutoRecordPhase.Watching;
@@ -125,7 +126,8 @@ public sealed class AutoRecordPolicy(AutoRecordOptions initial)
         if (manual || BackstopReasons.Contains(reason))
         {
             Phase = AutoRecordPhase.StandingDown;
-            standingDownAfterManualStop = manual;
+            standDownReason = reason;
+            quietOwner = null;
         }
         else Phase = AutoRecordPhase.Watching;
     }
@@ -183,7 +185,16 @@ public sealed class AutoRecordPolicy(AutoRecordOptions initial)
         switch (Phase)
         {
             case AutoRecordPhase.StandingDown when !callOver:
-                LastDecision = standingDownAfterManualStop
+                // Outside a recording CallAudioHasSound measures this mic owner's render session.
+                if (standDownReason is "silence" or "no-call-audio")
+                {
+                    if (owned && !observation.CallAudioHasSound) quietOwner = observation.MicrophoneOwner;
+                    if (owned && observation.CallAudioHasSound && quietOwner is not null
+                        && quietOwner == observation.MicrophoneOwner)
+                        break; // Use the ordinary start delay and skip check below.
+                    microphoneHeldSince = null;
+                }
+                LastDecision = standDownReason == "manual"
                     ? T("paused after a manual stop until the call ends", "пауза после ручной остановки до конца звонка")
                     : T("stopped by a safety limit — waiting for the call app to let go of the mic",
                         "остановлено ограничителем — жду, пока приложение освободит микрофон");
@@ -215,6 +226,7 @@ public sealed class AutoRecordPolicy(AutoRecordOptions initial)
         var held = observation.At - microphoneHeldSince.Value;
         if (held >= options.StartDelay)
         {
+            Phase = AutoRecordPhase.Watching;
             if (SkippedCall is not { } skipped) return AutoRecordDecision.Start;
             Skipped(skipped);
             return AutoRecordDecision.None;

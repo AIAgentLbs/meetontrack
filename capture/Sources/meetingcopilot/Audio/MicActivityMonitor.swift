@@ -95,6 +95,7 @@ enum MicActivityMonitor {
         /// Everything holding the mic, including what we filtered out. Useful
         /// when explaining "why isn't it recording" without a debugger.
         var allHolders: [String]
+        var hasOutput = false
     }
 
     /// - Parameters:
@@ -139,7 +140,8 @@ enum MicActivityMonitor {
             active: !names.isEmpty,
             names: names,
             families: families,
-            allHolders: holders.map(\.name)
+            allHolders: holders.map(\.name),
+            hasOutput: AudioProcesses.matching(families: families, in: processes).contains { $0.runningOutput }
         )
     }
 }

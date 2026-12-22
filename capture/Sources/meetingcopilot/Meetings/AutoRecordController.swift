@@ -1,5 +1,13 @@
 import Foundation
 
+@MainActor
+protocol AutoRecordCalendar {
+    func justStarted(now: Date, window: TimeInterval) -> [CalendarWatcher.Meeting]
+    func bestMatch(for date: Date) -> CalendarWatcher.Meeting?
+}
+
+extension CalendarWatcher: AutoRecordCalendar {}
+
 /// Decides on its own when a meeting starts and ends.
 ///
 /// Two independent triggers, either of which is enough: a call app opens the
@@ -40,7 +48,7 @@ final class AutoRecordController {
         }
     }
 
-    private let calendar: CalendarWatcher?
+    private let calendar: (any AutoRecordCalendar)?
     private let loadSettings: () -> Config.AutoRecordSettings
     private let checkMic: (Config.AutoRecordSettings) -> MicActivityMonitor.Result
     private let now: () -> Date
@@ -51,7 +59,9 @@ final class AutoRecordController {
     private var micActiveSince: Date?
     private var micIdleSince: Date?
     private var handledEventIDs = Set<String>()
-    private var standingDownUntilCallEnds = false
+    private enum StandDown { case untilRelease, afterQuiet }
+    private var standDown: StandDown?
+    private var quietFamilies: [String] = []
     /// The start of the stored call skipped while the mic was held. That call
     /// stays skipped, even past its scheduled end, until the call app lets go
     /// of the mic, or until Undo in MeetOnTrack removes it from the file.
@@ -73,7 +83,7 @@ final class AutoRecordController {
 
     init(
         settings: Config.AutoRecordSettings,
-        calendar: CalendarWatcher?,
+        calendar: (any AutoRecordCalendar)?,
         loadSettings: @escaping () -> Config.AutoRecordSettings = Config.autoRecord,
         checkMic: @escaping (Config.AutoRecordSettings) -> MicActivityMonitor.Result = {
             MicActivityMonitor.check(callApps: $0.callApps, ignoring: $0.ignoreApps)
@@ -110,14 +120,14 @@ final class AutoRecordController {
     /// The user started a recording by hand — don't treat it as ours.
     func noteManualStart() {
         currentEventEnd = nil
-        standingDownUntilCallEnds = false
+        standDown = nil
     }
 
     /// The user stopped a recording by hand. Whatever is holding the mic, they
     /// don't want it recorded; stay out of the way until that call actually
     /// ends, and consider the current calendar event dealt with.
     func noteManualStop() {
-        standingDownUntilCallEnds = true
+        standDown = .untilRelease
         micActiveSince = nil
         currentEventEnd = nil
         if let event = calendar?.bestMatch(for: now()) {
@@ -159,15 +169,21 @@ final class AutoRecordController {
         now: Date,
         mic: MicActivityMonitor.Result
     ) {
-        if standingDownUntilCallEnds {
+        if standDown != nil {
             let idleFor = micIdleSince.map { now.timeIntervalSince($0) } ?? 0
-            if mic.active || idleFor <= settings.stopDelay {
+            if !mic.active && idleFor > settings.stopDelay {
+                standDown = nil
+            } else {
                 lastDecision = localised(
                     "paused until the call app lets go of the mic",
                     "пауза, пока приложение звонка не освободит микрофон")
-                return
+                guard standDown == .afterQuiet else { return }
+                // MEETONTRACK-283: time output only after seeing it off after the stop.
+                if mic.active && !mic.hasOutput { quietFamilies = mic.families }
+                if !mic.hasOutput || quietFamilies.isEmpty || quietFamilies != mic.families {
+                    micActiveSince = nil
+                }
             }
-            standingDownUntilCallEnds = false
         }
 
         // The person chose in MeetOnTrack not to record this call. Manual
@@ -202,6 +218,7 @@ final class AutoRecordController {
             }
         }
 
+        if standDown == .afterQuiet && micActiveSince == nil { return }
         guard settings.micActivity else {
             lastDecision = localised("ready, watching the calendar", "готов, слежу за календарём")
             return
@@ -223,6 +240,7 @@ final class AutoRecordController {
             return
         }
         let event = calendar?.bestMatch(for: now)
+        if let event { handledEventIDs.insert(event.id) }
         currentEventEnd = event?.end
         lastDecision = localised(
             "started from mic activity (\(mic.names.first ?? "call app"))",
@@ -235,6 +253,7 @@ final class AutoRecordController {
     /// recorded, which is still worth keeping, so it starts anyway and the
     /// person is told; "not asked yet" is left to the system prompt.
     private func begin(_ trigger: RecordingSession.Trigger, _ context: MeetingContext) {
+        standDown = nil
         if microphone() == .denied { notifyMicrophoneMissing() }
         startRecording?(trigger, context)
     }
@@ -254,7 +273,7 @@ final class AutoRecordController {
         if elapsed > settings.maxDuration {
             lastDecision = localised(
                 "stopped at the duration ceiling", "остановила на пределе длительности")
-            standingDownUntilCallEnds = true
+            standDown = .untilRelease
             micActiveSince = nil
             stopRecording?("max-duration")
             return
@@ -281,10 +300,8 @@ final class AutoRecordController {
                             "остановила после \(minutes) мин тишины")
                 : localised("stopped after \(minutes) min with no call audio",
                             "остановила после \(minutes) мин без звука звонка")
-            // The app that defeated the primary rule still holds the mic: stay
-            // out until it lets go, or the next tick starts the same recording
-            // again.
-            standingDownUntilCallEnds = true
+            standDown = .afterQuiet
+            quietFamilies = []
             micActiveSince = nil
             stopRecording?(reason)
             return

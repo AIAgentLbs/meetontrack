@@ -3349,10 +3349,15 @@ def archive_loop() -> None:
         try:
             # A call app that kept the mic between two calls must not merge them.
             physical = TRANSCRIPT.physical_snapshot()
+            events = []
+            if PLANS.calendar and physical.get("capture_warnings") and physical.get("status") == "recording":
+                times = [physical.get("started_at"), *(w.get("ended_at") for w in physical["capture_warnings"])]
+                days = {t.astimezone().date() for value in times if (t := parse_timestamp(value)) and t.tzinfo}
+                events = [event for day in days for event in PLANS.calendar.cached_calls(day)]
             with TRANSCRIPT.lock:
                 if (TRANSCRIPT.meeting_id == physical.get("meeting_id") and TRANSCRIPT.status == "recording"
                         and TRANSCRIPT.revision == physical.get("revision")):  # else retry next pass
-                    BOUNDARIES.split_at_call_change(physical)
+                    BOUNDARIES.split_at_call_change(physical, events)
             ARCHIVE.reconcile_boundaries(BOUNDARIES)
             # Old physical sessions can finish while this web service is down,
             # and a call followed right away by another finishes its final

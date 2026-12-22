@@ -23,6 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: swift build -c release --package-path capture
+      - run: swift test --package-path capture
   ui:
     # Browser UI tests: release acceptance never ran them, so a broken RU string shipped in 0.1.48.
     runs-on: ubuntu-latest

@@ -276,7 +276,14 @@ class CalendarMeetings:
         once it failed (the caller then keeps its plan by other means, as for_day's callers do)."""
         return [event for event in self._day(day, background=True) if not event.get("note")]
 
-    def _day(self, day: date, background=False) -> list[dict]:
+    def cached_calls(self, day: date) -> list[dict]:
+        """Last snapshot for the selected account, without scheduling a refresh."""
+        try:
+            return [event for event in self._day(day, background=True, cache_only=True) if not event.get("note")]
+        except (CalendarPending, CalendarUnavailable):
+            return []
+
+    def _day(self, day: date, background=False, cache_only=False) -> list[dict]:
         if self.enabled is not None and not self.enabled():
             return []
         busy_key = "busy|" + day.isoformat()
@@ -302,6 +309,8 @@ class CalendarMeetings:
         key = ("google:" + str(status.get("account") or "") if oauth is not None else "gws:" + gws) + "|" + day.isoformat()
         with self._lock:
             cached = self._cache.get(key)
+            if cache_only:
+                return list(cached[1]) if cached and cached[1] else []
             # A failed read is kept briefly so a poll during a call does not start gws every few seconds.
             if cached and cached[1] is None and time.monotonic() - cached[0] < 15:
                 raise CalendarUnavailable()

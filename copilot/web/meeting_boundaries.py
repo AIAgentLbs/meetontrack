@@ -40,10 +40,11 @@ def interval_contains(interval, value):
 # digitally silent ("system-audio-lost" gap). Mid-call gaps in real recordings
 # lasted 45-69 s (remote side muted); the observed call change lasted 86 s.
 CALL_CHANGE_GAP_SECONDS = 75
+CALENDAR_GAP_SECONDS = 30
+CALENDAR_WINDOW_SECONDS = 180
 # The goodbyes must have been said this close before the far end went silent.
 FAREWELL_WINDOW_SECONDS = 60
-# Minimal RU/EN goodbyes; a call in another language is simply not split
-# automatically (the manual "new meeting" split still works). "пока" also
+# Minimal RU/EN goodbyes for gaps without calendar evidence. "пока" also
 # means "while/for now", so it counts only when it ends the phrase;
 # "take care of ..." is not a goodbye.
 FAREWELL = re.compile(
@@ -54,20 +55,45 @@ FAREWELL = re.compile(
 )
 
 
-def call_change_gap(physical: dict, after: float | None = None) -> dict | None:
-    """The far-end gap where one call ended and the next began, or None.
+def calendar_change(events, after, start, end, already_split):
+    """MEETONTRACK-283: require a distinct call, including when the first one overruns."""
+    if not events or after is None:
+        return False
+    current = set()
+    upcoming = set()
+    early = set()
+    for event in events:
+        identity = event.get("id")
+        begins, finishes = epoch(event.get("start")), epoch(event.get("end"))
+        if not identity or begins is None or finishes is None:
+            continue
+        if begins <= after < finishes:
+            current.add(identity)
+        # A logical split can precede its scheduled event by up to three minutes.
+        if after < begins <= after + CALENDAR_WINDOW_SECONDS:
+            early.add(identity)
+        if begins > after and start - CALENDAR_WINDOW_SECONDS <= begins <= end + CALENDAR_WINDOW_SECONDS:
+            upcoming.add(identity)
+    if already_split or not current:
+        current.update(early)
+    return bool(current and upcoming - current)
 
-    All of: the gap lasted CALL_CHANGE_GAP_SECONDS, nobody spoke into the
-    microphone during it, goodbyes were said just before it, and speech
-    followed it. A real capture loss mid-call fails the second condition.
-    """
+
+def call_change_gap(physical: dict, after: float | None = None, events=()) -> dict | None:
+    """A closed, speech-free far-end gap followed by speech, with a calendar change or goodbye."""
+    origin = epoch(physical.get("started_at"))
+    if after is None:
+        after = origin
     stamped = [(epoch(s.get("timestamp")), s) for s in physical.get("segments", [])]
     stamped = [(t, s) for t, s in stamped if t is not None]
     for warning in physical.get("capture_warnings") or []:
         start, end = epoch(warning.get("started_at")), epoch(warning.get("ended_at"))
         if (warning.get("reason") != "system-audio-lost" or start is None or end is None
-                or end - start < CALL_CHANGE_GAP_SECONDS or (after is not None and start < after)):
+                or end - start < CALENDAR_GAP_SECONDS or (after is not None and start < after)):
             continue  # A gap the current meeting did not fully contain is not ours to split.
+        changed = calendar_change(events, after, start, end, after != origin)
+        if not changed and end - start < CALL_CHANGE_GAP_SECONDS:
+            continue
         # Any transcribed speech inside the gap (either side) means it was not silence.
         if any(t < end and (epoch(s.get("end_timestamp")) > start if epoch(s.get("end_timestamp")) is not None
                             else t >= start) for t, s in stamped):
@@ -75,7 +101,7 @@ def call_change_gap(physical: dict, after: float | None = None) -> dict | None:
         if not any(t >= end for t, _ in stamped):
             continue
         # Said in this logical meeting, ending within the window before the gap.
-        if any((after is None or t >= after) and t < start
+        if changed or any((after is None or t >= after) and t < start
                and (epoch(s.get("end_timestamp")) or t) >= start - FAREWELL_WINDOW_SECONDS
                and FAREWELL.search(str(s.get("text") or "")) for t, s in stamped):
             return warning
@@ -159,13 +185,13 @@ class MeetingBoundaries:
             self._commit(data)
             return dict(result)
 
-    def split_at_call_change(self, physical: dict) -> dict | None:
+    def split_at_call_change(self, physical: dict, events=()) -> dict | None:
         """Start a new logical meeting where the call changed (MEETONTRACK-103)."""
         physical_id = str(physical.get("meeting_id") or "")
         with self.lock:
             parts = self.data["sessions"].get(physical_id)
             last_id, last_start = (parts[-1]["meeting_id"], parts[-1]["start"]) if parts else (physical_id, physical.get("started_at"))
-            gap = call_change_gap(physical, epoch(last_start))
+            gap = call_change_gap(physical, epoch(last_start), events)
             if not gap or not physical_id:
                 return None
             try:

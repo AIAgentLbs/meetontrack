@@ -300,6 +300,81 @@ struct NoCallAudioStopTests {
         #expect(starts == 0)
     }
 
+    @MainActor
+    private final class CalendarStub: AutoRecordCalendar {
+        var events: [CalendarWatcher.Meeting] = []
+        func justStarted(now: Date, window: TimeInterval) -> [CalendarWatcher.Meeting] { events }
+        func bestMatch(for date: Date) -> CalendarWatcher.Meeting? { events.first }
+    }
+
+    @Test(arguments: ["output", "calendar", "manual", "max-duration", "skip"])
+    @MainActor
+    func restartWithHeldMic(_ scenario: String) throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var settings = Config.AutoRecordSettings()
+        settings.calendar = true
+        settings.startDelay = 10
+        var clock = Date()
+        var output = true
+        var session: RecordingSession?
+        var starts: [RecordingSession.Trigger] = []
+        var skipped: [SkipRecording.Call] = []
+        let calendar = CalendarStub()
+        func event(_ id: String) -> CalendarWatcher.Meeting {
+            .init(id: id, title: id, start: clock, end: clock.addingTimeInterval(3600),
+                  attendees: [], remoteAttendees: [], link: nil, looksLikeCall: true)
+        }
+        calendar.events = [event("first")]
+        let controller = AutoRecordController(
+            settings: settings, calendar: calendar, loadSettings: { settings },
+            checkMic: { _ in
+                .init(active: true, names: ["Chrome"], families: ["com.google.Chrome"],
+                      allHolders: ["Chrome"], hasOutput: output)
+            },
+            now: { clock }, skips: { skipped }, notifyMicrophoneMissing: {})
+        controller.currentSession = { session }
+        controller.startRecording = { trigger, _ in starts.append(trigger) }
+        controller.stopRecording = { _ in session = nil }
+        controller.tick()
+        #expect(starts == [.calendar])
+        session = try RecordingSession(root: root, trigger: .calendar)
+        if scenario == "manual" {
+            controller.noteManualStop()
+            session = nil
+        } else {
+            clock.addTimeInterval((scenario == "max-duration" ? settings.maxDuration : settings.silenceStop) + 5)
+            controller.tick()
+            #expect(session == nil)
+        }
+        if scenario == "skip" {
+            skipped = [.init(start: clock, end: clock.addingTimeInterval(40))]
+        }
+        func tick(_ seconds: TimeInterval, sound: Bool) {
+            output = sound
+            clock.addTimeInterval(seconds)
+            controller.tick()
+        }
+        tick(30, sound: true)
+        tick(15, sound: true)
+        #expect(starts == [.calendar])
+        if scenario != "output" { calendar.events.append(event("second")) }
+        if scenario == "calendar" {
+            tick(15, sound: true)
+            #expect(starts == [.calendar, .calendar])
+            return
+        }
+        tick(5, sound: false)
+        tick(5, sound: true)
+        tick(5, sound: false)
+        tick(5, sound: true)
+        tick(5, sound: true)
+        #expect(starts == [.calendar])
+        tick(5, sound: true)
+        #expect(starts == (scenario == "output" ? [.calendar, .micActivity] : [.calendar]))
+    }
+
     @Test("A solo calendar block at the same hour does not name a recording")
     func testSoloCalendarBlockDoesNotNameARecording() {
         func event(_ title: String, call: Bool) -> CalendarWatcher.Meeting {

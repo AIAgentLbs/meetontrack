@@ -34,6 +34,19 @@ class FakeOAuth:
 
 
 class OAuthCalendarTests(unittest.TestCase):
+    def test_cached_calls_never_refresh_or_cross_accounts(self):
+        oauth = FakeOAuth(answer={"items": [EVENT]})
+        calendar = CalendarMeetings(oauth=lambda: oauth)
+        day = date(2026, 11, 26)
+        self.assertEqual(calendar.cached_calls(day), [])
+        self.assertFalse(oauth.calls)
+        events = calendar.for_day(day)
+        with mock.patch("calendar_meetings.time.monotonic", return_value=time.monotonic() + 3600):
+            self.assertEqual(calendar.cached_calls(day), events)
+            oauth.account = "other@example.com"
+            self.assertEqual(calendar.cached_calls(day), [])
+        self.assertEqual(len(oauth.calls), 1)
+
     def test_connected_sign_in_reads_events_without_gws(self):
         oauth = FakeOAuth(answer={"items": [EVENT]})
         with mock.patch("calendar_meetings.shutil.which", return_value=None), \

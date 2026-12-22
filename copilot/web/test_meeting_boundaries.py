@@ -138,6 +138,34 @@ class CallChangeTests(unittest.TestCase):
         self.physical.update(capture_warnings=warnings, segments=segments)
         return MeetingBoundaries(self.path).split_at_call_change(self.physical)
 
+    def test_calendar_change_requires_closed_quiet_gap_and_later_speech(self):
+        events = [{"id": name, "start": f"2026-01-01T10:{at}Z", "end": "2026-01-01T11:00:00Z"}
+                  for name, at in (("current", "00:00"), ("next", "13:30"))]
+        before, after = said("09:55", "Thanks"), said("10:31", "Hello")
+        silence = gap("10:00", "10:30")
+        store = MeetingBoundaries(self.path)
+        for warnings, speech, calls in [
+            ([], [before, after], events),  # overrunning meeting
+            ([gap("10:00", "10:29")], [before, after], events),
+            ([gap("10:00", None)], [before, after], events),
+            ([silence], [before], events),
+            ([silence], [before, said("10:05", "Still here"), after], events),
+            ([silence], [before, {**said("09:59", "Wait", "microphone"),
+                                  "end_timestamp": "2026-01-01T10:10:01Z"}, after], events),
+            ([silence], [before, after], [events[0], dict(events[1], id="current")]),
+            ([silence], [before, after], [events[0], dict(events[1], start="2026-01-01T10:13:31Z")]),
+        ]:
+            with self.subTest(warnings=warnings, speech=speech, calls=calls):
+                self.physical.update(capture_warnings=warnings, segments=speech)
+                self.assertIsNone(store.split_at_call_change(self.physical, calls))
+        self.physical.update(capture_warnings=[silence], segments=[before, after])
+        result = store.split_at_call_change(self.physical, events)
+        self.assertEqual(result["started_at"], silence["ended_at"])
+        # The scheduled start is still ahead and the original event still running.
+        self.physical["capture_warnings"].append(gap("11:00", "12:00"))
+        self.physical["segments"].append(said("12:01", "More"))
+        self.assertIsNone(store.split_at_call_change(self.physical, events))
+
     def test_goodbyes_then_long_gap_starts_new_meeting(self):
         segments = [said("01:00", "Ну давай тогда, пока."),
                     {**said("01:10", "Да, спасибо", "microphone"), "end_timestamp": "2026-01-01T10:01:20Z"},
