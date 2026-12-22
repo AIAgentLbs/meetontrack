@@ -13,9 +13,9 @@ struct TrackCompressorTests {
         _ url: URL,
         seconds: Double,
         frequency: Double,
-        leadingSilence: Double = 0
+        leadingSilence: Double = 0,
+        rate: Double = 48000
     ) throws {
-        let rate = 48000.0
         let format = AVAudioFormat(
             commonFormat: .pcmFormatFloat32, sampleRate: rate,
             channels: 1, interleaved: false)!
@@ -55,6 +55,21 @@ struct TrackCompressorTests {
             "duration_seconds": 3,
         ]).write(to: dir.appendingPathComponent("meta.json"))
         return dir
+    }
+
+    @Test("A 96 kHz microphone is archived at 48 kHz, originals gone")
+    func highRateMicrophoneIsArchived() throws {
+        let dir = try makeTwoTrackSession()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let mic = dir.appendingPathComponent("mic.caf")
+        try FileManager.default.removeItem(at: mic)
+        try writePCM(mic, seconds: 3, frequency: 220, rate: 96_000)
+        TrackCompressor.compress(sessionDir: dir)
+        let archive = dir.appendingPathComponent("audio.m4a")
+        #expect(try AVAudioFile(forReading: archive).processingFormat.sampleRate == 48_000)
+        #expect(!FileManager.default.fileExists(atPath: mic.path))
+        #expect(try peak(in: archive, channel: 0, from: 1, to: 2) > 0.2)
+        #expect(try peak(in: archive, channel: 1, from: 1, to: 2) > 0.2)
     }
 
     private func peak(

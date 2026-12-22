@@ -207,7 +207,8 @@ enum TrackCompressor {
         let sources = [micSource, systemSource].compactMap { $0 }
         guard !sources.isEmpty else { throw CompressionError.noUsableTracks }
 
-        let rate = sources.map(\.rate).max()!
+        // The AAC encoder refuses 96 kHz stereo at this bit rate (MEETONTRACK-284).
+        let rate = min(48_000, sources.map(\.rate).max()!)
         guard let mono = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: rate,
