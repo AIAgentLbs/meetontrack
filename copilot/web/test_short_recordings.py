@@ -51,7 +51,7 @@ class ShortRecordingTests(unittest.TestCase):
         self.assertEqual(detail["stop_reason"], "")
 
     def test_wait_before_stopping_does_not_make_dictation_a_meeting(self):
-        for reason, quiet in (("call-ended", 15), ("silence", 600), ("calendar-event-ended", 60)):
+        for reason, quiet in (("call-ended", 15), ("silence", 300), ("calendar-event-ended", 60)):
             for duration, expected in ((quiet + 299, True), (quiet + 300, False)):
                 self.assertEqual(self.archive._short_automatic({"recording_trigger": "mic-activity",
                                                                "stop_reason": reason, "duration_seconds": duration}), expected)
