@@ -2196,7 +2196,8 @@ class MeetingArchive:
                 duration = max(0, (end - start).total_seconds())
         # Match native's exclusion of the stop-rule's trailing quiet period.
         quiet = {"call-ended": number("stop_delay_seconds", 15),
-                 "silence": number("silence_stop_minutes", 5) * 60,
+                 # Minutes: configs saved by 0.1.51 and earlier.
+                 "silence": number("silence_stop_seconds", number("silence_stop_minutes", 5) * 60),
                  "calendar-event-ended": 60}.get(detail.get("stop_reason"), 0)
         return duration - quiet < minimum
 

@@ -170,7 +170,7 @@ public sealed class RecordingCoordinatorTests
         var defaults = new Amanu.Core.Configuration.AutoRecordSettings();
         var options = new AutoRecordOptions(true,
             TimeSpan.FromSeconds(defaults.StartDelaySeconds), TimeSpan.FromSeconds(defaults.StopDelaySeconds),
-            TimeSpan.FromSeconds(defaults.MinimumDurationSeconds), TimeSpan.FromMinutes(defaults.SilenceStopMinutes),
+            TimeSpan.FromSeconds(defaults.MinimumDurationSeconds), TimeSpan.FromSeconds(defaults.SilenceStopSeconds),
             TimeSpan.FromMinutes(defaults.MaximumDurationMinutes));
         await using var coordinator = new RecordingCoordinator(
             new SessionStore(root.Path, processId: 99), new AutoRecordPolicy(options), capture);

@@ -75,6 +75,7 @@ public sealed class AppSettingsStore(string configPath, string homeDirectory)
         if (root is not JsonObject document)
             return Unreadable(T("the top level is not an object", "верхний уровень — не объект"), lastGood);
 
+        SilenceInSeconds(document);
         var problems = RemoveUnusableValues(document);
         AppSettings settings;
         try
@@ -131,6 +132,7 @@ public sealed class AppSettingsStore(string configPath, string homeDirectory)
                 throw new ConfigUnreadableException(ConfigProblem.UnreadableFile(T("the top level is not an object", "верхний уровень — не объект")));
         }
 
+        SilenceInSeconds(document);
         ApplyChanges(document, SettingsDocument.ToNode(previous), SettingsDocument.ToNode(settings), SettingsDocument.ToNode(Defaults));
 
         var temporary = configPath + ".tmp-" + Guid.NewGuid().ToString("N");
@@ -202,6 +204,19 @@ public sealed class AppSettingsStore(string configPath, string homeDirectory)
             foreach (var name in names) target.Remove(name);
             if (value is not null && !JsonNode.DeepEquals(value, fallback)) target[key] = value.DeepClone();
         }
+    }
+
+    /// <summary>
+    /// Up to 0.1.51 the silence stop was kept in minutes. A value the person set then
+    /// still counts, and the next save writes it as seconds (MEETONTRACK-282).
+    /// </summary>
+    private static void SilenceInSeconds(JsonObject document)
+    {
+        if (document["auto_record"] is not JsonObject auto || !auto.TryGetPropertyValue("silence_stop_minutes", out var minutes)) return;
+        auto.Remove("silence_stop_minutes");
+        if (!auto.ContainsKey("silence_stop_seconds") && minutes is JsonValue value
+            && value.GetValueKind() == JsonValueKind.Number && value.TryGetValue<double>(out var number))
+            auto["silence_stop_seconds"] = (int)Math.Round(number * 60);
     }
 
     private SettingsLoad Unreadable(string reason, AppSettings? lastGood) =>

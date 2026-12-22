@@ -56,6 +56,14 @@ class ShortRecordingTests(unittest.TestCase):
                 self.assertEqual(self.archive._short_automatic({"recording_trigger": "mic-activity",
                                                                "stop_reason": reason, "duration_seconds": duration}), expected)
 
+    def test_silence_wait_is_read_in_seconds_and_old_minutes_still_count(self):
+        for auto in ({"silence_stop_seconds": 120}, {"silence_stop_minutes": 2},
+                     {"silence_stop_seconds": 120, "silence_stop_minutes": 9}):
+            (self.config / "config.json").write_text(json.dumps({"auto_record": auto}))
+            for duration, expected in ((419, True), (420, False)):
+                self.assertEqual(self.archive._short_automatic({"recording_trigger": "mic-activity",
+                                                               "stop_reason": "silence", "duration_seconds": duration}), expected)
+
     def test_runtime_configuration_and_invalid_values(self):
         for value, expected in ((600, True), (60, False), ("bad", True), (-1, True), (True, True)):
             (self.config / "config.json").write_text(json.dumps({"auto_record": {"min_duration_seconds": value}}))

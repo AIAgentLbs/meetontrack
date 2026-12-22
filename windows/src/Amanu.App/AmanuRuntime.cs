@@ -400,7 +400,7 @@ public sealed class AmanuRuntime : IAsyncDisposable
         TimeSpan.FromSeconds(Math.Max(0, settings.AutoRecord.StartDelaySeconds)),
         TimeSpan.FromSeconds(Math.Max(0, settings.AutoRecord.StopDelaySeconds)),
         TimeSpan.FromSeconds(Math.Max(0, settings.AutoRecord.MinimumDurationSeconds)),
-        TimeSpan.FromMinutes(Math.Max(1, settings.AutoRecord.SilenceStopMinutes)),
+        TimeSpan.FromSeconds(Math.Max(1, settings.AutoRecord.SilenceStopSeconds)),
         TimeSpan.FromMinutes(Math.Max(1, settings.AutoRecord.MaximumDurationMinutes)));
 
     private static CallProcessMatcher Matcher(AppSettings settings) =>

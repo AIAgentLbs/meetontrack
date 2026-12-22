@@ -262,7 +262,7 @@ enum Config {
         if let v = json["stop_delay_seconds"] as? Double { settings.stopDelay = v }
         if let v = json["min_duration_seconds"] as? Double { settings.minDuration = v }
         if let v = json["max_duration_minutes"] as? Double { settings.maxDuration = v * 60 }
-        if let v = json["silence_stop_minutes"] as? Double { settings.silenceStop = v * 60 }
+        if let v = json["silence_stop_seconds"] as? Double { settings.silenceStop = v }
         // An explicit empty list is meaningful here ("count any app"), so this
         // reads presence rather than non-emptiness.
         if let v = json["apps"] as? [String] { settings.callApps = v }
@@ -436,13 +436,26 @@ enum Config {
     private static func load() -> [String: Any]? {
         switch ConfigFile.read(path) {
         case .missing: return nil
-        case .object(let json): return json
+        case .object(let json): return silenceInSeconds(json)
         case .unreadable(let reason):
             FileHandle.standardError.write(Data(
                 "warning: \(ConfigFile.Unreadable(path: path, reason: reason)) — using defaults\n".utf8
             ))
             return nil
         }
+    }
+
+    /// Up to 0.1.51 the silence stop was kept in minutes. A value the person set then
+    /// still counts, and the next save writes it as seconds (MEETONTRACK-282).
+    static func silenceInSeconds(_ json: [String: Any]) -> [String: Any] {
+        guard var auto = json["auto_record"] as? [String: Any],
+              let minutes = auto.removeValue(forKey: "silence_stop_minutes") else { return json }
+        if auto["silence_stop_seconds"] == nil, let minutes = minutes as? Double {
+            auto["silence_stop_seconds"] = minutes * 60
+        }
+        var json = json
+        json["auto_record"] = auto
+        return json
     }
 
     /// Why the config file can't be used, or nil when it can (or doesn't
@@ -502,7 +515,7 @@ enum Config {
         guard !path.isEmpty else { return false }
         do {
             let written = try ConfigFile.update(file) { json in
-                json = updated(json, path: path, value: value)
+                json = updated(silenceInSeconds(json), path: path, value: value)
             }
             if written { NotificationCenter.default.post(name: didChange, object: nil) }
             return true

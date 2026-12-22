@@ -56,6 +56,24 @@ public sealed class AppSettingsStoreTests
     }
 
     [Fact]
+    public void A_silence_stop_saved_in_minutes_counts_as_seconds()
+    {
+        using var temporary = new TemporaryDirectory();
+        var configPath = Path.Combine(temporary.Path, "config.json");
+        File.WriteAllText(configPath, """{ "auto_record": { "silence_stop_minutes": 10 } }""");
+        var store = new AppSettingsStore(configPath, Documents);
+        var before = store.Load().Settings;
+        Assert.Equal(600, before.AutoRecord.SilenceStopSeconds);
+
+        var after = before.Clone();
+        after.AutoRecord.SilenceStopSeconds = 300;
+        store.Save(after, before);
+
+        Assert.Equal(300, store.Load().Settings.AutoRecord.SilenceStopSeconds);
+        Assert.DoesNotContain("silence_stop", File.ReadAllText(configPath));
+    }
+
+    [Fact]
     public void Saving_over_an_unreadable_file_is_refused()
     {
         using var temporary = new TemporaryDirectory();

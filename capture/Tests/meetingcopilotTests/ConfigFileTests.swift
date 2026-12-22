@@ -116,6 +116,21 @@ struct ConfigFileTests {
         #expect((after["summary"] as? [String: Any])?["enabled"] as? Bool == false)
     }
 
+    @Test("A silence stop saved in minutes counts as seconds, and clearing it leaves nothing behind")
+    func silenceMinutesBecomeSeconds() throws {
+        let url = try scratchConfig()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try Data(#"{"auto_record": {"silence_stop_minutes": 10}}"#.utf8).write(to: url)
+
+        #expect(Config.update(file: url, path: ["keep_audio"], value: true))
+        let auto = try #require(try object(at: url)["auto_record"] as? [String: Any])
+        #expect(sameJSON(auto, ["silence_stop_seconds": 600]))
+
+        try Data(#"{"auto_record": {"silence_stop_minutes": 10}}"#.utf8).write(to: url)
+        #expect(Config.update(file: url, path: ["auto_record", "silence_stop_seconds"], value: nil))
+        #expect(try object(at: url)["auto_record"] == nil)
+    }
+
     @Test("Concurrent updates from many threads lose none of them")
     func concurrentUpdatesLoseNothing() throws {
         let url = try scratchConfig()

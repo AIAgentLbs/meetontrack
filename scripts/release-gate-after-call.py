@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """After-call release gate (MEETONTRACK-189): the audit's end-to-end check.
 
-Run on the Mac after installing the candidate, with `silence_stop_minutes: 1`.
+Run on the Mac after installing the candidate, with `silence_stop_seconds: 60`.
 Each step prints PASS or FAIL. A step that needs a person (a permission
 reset, a grant, a click) prints MANUAL with what to do and how to resume,
 then stops:

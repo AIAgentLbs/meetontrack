@@ -278,7 +278,7 @@ struct SettingsSchemaTests {
                 "stop_delay_seconds": 15,
                 "min_duration_seconds": 45,
                 "max_duration_minutes": 300,
-                "silence_stop_minutes": 10,
+                "silence_stop_seconds": 300,
                 "apps": ["us.zoom"],
                 "ignore_apps": [],
             ],
