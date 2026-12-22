@@ -17,6 +17,18 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
 
 - [ ] [MEETONTRACK-279](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-279/) (urgent, merged 2026-12-22, waits for 0.1.51): the live window lost the server during a call because abandoned `/api/state` polls piled up.
   Accepted when the window works on a real call with the owner's usual Chrome tabs open. Same call: 3 screenshots instead of 130-330, and screenshot times still to be checked against the audio track.
+- [x] MEETONTRACK-280 (merged 2026-12-22, ready to deploy in 0.1.51): a stopped system-audio tap is rebuilt in about
+  3 s, not about 20 s, and every gap is padded so later speech and screenshots keep their time. Live check on a call open.
+- [x] MEETONTRACK-282 (merged 2026-12-22, ready to deploy in 0.1.51): an automatic recording ends after 5 minutes without
+  call sound (was 10); on Mac twice that while the browser holds the output open.
+- [x] MEETONTRACK-283 (merged 2026-12-22, ready to deploy in 0.1.51): a call that starts right after another gets its own
+  recording. Windows has no calendar input, so it does not split a recording there.
+- [x] MEETONTRACK-284 (merged 2026-12-22, ready to deploy in 0.1.51): recordings made with a 96 kHz microphone are compressed.
+- [x] MEETONTRACK-287 (merged 2026-12-22, ready to deploy in 0.1.51): checking one report rebuilt every past call and
+  delayed the send; `_continuous_chain` now builds only calls within a day.
+- [ ] MEETONTRACK-281 (P1): few screenshots when the slides stay unchanged, partial files left behind.
+- [ ] MEETONTRACK-285 (P1): leftover screenshots on disk; speaker names taken from slide text.
+- [ ] MEETONTRACK-286 (P2): false English phrases on the microphone track of a Russian call.
 - [ ] [MEETONTRACK-161](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-161/) (shipped in v0.1.34 on 2026-11-22, in Review): Home screen: today's and tomorrow's calendar meetings, each with 2-3 lines of its memo and sources; honest empty states (calendar not connected, no meetings, memo not ready).
   Design: [call flow redesign](superpowers/specs/2026-11-20-call-flow-redesign-design.md). Accepted at 30/40 or more on the Impeccable critique.
 - [ ] [MEETONTRACK-162](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-162/) (shipped in v0.1.34 on 2026-11-22, in Review): Call screen: one feed with a single large hint, a heartbeat for both sides of the call, short-lived hints with a history drawer, a 'question heard' state, transcript behind a toggle, undo on ending the call.
