@@ -19,7 +19,7 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
   Accepted when the window works on a real call with the owner's usual Chrome tabs open. Same call: 3 screenshots instead of 130-330, and screenshot times still to be checked against the audio track.
 - [x] MEETONTRACK-280 (released in 0.1.51, Review): a stopped system-audio tap is rebuilt in about
   3 s, not about 20 s, and every gap is padded so later speech and screenshots keep their time. Live check on a call open.
-- [x] MEETONTRACK-282 (released in 0.1.51, Review): an automatic recording ends after 5 minutes without
+- [ ] MEETONTRACK-282 (minutes released in 0.1.51; setting in seconds, default 300, merged for the next release, Ready to deploy): an automatic recording ends after 5 minutes without
   call sound (was 10); on Mac twice that while the browser holds the output open.
 - [x] MEETONTRACK-283 (released in 0.1.51, Review): a call that starts right after another gets its own
   recording. Windows has no calendar input, so it does not split a recording there.
