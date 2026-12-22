@@ -667,25 +667,28 @@ class RecordingRoutesTests(unittest.TestCase):
 
     def test_state_carries_recording_control(self):
         import server
-        seen = {}
-        real_json = server.Handler._json
-
-        def capture(handler, payload, status=200):
-            seen.update(payload)
-            real_json(handler, {"ok": True}, status)
-
         stubs = {name: mock.MagicMock() for name in (
             "FRAMES", "ARCHIVE", "COPILOT", "REPOSITORIES", "PLANS", "JOURNAL", "MEETING_CHAT", "UPDATES",
             "RECOGNITION_GUARD", "interface_preferences", "fact_check_state", "repository_count")}
+        for name in ("FRAMES", "COPILOT", "PLANS", "JOURNAL", "MEETING_CHAT", "UPDATES"):
+            stubs[name].snapshot.return_value = None
+        for name in ("interface_preferences", "fact_check_state", "repository_count"):
+            stubs[name].return_value = None
+        stubs["ARCHIVE"].display_title.return_value = ""
+        stubs["ARCHIVE"].delivery_health.return_value = {}
+        stubs["REPOSITORIES"].resolve.return_value = {}
+        stubs["FRAMES"].status_snapshot.return_value = {}
+        stubs["RECOGNITION_GUARD"].observation = {}
         with mock.patch.multiple(server, RECORDING_CONTROL=FakeControl(), **stubs), \
-                mock.patch.object(server, "annotated_snapshot", return_value={"meeting_id": "m1", "meeting": "", "segments": []}), \
-                mock.patch.object(server.Handler, "_json", capture):
+                mock.patch.object(server, "annotated_snapshot", return_value={"meeting_id": "m1", "meeting": "", "segments": []}):
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
             try:
                 connection = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=3)
                 connection.request("GET", "/api/state")
-                self.assertEqual(connection.getresponse().status, 200)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                seen = json.load(response)
                 connection.close()
             finally:
                 httpd.shutdown()

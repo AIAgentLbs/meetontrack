@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
 
-from calendar_meetings import CalendarMeetings, CalendarUnavailable
+from calendar_meetings import CalendarMeetings, CalendarPending, CalendarUnavailable
 from archive import _atomic_json, _json
 from memo_writer import is_external
 from repo_preparations import RepositoryPreparations
@@ -303,8 +303,11 @@ class CallPlans:
             return False
         return CallPlans._generic_capture(transcript)
 
+    def _known_day(self, day):
+        return getattr(self.calendar, "known_day", self.calendar.for_day)(day)
+
     def _calendar_candidates(self, plans: list[dict], transcript: dict) -> list[dict]:
-        if not self.calendar or not self._generic_capture(transcript):
+        if not plans or not self.calendar or not self._generic_capture(transcript):
             return []
         try:
             started = datetime.fromisoformat(str(transcript["started_at"]).replace("Z", "+00:00"))
@@ -314,7 +317,7 @@ class CallPlans:
             return []
         matches = []
         try:
-            events = self.calendar.for_day(started.astimezone().date())
+            events = self._known_day(started.astimezone().date())
         except CalendarUnavailable:
             return []  # the live call keeps its plan by other means; Home reports the failure
         for event in events:
@@ -344,7 +347,7 @@ class CallPlans:
         except (KeyError, TypeError, ValueError):
             return plan
         try:
-            events = self.calendar.for_day(day)
+            events = self._known_day(day)
         except CalendarUnavailable:
             return None  # failing calendar: the event cannot be confirmed
         for event in events:
@@ -513,14 +516,20 @@ class CallPlans:
             return None
         with self.lock:
             state = self._state()
-            plan = self._plan_for(transcript, state)
-            if plan is None:
+            try:
+                plan = self._plan_for(transcript, state)
+                if plan is None:
+                    return None
+                new_binding = meeting_id not in state["meetings"]
+                if new_binding:
+                    confirmed = self._matches(plan, transcript)
+                    calendar_matches = not confirmed and self._calendar_candidates([plan], transcript)
+            except CalendarPending:
                 return None
-            if meeting_id not in state["meetings"]:
-                calendar_matches = self._calendar_candidates([plan], transcript)
+            if new_binding:
                 state["meetings"][meeting_id] = {
                     "plan_id": plan["id"], "items": {},
-                    "match": "confirmed" if self._matches(plan, transcript)
+                    "match": "confirmed" if confirmed
                     else "calendar" if calendar_matches or plan.get("_match") else "time-only",
                 }
                 if plan.get("written_by") == "app" and self.bound_dir:
@@ -576,7 +585,10 @@ class CallPlans:
         if not self.repositories:
             return ""
         with self.lock:
-            plan = self._plan_for(transcript, self._state())
+            try:
+                plan = self._plan_for(transcript, self._state())
+            except CalendarPending:
+                return ""
             source = plan.get("source_path") if plan else None
             if not source and plan:
                 source = plan.get("source_file")

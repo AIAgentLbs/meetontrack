@@ -72,7 +72,7 @@ class DetectionTests(unittest.TestCase):
              "end": {"dateTime": "2026-09-29T12:30:00+02:00"}},
         ]}
         done = subprocess.CompletedProcess([], 0, stdout=json.dumps(payload), stderr="")
-        with patch("calendar_meetings.subprocess.run", return_value=done) as run:
+        with patch("calendar_meetings.run_gws", return_value=done) as run:
             events = CalendarMeetings("/fake/gws").for_day(date(2026, 9, 29))
         self.assertIn("items(id,", json.loads(run.call_args.args[0][-1])["fields"])
         self.assertIn("resource)", json.loads(run.call_args.args[0][-1])["fields"])

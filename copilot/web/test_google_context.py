@@ -30,7 +30,7 @@ class GoogleContextTests(unittest.TestCase):
             self.assertEqual(self.provider.context("call"), "")
             run.assert_not_called()
         calendar = CalendarMeetings("/fake/gws", enabled=lambda: False)
-        with patch("calendar_meetings.subprocess.run") as run:
+        with patch("calendar_meetings.run_gws") as run:
             self.assertEqual(calendar.for_day(date.today()), [])
             run.assert_not_called()
 
@@ -128,7 +128,7 @@ class GoogleContextTests(unittest.TestCase):
         stamp, result = self.provider._results["call"]
         self.provider._results["call"] = (stamp - 601, result)
         self.assertEqual(self.provider.context("call"), "")
-        with patch("google_context.subprocess.run") as run:
+        with patch("google_context.run_gws") as run:
             run.return_value.returncode = 2
             run.return_value.stderr = "private-token-and-text"
             response = self.provider._search_source("drive", "Acme")

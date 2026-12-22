@@ -416,17 +416,17 @@ class CalendarFailureTests(unittest.TestCase):
         failed = mock.Mock(returncode=1, stdout='')
         empty = mock.Mock(returncode=0, stdout=json.dumps({'items': []}))
         clock = [1000.0]
-        with mock.patch('calendar_meetings.subprocess.run', return_value=failed), \
+        with mock.patch('calendar_meetings.run_gws', return_value=failed), \
                 mock.patch('calendar_meetings.time.monotonic', side_effect=lambda: clock[0]):
             with self.assertRaises(CalendarUnavailable):
                 calendar.for_day(NOW.date())
             for broken in (OSError('gws gone'), ValueError('not json')):
-                with self.subTest(broken=broken), mock.patch('calendar_meetings.subprocess.run', side_effect=broken), \
+                with self.subTest(broken=broken), mock.patch('calendar_meetings.run_gws', side_effect=broken), \
                         self.assertRaises(CalendarUnavailable):
                     clock[0] += 60
                     calendar.for_day(NOW.date())
             clock[0] += 60  # a minute later the calendar is read again, not served from a cache
-            with mock.patch('calendar_meetings.subprocess.run', return_value=empty):
+            with mock.patch('calendar_meetings.run_gws', return_value=empty):
                 self.assertEqual(calendar.for_day(NOW.date()), [])
 
 

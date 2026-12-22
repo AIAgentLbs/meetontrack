@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import Future, wait
 from functools import lru_cache
 import difflib
 import hashlib
@@ -3500,8 +3501,103 @@ def delivery_health_loop() -> None:
         TRANSCRIPT.stop.wait(60)
 
 
+class SharedPoll:
+    """Each arrival joins the next build that has yet to start."""
+
+    def __init__(self, build, current_id=None):
+        self.build = build
+        self.current_id = current_id
+        self.lock = threading.Lock()
+        self.running = False
+        self.pending = None
+        self.last = None
+
+    def get(self, timeout=5):
+        with self.lock:
+            if self.pending is None:
+                self.pending = Future()
+            answer = self.pending
+            if not self.running:
+                threading.Thread(target=self._run, daemon=True).start()
+                self.running = True
+        if not wait([answer], timeout=timeout).done:
+            with self.lock:
+                last = self.last
+            if last and (not self.current_id or last[0] == self.current_id()):
+                return last[1]
+        return answer.result()
+
+    def _run(self):
+        while True:
+            with self.lock:
+                if self.pending is None:
+                    self.running = False
+                    return
+                answer, self.pending = self.pending, None
+            try:
+                payload = self.build()
+                identity = payload["transcript"]["meeting_id"] if self.current_id else None
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            except Exception as error:
+                answer.set_exception(error)
+            else:
+                with self.lock:
+                    self.last = identity, body
+                answer.set_result(body)
+
+
+def state_payload():
+    transcript = annotated_snapshot()
+    with FRAMES.lock:
+        current_frames = [frame for frame in FRAMES.items if frame.get("meeting_id") == transcript["meeting_id"]]
+    transcript["display_meeting"] = ARCHIVE.display_title(transcript, frames=current_frames)
+    FRAMES.ingest_artifacts(transcript["meeting_id"], transcript["meeting"])
+    COPILOT.bind_meeting(transcript["meeting_id"])
+    scope = REPOSITORIES.resolve(
+        transcript["meeting"], Handler._transcript_text(transcript),
+        meeting_id=transcript["meeting_id"],
+    )
+    journal = JOURNAL.snapshot(transcript["meeting_id"])
+    return {
+        "preferences": interface_preferences(CAPTURE_CONFIG_FILE),
+        "owner_names": sorted(set(PLANS.calendar.known_owner()["names"])) if PLANS.calendar else [],
+        "updates": UPDATES.snapshot(),
+        "recording_health": RECOGNITION_GUARD.observation,
+        "transcript": transcript,
+        "call_plan": PLANS.snapshot(transcript),
+        "frames": FRAMES.snapshot(transcript["meeting_id"]),
+        "frame_capture": FRAMES.status_snapshot(),
+        "copilot": COPILOT.snapshot(transcript["meeting_id"]),
+        "journal": journal,
+        "heard_question": heard_question(transcript["segments"], journal,
+                                         analysed_until=COPILOT.analysed_until,
+                                         busy=COPILOT.busy, now=time.time()),
+        "fact_checks": fact_check_state(transcript),
+        "teleprompter": TELEPROMPTER.snapshot(transcript["meeting_id"]),
+        "meeting_chat": MEETING_CHAT.snapshot(transcript["meeting_id"]),
+        "repositories": repository_count(),
+        "all_repositories": repository_count(MANIFEST_FILE),
+        "project": scope,
+        "delivery": ARCHIVE.delivery_health(),
+        "recording_control": RECORDING_CONTROL.snapshot(),
+    }
+
+
+POLLS = {
+    "/api/state": SharedPoll(state_payload, lambda: TRANSCRIPT.snapshot()["meeting_id"]),
+    "/api/agenda": SharedPoll(lambda: {"ok": True, **agenda_payload()}),
+    "/api/delivery": SharedPoll(lambda: {"ok": True, "delivery": ARCHIVE.delivery_health()}),
+}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Meeting-Copilot/1"
+
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The browser abandoned a poll.
 
     def log_message(self, format: str, *args) -> None:
         return
@@ -3521,7 +3617,9 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     def _json(self, payload: dict, status: int = HTTPStatus.OK) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._send_json(json.dumps(payload, ensure_ascii=False).encode("utf-8"), status)
+
+    def _send_json(self, body: bytes, status: int) -> None:
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -3665,46 +3763,8 @@ class Handler(BaseHTTPRequestHandler):
             # "instance" lets the app tell its own child from another server on the port (MEETONTRACK-116).
             self._json({"ok": True, "service": "meeting-copilot", "version": UPDATES.identity["version"],
                         "instance": os.environ.get("MEETONTRACK_INSTANCE", "")})
-        elif path == "/api/state":
-            transcript = annotated_snapshot()
-            with FRAMES.lock:
-                current_frames = [frame for frame in FRAMES.items if frame.get("meeting_id") == transcript["meeting_id"]]
-            transcript["display_meeting"] = ARCHIVE.display_title(transcript, frames=current_frames)
-            FRAMES.ingest_artifacts(transcript["meeting_id"], transcript["meeting"])
-            COPILOT.bind_meeting(transcript["meeting_id"])
-            scope = REPOSITORIES.resolve(
-                transcript["meeting"], self._transcript_text(transcript),
-                meeting_id=transcript["meeting_id"],
-            )
-            journal = JOURNAL.snapshot(transcript["meeting_id"])
-            self._json(
-                {
-                    "preferences": interface_preferences(CAPTURE_CONFIG_FILE),
-                    "owner_names": sorted(set(PLANS.calendar.known_owner()["names"])) if PLANS.calendar else [],
-                    "updates": UPDATES.snapshot(),
-                    "recording_health": RECOGNITION_GUARD.observation,
-                    "transcript": transcript,
-                    "call_plan": PLANS.snapshot(transcript),
-                    "frames": FRAMES.snapshot(transcript["meeting_id"]),
-                    "frame_capture": FRAMES.status_snapshot(),
-                    "copilot": COPILOT.snapshot(transcript["meeting_id"]),
-                    "journal": journal,
-                    "heard_question": heard_question(transcript["segments"], journal,
-                                                     analysed_until=COPILOT.analysed_until,
-                                                     busy=COPILOT.busy, now=time.time()),
-                    "fact_checks": fact_check_state(transcript),
-                    "teleprompter": TELEPROMPTER.snapshot(transcript["meeting_id"]),
-                    "meeting_chat": MEETING_CHAT.snapshot(transcript["meeting_id"]),
-                    "repositories": repository_count(),
-                    "all_repositories": repository_count(MANIFEST_FILE),
-                    "project": scope,
-                    "delivery": ARCHIVE.delivery_health(),
-                    "recording_control": RECORDING_CONTROL.snapshot(),
-                }
-            )
-        elif path == "/api/agenda":
-            # Today's and tomorrow's meetings with their memos; not part of the 2.5 s state poll.
-            self._json({"ok": True, **agenda_payload()})
+        elif path in POLLS:
+            self._send_json(POLLS[path].get(), HTTPStatus.OK)
         elif path == "/api/after":
             # The After screen's 3 s poll: never wait long behind a send that holds the archive.
             meeting_id = parse_qs(urlparse(self.path).query).get("meeting_id", [""])[0]
@@ -3747,8 +3807,6 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/archive":
             query = parse_qs(urlparse(self.path).query).get("q", [""])[0][:200]
             self._json({"ok": True, "meetings": ARCHIVE.list_meetings(query=query), "delivery": ARCHIVE.delivery_health()})
-        elif path == "/api/delivery":
-            self._json({"ok": True, "delivery": ARCHIVE.delivery_health()})
         elif path == "/api/delivery/settings":
             self._json({"ok": True, "settings": ARCHIVE.delivery_settings.snapshot()})
         elif path == "/api/delivery/job":

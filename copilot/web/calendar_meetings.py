@@ -8,10 +8,11 @@ import shutil
 import subprocess
 import threading
 import time
+from concurrent.futures import Future
 from datetime import date, datetime, time as clock_time, timedelta
 from urllib.parse import urlsplit
 
-from google_context import json_payload
+from google_context import json_payload, run_gws
 from journal_links import call_link
 
 
@@ -74,10 +75,14 @@ class CalendarUnavailable(Exception):
     """The calendar could not be read (sign-in or gws failed, timed out or answered nonsense): not an empty day."""
 
 
+class CalendarPending(Exception):
+    """Do not bind a tentative plan before the first calendar answer."""
+
+
 class CalendarMeetings:
     """Cached, read-only calendar lookup; event descriptions stay in memory (an invite memo quotes one line)."""
 
-    READ_SECONDS = 5  # like the gws timeout: the live-state poll waits on this read and gives up after 8 s
+    READ_SECONDS = 5
 
     def __init__(self, executable=None, enabled=None, oauth=None, read_owner=False, on_owner=None) -> None:
         self.read_owner = read_owner  # the app reads the owner's send-as addresses in the background
@@ -93,6 +98,7 @@ class CalendarMeetings:
         self.enabled = enabled
         self._cache: dict[str, tuple[float, list[dict] | None]] = {}  # None: the read failed
         self._lock = threading.Lock()
+        self._reading = {}
 
     def _native(self, deadline: float | None = None):
         """The chosen app sign-in and its status, or (None, {}) when gws is the reader. A token refresh holds the
@@ -232,8 +238,8 @@ class CalendarMeetings:
                 from google_api import read
                 payload = read(oauth, ("gmail", "users", "settings", "sendAs", "list"), params)
             elif gws:
-                result = subprocess.run([gws, "gmail", "users", "settings", "sendAs", "list", "--params", json.dumps(params)],
-                                        capture_output=True, text=True, timeout=self.READ_SECONDS, check=False)
+                result = run_gws([gws, "gmail", "users", "settings", "sendAs", "list", "--params", json.dumps(params)],
+                                 timeout=self.READ_SECONDS)
                 payload = json_payload(result.stdout) if result.returncode == 0 else None
             else:
                 payload = None
@@ -265,7 +271,12 @@ class CalendarMeetings:
                 threading.Thread(target=self.owner, name="calendar-owner", daemon=True).start()
         return cached[1] if cached else {"emails": set(), "names": []}
 
-    def _day(self, day: date) -> list[dict]:
+    def known_day(self, day: date) -> list[dict]:
+        """for_day for the live poll: never waits. CalendarPending while the first read runs, CalendarUnavailable
+        once it failed (the caller then keeps its plan by other means, as for_day's callers do)."""
+        return [event for event in self._day(day, background=True) if not event.get("note")]
+
+    def _day(self, day: date, background=False) -> list[dict]:
         if self.enabled is not None and not self.enabled():
             return []
         busy_key = "busy|" + day.isoformat()
@@ -275,8 +286,10 @@ class CalendarMeetings:
             if busy and time.monotonic() - busy[0] < 15:
                 raise CalendarUnavailable()
         deadline = time.monotonic() + self.READ_SECONDS  # the sign-in's lock and the read share one bound
-        oauth, status = self._native(deadline)
+        oauth, status = self._native(time.monotonic() if background else deadline)
         if status.get("busy"):
+            if background:
+                raise CalendarPending()
             with self._lock:
                 self._cache[busy_key] = (time.monotonic(), None)
             raise CalendarUnavailable()
@@ -294,6 +307,34 @@ class CalendarMeetings:
                 raise CalendarUnavailable()
             if cached and cached[1] is not None and time.monotonic() - cached[0] < 120:
                 return list(cached[1])
+            reading = self._reading.get(key)
+            leader = reading is None
+            if leader:
+                reading = self._reading[key] = Future()
+
+        def refresh():
+            events = failure = None
+            try:
+                events = self._read_day(day, oauth, gws, deadline)
+            except Exception as error:
+                failure = error
+            with self._lock:
+                self._cache[key] = (time.monotonic(), events)
+                del self._reading[key]
+            if failure is not None:
+                reading.set_exception(failure)
+            else:
+                reading.set_result(events)
+
+        if background:
+            if leader:
+                threading.Thread(target=refresh, daemon=True).start()
+            raise CalendarPending()
+        if leader:
+            refresh()
+        return list(reading.result())
+
+    def _read_day(self, day, oauth, gws, deadline):
         start = datetime.combine(day, clock_time.min).astimezone()
         end = datetime.combine(day + timedelta(days=1), clock_time.min).astimezone()
         params = {
@@ -310,9 +351,9 @@ class CalendarMeetings:
             if oauth is not None:
                 payload = self._read_signed_in(oauth, params, deadline)
             else:
-                result = subprocess.run(
+                result = run_gws(
                     [gws, "calendar", "events", "list", "--params", json.dumps(params)],
-                    capture_output=True, text=True, timeout=self.READ_SECONDS, check=False,
+                    timeout=self.READ_SECONDS,
                 )
                 payload = json_payload(result.stdout) if result.returncode == 0 else None  # keyring line first
             if not isinstance(payload, dict):
@@ -363,9 +404,5 @@ class CalendarMeetings:
                     ] if isinstance(raw.get("attendees"), list) else [], organizer, mine),
                 })
         except (OSError, subprocess.TimeoutExpired, ValueError) as error:
-            with self._lock:
-                self._cache[key] = (time.monotonic(), None)
             raise CalendarUnavailable() from error
-        with self._lock:
-            self._cache[key] = (time.monotonic(), events)
-        return list(events)
+        return events

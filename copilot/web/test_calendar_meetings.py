@@ -37,7 +37,7 @@ class OAuthCalendarTests(unittest.TestCase):
     def test_connected_sign_in_reads_events_without_gws(self):
         oauth = FakeOAuth(answer={"items": [EVENT]})
         with mock.patch("calendar_meetings.shutil.which", return_value=None), \
-                mock.patch("calendar_meetings.subprocess.run") as run:
+                mock.patch("calendar_meetings.run_gws") as run:
             calendar = CalendarMeetings(oauth=lambda: oauth)
             events = calendar.for_day(date(2026, 11, 26))
         run.assert_not_called()
@@ -88,7 +88,7 @@ class OAuthCalendarTests(unittest.TestCase):
         calendar = CalendarMeetings(executable="/bin/gws", oauth=lambda: oauth)
         started = time.monotonic()
         with mock.patch.object(CalendarMeetings, "READ_SECONDS", 0.2), \
-                mock.patch("calendar_meetings.subprocess.run") as run:
+                mock.patch("calendar_meetings.run_gws") as run:
             with self.assertRaises(CalendarUnavailable):
                 calendar.for_day(date(2026, 11, 26))
             self.assertEqual(calendar.state(), "connected")
@@ -103,14 +103,14 @@ class OAuthCalendarTests(unittest.TestCase):
 
     def test_without_sign_in_gws_still_reads(self):
         done = subprocess.CompletedProcess([], 0, stdout=json.dumps({"items": [EVENT]}), stderr="")
-        with mock.patch("calendar_meetings.subprocess.run", return_value=done) as run:
+        with mock.patch("calendar_meetings.run_gws", return_value=done) as run:
             events = CalendarMeetings(executable="/bin/gws", oauth=lambda: None).for_day(date(2026, 11, 26))
         self.assertEqual(run.call_args[0][0][:4], ["/bin/gws", "calendar", "events", "list"])
         self.assertEqual(len(events), 1)
 
     def test_expired_sign_in_never_falls_back_to_another_account_in_gws(self):
         oauth = FakeOAuth(state="authorization_expired")
-        with mock.patch("calendar_meetings.subprocess.run") as run:
+        with mock.patch("calendar_meetings.run_gws") as run:
             calendar = CalendarMeetings(executable="/bin/gws", oauth=lambda: oauth)
             self.assertEqual(calendar.for_day(date(2026, 11, 26)), [])
             self.assertEqual(calendar.state(), "not_connected")  # Home offers to reconnect
@@ -266,7 +266,7 @@ class NamedProfileCalendarTests(unittest.TestCase):
     def test_reads_through_the_chosen_profile_never_the_default_gws(self):
         answer = "Using keyring backend: keyring\n" + json.dumps({"items": [EVENT]})
         done = subprocess.CompletedProcess([], 0, stdout=answer, stderr="")
-        with mock.patch("calendar_meetings.subprocess.run", return_value=done) as run:
+        with mock.patch("calendar_meetings.run_gws", return_value=done) as run:
             calendar = self.calendar()
             self.assertEqual(calendar.state(), "connected")
             self.assertEqual(len(calendar.for_day(date(2026, 11, 26))), 1)
@@ -275,7 +275,7 @@ class NamedProfileCalendarTests(unittest.TestCase):
 
     def test_missing_profile_wrapper_is_not_replaced_by_the_default_gws(self):
         self.wrapper.unlink()
-        with mock.patch("calendar_meetings.subprocess.run") as run:
+        with mock.patch("calendar_meetings.run_gws") as run:
             calendar = self.calendar()
             self.assertEqual(calendar.state(), "tool_missing")
             self.assertEqual(calendar.for_day(date(2026, 11, 26)), [])

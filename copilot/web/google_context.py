@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -19,6 +20,29 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 SOURCES = ("calendar", "gmail", "drive")
+
+
+def _kill_gws(process):
+    try:
+        if os.name == "nt":
+            process.kill()
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def run_gws(args, timeout):
+    # A profile wrapper can leave children holding the output pipes after it exits.
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          start_new_session=os.name != "nt") as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_gws(process)
+            raise
+        return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
 
 
 def json_payload(text: str) -> dict:
@@ -146,7 +170,7 @@ class GoogleContext:
                 # Started only by the user's Connect click, never at startup.
                 self._login = subprocess.Popen(
                     [self.executable, "auth", "login", "--full"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=os.name != "nt")
                 threading.Thread(target=self._finish_login, args=(self._login, self._generation), daemon=True).start()
         return {**status, "login_pending": True}
 
@@ -157,7 +181,7 @@ class GoogleContext:
                 if code == 0 and generation == self._generation:
                     self._set_connected(True)
         except subprocess.TimeoutExpired:
-            process.terminate()
+            _kill_gws(process)
 
     def disconnect(self) -> dict:
         with self._lock:
@@ -182,7 +206,7 @@ class GoogleContext:
         if params is not None:
             args += ["--params", json.dumps(params)]
         try:
-            result = subprocess.run(args, capture_output=True, text=True, timeout=4, check=False)
+            result = run_gws(args, timeout=4)
         except subprocess.TimeoutExpired:
             raise RuntimeError("timeout") from None
         except OSError:
