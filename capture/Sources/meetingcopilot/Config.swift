@@ -244,7 +244,7 @@ enum Config {
         /// Silence on *both* tracks for this long ends the session regardless
         /// of who holds the mic. The backstop that would have caught
         /// mygranola's overnight 15-hour run.
-        var silenceStop: TimeInterval = 10 * 60
+        var silenceStop: TimeInterval = 5 * 60
         /// Bundle-id prefixes that count as a call. Empty means any process.
         var callApps: [String] = MicActivityMonitor.defaultCallApps
         /// Extra bundle ids / process names to never count.

@@ -119,7 +119,7 @@ public sealed class AutoRecordSettings
     public int MinimumDurationSeconds { get; set; } = 45;
 
     [JsonPropertyName("silence_stop_minutes")]
-    public int SilenceStopMinutes { get; set; } = 10;
+    public int SilenceStopMinutes { get; set; } = 5;
 
     [JsonPropertyName("max_duration_minutes")]
     public int MaximumDurationMinutes { get; set; } = 300;
