@@ -111,6 +111,14 @@ class MeetingLibraryTests(unittest.TestCase):
         self.assertEqual(before, ["example", "second"])
         self.archive.rename_meeting("example", "Different label")
         self.assertEqual(self.archive.report_detail("example")["source_meeting_ids"], before)
+        # MEETONTRACK-287: calls from other days are not built to find the chunks of this one.
+        for day in range(1, 9):
+            self.archive.sync_transcript(dict(self.snapshot, meeting_id=f"day{day}",
+                                              recording_dir=str(self.root / f"recordings/day{day}"),
+                                              started_at=f"2026-10-0{day}T10:00:00Z", updated_at=f"2026-10-0{day}T10:12:00Z"))
+        with patch.object(self.archive, "detail", side_effect=self.archive.detail) as built:
+            self.assertEqual(self.archive.report_detail("example")["source_meeting_ids"], before)
+        self.assertFalse([call for call in built.call_args_list if call.args[0].startswith("day")])
 
     def test_overview_contains_source_grounded_points_and_only_unresolved_questions(self):
         detail = self.archive.detail("example")

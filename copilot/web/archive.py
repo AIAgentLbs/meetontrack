@@ -1133,7 +1133,15 @@ class MeetingArchive:
             return [target]
         candidates: list[dict] = []
         target_title = str(target.get("source_title", target.get("title")) or "").strip().casefold()
+        around = _date(str(target.get("started_at") or ""))
         for meeting_id in self._known_ids():
+            # Building every meeting to compare its start took 17 s per check on 146 calls and
+            # held reports back for most of an hour (MEETONTRACK-287).
+            # ponytail: chunks of one call start within a day of each other.
+            started = _date(str(_json(self.archive_root / _safe(meeting_id) / "meeting.json", {}).get("started_at") or ""))
+            if (around and started and around.tzinfo and started.tzinfo
+                    and abs((started - around).total_seconds()) > 86400):
+                continue
             detail = self.detail(meeting_id)
             if not detail or not detail.get("recording_dir") or detail.get("explicit_boundary"):
                 continue
