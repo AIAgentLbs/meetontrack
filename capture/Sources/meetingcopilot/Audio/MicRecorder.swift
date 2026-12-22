@@ -878,30 +878,37 @@ final class MicRecorder: @unchecked Sendable {
             }
         }
         guard frames > 0 else { return }
-        writeSilence(frames: frames, to: file)
+        do {
+            try Self.writeSilence(frames: frames, to: file)
+        } catch {
+            FileHandle.standardError.write(Data("mic gap write failed: \(error)\n".utf8))
+        }
     }
 
     /// Frames of silence a dead span of `gap` seconds is worth. Spans under
     /// 50 ms are left alone: buffer timing and the wall clock disagree by
     /// about that much anyway, and padding the disagreement would drift the
     /// track as surely as ignoring a real gap.
-    static func silenceFrames(gap: TimeInterval, sampleRate: Double) -> AVAudioFrameCount {
+    static func silenceFrames(gap: TimeInterval, sampleRate: Double) -> AVAudioFramePosition {
         guard gap > 0.05, sampleRate > 0 else { return 0 }
-        return AVAudioFrameCount(gap * sampleRate)
+        return AVAudioFramePosition(gap * sampleRate)
     }
 
-    private func writeSilence(frames: AVAudioFrameCount, to file: AVAudioFile) {
+    static func writeSilence(frames: AVAudioFramePosition, to file: AVAudioFile) throws {
+        guard frames > 0 else { return }
         let format = file.processingFormat
+        let chunk = min(frames, AVAudioFramePosition(format.sampleRate))
+        guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(chunk))
+        else { throw CocoaError(.fileWriteUnknown) }
+        buf.frameLength = buf.frameCapacity
+        for channel in UnsafeMutableAudioBufferListPointer(buf.mutableAudioBufferList) {
+            if let data = channel.mData { memset(data, 0, Int(channel.mDataByteSize)) }
+        }
         var remaining = frames
-        let chunk = AVAudioFrameCount(format.sampleRate)
         while remaining > 0 {
             let n = min(remaining, chunk)
-            guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: n) else { return }
-            buf.frameLength = n
-            if let data = buf.floatChannelData?[0] {
-                data.update(repeating: 0, count: Int(n))
-            }
-            try? file.write(from: buf)
+            buf.frameLength = AVAudioFrameCount(n)
+            try file.write(from: buf)
             remaining -= n
         }
     }

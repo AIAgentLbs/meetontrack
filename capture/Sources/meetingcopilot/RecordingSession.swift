@@ -68,6 +68,7 @@ final class RecordingSession {
     // silently going wrong, and the user should hear about it now, not after
     // the meeting (2026.07.28: a 19min call yielded a 1.7s mic track with no
     // visible symptom until the transcript came out one-sided).
+    private var stallWatchdog: Timer?
     private var watchdog: Timer?
     private var trackSize: [String: Int64] = [:]
     private var trackLastGrew: [String: Date] = [:]
@@ -168,6 +169,9 @@ final class RecordingSession {
             try? FileManager.default.removeItem(
                 at: dir.appendingPathComponent(Self.manifestFile))
             throw StartFailure.systemAudio(error)
+        }
+        stallWatchdog = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.system.checkStall() }
         }
         watchdog = Timer.scheduledTimer(
             withTimeInterval: Self.watchdogInterval, repeats: true
@@ -291,6 +295,8 @@ final class RecordingSession {
 
     /// Stop both tracks, write meta.json, and drop the in-progress manifest.
     func stop(reason: String = "manual") {
+        stallWatchdog?.invalidate()
+        stallWatchdog = nil
         watchdog?.invalidate()
         watchdog = nil
         stopped = true

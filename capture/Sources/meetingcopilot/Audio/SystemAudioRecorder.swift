@@ -67,7 +67,12 @@ final class SystemAudioRecorder {
     private var outputDevice: AudioObjectID?
     private var lastRecoveryAt: Date?
     private var recoveryAttempts = 0
-    private(set) var recoveryEvents: [[String: String]] = []
+    private var stall = CaptureRecoveryPolicy.Stall()
+    // Serialized with writes so the first resumed buffer can close the gap.
+    private var events: [[String: String]] = []
+    private var previousDelivery: Date?
+    private var pendingGap = false
+    var recoveryEvents: [[String: String]] { queue.sync { events } }
     private var converter: AVAudioConverter?
 
     // Thread-safe shared state: accessed from both the main thread and the
@@ -176,10 +181,7 @@ final class SystemAudioRecorder {
 
     /// Wall-clock time of the first captured buffer — the track's true start,
     /// used to offset-align the two tracks' transcript timestamps.
-    private(set) var firstBufferAt: Date? {
-        get { state.withLock { $0.firstBufferAt } }
-        set { state.withLock { $0.firstBufferAt = newValue } }
-    }
+    var firstBufferAt: Date? { state.withLock { $0.firstBufferAt } }
 
     /// Start capturing system audio as PCM in `url` (use a .caf extension —
     /// CAF needs no finalization pass, so a crash mid-meeting loses nothing
@@ -206,27 +208,32 @@ final class SystemAudioRecorder {
             throw error
         }
 
+        stall.startedAt = Date()
         isRecording = true
         outputDevice = AudioDevices.defaultOutput()
     }
 
-    /// File growth is not proof of capture: a dead tap can keep writing zeroes
-    /// or a faint floor. Rebuild on an output-route change, stalled callbacks,
-    /// or 20 s below `AudioLevel.audibleFloor` while a call process is still
-    /// playing — a fresh tap brought the call back at once every time. Preserve the
-    /// open file, installed live sink and clock; never truncate earlier audio.
+    /// The tap keeps delivering during mute. Only missing callbacks matter here.
+    func checkStall(now: Date = Date()) {
+        guard isRecording, stall.isDue(now: now, lastBufferAt: state.withLock({ $0.lastBufferAt })),
+              let outputFile = file else { return }
+        rebuild(outputFile, now: now, currentOutput: AudioDevices.defaultOutput(), widened: false)
+    }
+
+    /// Keep route and silence recovery on the slow watchdog. A stopped tap
+    /// belongs to checkStall, including while waiting for its first buffer.
     func checkHealth(now: Date = Date(), callHasOutput: Bool) {
         guard isRecording, let outputFile = file else { return }
-        let currentOutput = AudioDevices.defaultOutput()
         let signal = state.withLock { ($0.lastBufferAt, $0.lastAudibleAt, $0.muted) }
-        guard !signal.2 else { return }
+        guard !signal.2, let last = signal.0, !stall.isDue(now: now, lastBufferAt: last) else { return }
         if let recovered = lastRecoveryAt, let audible = signal.1, audible > recovered {
             recoveryAttempts = 0
         }
+        let currentOutput = AudioDevices.defaultOutput()
         let rateChanged = deliveredRate != nil && AudioDevices.nominalRate(of: aggregateID) != deliveredRate
         let routeChanged = currentOutput != outputDevice || rateChanged
-        guard Self.shouldRecover(
-            now: now, firstBufferAt: firstBufferAt, lastBufferAt: signal.0,
+        guard CaptureRecoveryPolicy.shouldRecover(
+            now: now, firstBufferAt: firstBufferAt,
             lastAudibleAt: signal.1, outputChanged: routeChanged,
             callHasOutput: callHasOutput, lastRecoveryAt: lastRecoveryAt,
             attempts: recoveryAttempts
@@ -240,10 +247,27 @@ final class SystemAudioRecorder {
             widened = true
         }
         recoveryAttempts += 1
-        lastRecoveryAt = now
+        rebuild(outputFile, now: now, currentOutput: currentOutput, widened: widened)
+    }
+
+    private func rebuild(_ outputFile: AVAudioFile, now: Date, currentOutput: AudioObjectID?, widened: Bool) {
         outputDevice = currentOutput
         if let procID { AudioDeviceStop(aggregateID, procID) }
         cleanup(preserveFile: true)
+        // The IOProc has stopped and cleanup drained all old writes.
+        lastRecoveryAt = Date()
+        let hadBuffers = state.withLock { s in
+            defer { s.lastBufferAt = nil }
+            return s.lastBufferAt != nil
+        }
+        defer { stall.rebuilt(at: Date(), hadBuffers: hadBuffers) }
+        queue.sync {
+            // Count one continuous gap only once, on the attempt that closes it.
+            events.append(["at": ISO8601DateFormatter().string(from: now),
+                           "status": widened ? "widened_to_all" : "restarted",
+                           "gap_seconds": "0"])
+            pendingGap = true
+        }
         do {
             let (description, objects) = Self.describe(scope)
             var newTap = AudioObjectID(kAudioObjectUnknown)
@@ -261,37 +285,19 @@ final class SystemAudioRecorder {
             // The converter is used on the work queue; swap it there, after the
             // old tap's last buffer was written.
             queue.sync { converter = newConverter }
-            // Account for the capture gap before resumed audio, not at EOF.
-            if let start = firstBufferAt {
-                let missing = Int64(Date().timeIntervalSince(start) * outputFile.processingFormat.sampleRate) - outputFile.length
-                if missing > 0, missing < Int64(outputFile.processingFormat.sampleRate * 120),
-                   let pad = AVAudioPCMBuffer(pcmFormat: outputFile.processingFormat, frameCapacity: AVAudioFrameCount(missing)) {
-                    pad.frameLength = AVAudioFrameCount(missing)
-                    if let silence = AudioLevel.silence(like: pad) { try outputFile.write(from: silence) }
-                }
-            }
             try installIOProc(format: format)
-            recoveryEvents.append(["at": ISO8601DateFormatter().string(from: now),
-                                   "status": widened ? "widened_to_all" : "restarted"])
             FileHandle.standardError.write(Data((widened
                 ? "system tap: the call app stayed silent through rebuilds — recording all system audio now\n"
                 : "system tap rebuilt after capture/route loss\n").utf8))
         } catch {
             cleanup(preserveFile: true)
-            recoveryEvents.append(["at": ISO8601DateFormatter().string(from: now), "status": "failed", "error": String(describing: error)])
+            queue.sync {
+                let index = events.count - 1
+                events[index]["status"] = "failed"
+                events[index]["error"] = String(describing: error)
+            }
             FileHandle.standardError.write(Data("system tap recovery failed: \(error)\n".utf8))
         }
-    }
-
-    static func shouldRecover(
-        now: Date, firstBufferAt: Date?, lastBufferAt: Date?, lastAudibleAt: Date?,
-        outputChanged: Bool, callHasOutput: Bool, lastRecoveryAt: Date?, attempts: Int
-    ) -> Bool {
-        CaptureRecoveryPolicy.shouldRecover(
-            now: now, firstBufferAt: firstBufferAt, lastBufferAt: lastBufferAt,
-            lastAudibleAt: lastAudibleAt, outputChanged: outputChanged,
-            callHasOutput: callHasOutput, lastRecoveryAt: lastRecoveryAt, attempts: attempts
-        )
     }
 
     /// Stop capturing and finalize the file. Idempotent.
@@ -301,7 +307,7 @@ final class SystemAudioRecorder {
         if let procID, aggregateID != kAudioObjectUnknown {
             AudioDeviceStop(aggregateID, procID)
         }
-        cleanup()
+        cleanup(endingAt: Date())
         liveAudio.install(nil)
     }
 
@@ -448,6 +454,7 @@ final class SystemAudioRecorder {
         let status = AudioHardwareCreateAggregateDevice(desc as CFDictionary, &newAggregateID)
         guard status == noErr else { throw RecorderError.aggregateCreationFailed(status) }
         aggregateID = newAggregateID
+        stall.outputClock = desc[kAudioAggregateDeviceMainSubDeviceKey] != nil
     }
 
     private func makeFile(url: URL, format: AVAudioFormat) throws -> AVAudioFile {
@@ -476,11 +483,14 @@ final class SystemAudioRecorder {
         var status = AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, nil) {
             [weak self] _, inInputData, _, _, _ in
             guard let buffer = Self.copyTapStream(inInputData, format: format) else { return }
-            let muted = state.withLock { $0.muted }
+            let delivered = Date()
+            let muted = state.withLock { s in
+                s.lastBufferAt = delivered
+                return s.muted
+            }
             queue.async {
                 guard let self, let file = self.file else { return }
-                if self.firstBufferAt == nil { self.firstBufferAt = Date() }
-                self.writeTracked(buffer, muted: muted, to: file)
+                self.writeTracked(buffer, delivered: delivered, muted: muted, to: file)
             }
         }
         guard status == noErr, let procID else { throw RecorderError.ioProcCreationFailed(status) }
@@ -489,21 +499,44 @@ final class SystemAudioRecorder {
         guard status == noErr else { throw RecorderError.deviceStartFailed(status) }
     }
 
+    // Include sleep and startup even if delivery resumes before a tick. Check
+    // file length only across discontinuities so jitter cannot accumulate pads.
+    private func padGap(until end: Date, carried: TimeInterval = 0, to file: AVAudioFile) {
+        let gap = end.timeIntervalSince(previousDelivery ?? end) - carried
+        if pendingGap {
+            pendingGap = false
+            events[events.count - 1]["gap_seconds"] = String(max(0, gap))
+        }
+        guard gap > 0.05, let start = firstBufferAt else { return }
+        let rate = file.processingFormat.sampleRate
+        let missing = end.timeIntervalSince(start) - Double(file.length) / rate
+        let frames = MicRecorder.silenceFrames(gap: missing, sampleRate: rate)
+        do {
+            try MicRecorder.writeSilence(frames: frames, to: file)
+        } catch {
+            FileHandle.standardError.write(Data("system gap write failed: \(error)\n".utf8))
+        }
+    }
+
     /// Write one tapped buffer, tracking its level on the way through and
     /// substituting silence while paused.
-    private func writeTracked(_ buffer: AVAudioPCMBuffer, muted: Bool, to file: AVAudioFile) {
+    private func writeTracked(_ buffer: AVAudioPCMBuffer, delivered: Date, muted: Bool, to file: AVAudioFile) {
         let peak = AudioLevel.peak(of: buffer)
         state.withLock { s in
             s.bufferCount += 1
-            s.lastBufferAt = Date()
+            if s.firstBufferAt == nil { s.firstBufferAt = delivered }
             if let peak {
-                if peak >= AudioLevel.audibleFloor { s.lastAudibleAt = Date() }
+                if peak >= AudioLevel.audibleFloor { s.lastAudibleAt = delivered }
                 s.highestPeak = max(s.highestPeak, peak)
-                if peak >= AudioLevel.speechThreshold { s.lastSoundAt = Date() }
+                if peak >= AudioLevel.speechThreshold { s.lastSoundAt = delivered }
             } else {
                 s.levelMeasurable = false
             }
         }
+
+        let carried = Double(buffer.frameLength) / buffer.format.sampleRate
+        padGap(until: delivered, carried: carried, to: file)
+        previousDelivery = delivered
 
         var outgoing = buffer
         if muted {
@@ -560,7 +593,7 @@ final class SystemAudioRecorder {
         return copy
     }
 
-    private func cleanup(preserveFile: Bool = false) {
+    private func cleanup(preserveFile: Bool = false, endingAt: Date? = nil) {
         if let procID, aggregateID != kAudioObjectUnknown {
             AudioDeviceDestroyIOProcID(aggregateID, procID)
         }
@@ -577,6 +610,7 @@ final class SystemAudioRecorder {
         // The work queue may still hold buffers of this tap: let them land
         // before the converter or file they use goes away.
         queue.sync {
+            if let endingAt, let file { padGap(until: endingAt, to: file) }
             if !preserveFile { converter = nil; file = nil }
         }
     }
