@@ -64,6 +64,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     assert.deepEqual(saved, [{interface_language: 'en'}]);
     assert.equal(await page.getByRole('combobox', {name: 'Your name', exact: true}).inputValue(), 'Ваня', 'the name stays when the language changes');
     await page.waitForFunction(() => document.querySelector('#ai-settings-heading')?.textContent === 'AI model and speech recognition');
+    // Cloud is not open yet: nothing in Settings until this computer is connected (MEETONTRACK-272).
+    assert.equal(await page.locator('#cloud-settings').isVisible(), false);
+    preferences = {...preferences, cloud_account: {email: 'ivan@example.test', url: 'https://cloud.example.test'}};
+    await page.locator('#cloud-settings').waitFor({state: 'visible'});
     await page.locator('#settings-close').click();
 
     // After shows its own view; the old panes and their Show transcript are gone from it.

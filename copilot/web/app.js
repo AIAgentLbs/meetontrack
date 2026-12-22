@@ -4385,6 +4385,8 @@ cloudSync?.addEventListener("change", () => void savePreference({ cloud_sync: cl
 function applyPreferences(preferences) {
   if (cloudSync) {
     const account = preferences.cloud_account;
+    // The service is not open yet: shown once connected, or by opening the page with #cloud (MEETONTRACK-272).
+    document.querySelector("#cloud-settings").hidden = !account && location.hash !== "#cloud";
     document.querySelector("#cloud-account").textContent = account ? `${account.email} · ${account.url}` : "";
     if (!cloudUrl.value && document.activeElement !== cloudUrl) cloudUrl.value = account?.url || "";
     cloudSync.disabled = !account;
