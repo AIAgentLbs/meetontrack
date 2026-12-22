@@ -15,17 +15,18 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
 2026-10-21: public 0.1.12 Mac/Windows pre-releases (one AI choice, Mac speech choice):
 [0.1.12 distribution acceptance](releases/2026-10-21-0.1.12-distribution.md).
 
-- [ ] [MEETONTRACK-279](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-279/) (urgent, merged 2026-12-22, waits for 0.1.51): the live window lost the server during a call because abandoned `/api/state` polls piled up.
+- [ ] [MEETONTRACK-279](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-279/) (urgent, released in 0.1.51, Review): the live window lost the server during a call because abandoned `/api/state` polls piled up.
   Accepted when the window works on a real call with the owner's usual Chrome tabs open. Same call: 3 screenshots instead of 130-330, and screenshot times still to be checked against the audio track.
-- [x] MEETONTRACK-280 (merged 2026-12-22, ready to deploy in 0.1.51): a stopped system-audio tap is rebuilt in about
+- [x] MEETONTRACK-280 (released in 0.1.51, Review): a stopped system-audio tap is rebuilt in about
   3 s, not about 20 s, and every gap is padded so later speech and screenshots keep their time. Live check on a call open.
-- [x] MEETONTRACK-282 (merged 2026-12-22, ready to deploy in 0.1.51): an automatic recording ends after 5 minutes without
+- [x] MEETONTRACK-282 (released in 0.1.51, Review): an automatic recording ends after 5 minutes without
   call sound (was 10); on Mac twice that while the browser holds the output open.
-- [x] MEETONTRACK-283 (merged 2026-12-22, ready to deploy in 0.1.51): a call that starts right after another gets its own
+- [x] MEETONTRACK-283 (released in 0.1.51, Review): a call that starts right after another gets its own
   recording. Windows has no calendar input, so it does not split a recording there.
-- [x] MEETONTRACK-284 (merged 2026-12-22, ready to deploy in 0.1.51): recordings made with a 96 kHz microphone are compressed.
-- [x] MEETONTRACK-287 (merged 2026-12-22, ready to deploy in 0.1.51): checking one report rebuilt every past call and
+- [x] MEETONTRACK-284 (released in 0.1.51, Review): recordings made with a 96 kHz microphone are compressed.
+- [x] MEETONTRACK-287 (released in 0.1.51, Review): checking one report rebuilt every past call and
   delayed the send; `_continuous_chain` now builds only calls within a day.
+- [ ] MEETONTRACK-288 (P2): Security baseline is red because of a Pillow advisory without a fix.
 - [ ] MEETONTRACK-281 (P1): few screenshots when the slides stay unchanged, partial files left behind.
 - [ ] MEETONTRACK-285 (P1): leftover screenshots on disk; speaker names taken from slide text.
 - [ ] MEETONTRACK-286 (P2): false English phrases on the microphone track of a Russian call.
