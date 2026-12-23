@@ -167,9 +167,13 @@ class AfterAPITests(unittest.TestCase):
                          [("email", "owner@example.org", "waiting"), ("telegram", "", "waiting"),
                           ("twenty", "", "waiting")])
         self.write_report(drive_status="not_configured", twenty_status="needs_choice",
-                          twenty_target={"object": "company", "id": "c-1", "name": "Example LLC"})
+                          twenty_target={"object": "company", "id": "c-1", "name": "Example LLC"},
+                          twenty_candidates=[{"object": "company", "id": "c-1", "name": "Example LLC"}])
         twenty = self.payload(settings)["send"]["channels"][2]
         self.assertEqual((twenty["to"], twenty["status"]), ("Example LLC", "needs_choice"))
+        # MEETONTRACK-291: nobody from the call is in the CRM, so the CRM row is left out.
+        self.write_report(drive_status="not_configured", twenty_status="needs_choice", twenty_candidates=[])
+        self.assertEqual([c["channel"] for c in self.payload(settings)["send"]["channels"]], ["email", "telegram"])
         self.assertEqual(self.payload({**SETTINGS, "telegram_target": "@synthetic_chat"})["send"]["channels"][1]["to"],
                          "@synthetic_chat")
 
