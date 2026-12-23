@@ -217,8 +217,8 @@ def after_payload(archive, meeting_id: str, settings: dict, now: float) -> dict 
     for name, field in CHANNELS:
         status = report.get(field)
         went = status in {"sent", "uploaded"}
-        if status == "skipped" or (status == "needs_choice" and not report.get("twenty_candidates")):
-            continue  # MEETONTRACK-291: no CRM record to choose from, so the CRM is simply not used for this call.
+        if status == "skipped":
+            continue  # MEETONTRACK-291: the person's "No CRM": this call needs no CRM record.
         # The sender's own rule: a channel turned on after the call began does not send it by itself.
         if not enabled(settings, name) or status == "not_configured" or not (
                 went or auto_send_allowed(settings, name, detail.get("started_at"))):

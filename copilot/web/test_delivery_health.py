@@ -123,12 +123,12 @@ class DeliveryHealthTests(unittest.TestCase):
         health = self.refresh(3 * 24 * 60 + 1)
         self.assertEqual(health["channels"]["gmail"]["issues"], [{"meeting_id": "test", "reason": "retry_expired"}])
 
-    def test_crm_choice_without_candidates_needs_nothing(self):
-        # MEETONTRACK-291: a webinar whose speaker is not in the CRM is not an action for the person.
+    def test_crm_choice_until_record_or_no_crm(self):
+        # MEETONTRACK-291: nothing found in the CRM still asks; the person's "No CRM" closes it.
         self.settings.update(twenty_enabled=True, twenty_url="https://crm.example.test", twenty_key_saved=True)
         self.report.update(twenty_status="needs_choice", twenty_candidates=[])
         self.save()
-        self.assertEqual(self.refresh()["channels"]["twenty"]["issues"], [])
+        self.assertEqual(self.refresh()["channels"]["twenty"]["issues"], [{"meeting_id": "test", "reason": "needs_choice"}])
         self.report["twenty_candidates"] = [{"object": "company", "id": "c-1", "name": "Example LLC"}]
         self.save()
         self.assertEqual(self.refresh(1)["channels"]["twenty"]["issues"], [{"meeting_id": "test", "reason": "needs_choice"}])

@@ -171,9 +171,9 @@ class AfterAPITests(unittest.TestCase):
                           twenty_candidates=[{"object": "company", "id": "c-1", "name": "Example LLC"}])
         twenty = self.payload(settings)["send"]["channels"][2]
         self.assertEqual((twenty["to"], twenty["status"]), ("Example LLC", "needs_choice"))
-        # MEETONTRACK-291: nobody from the call is in the CRM, so the CRM row is left out.
+        # MEETONTRACK-291: nobody from the call is in the CRM: the row still asks.
         self.write_report(drive_status="not_configured", twenty_status="needs_choice", twenty_candidates=[])
-        self.assertEqual([c["channel"] for c in self.payload(settings)["send"]["channels"]], ["email", "telegram"])
+        self.assertEqual(self.payload(settings)["send"]["channels"][2]["status"], "needs_choice")
         # "No CRM" on a meeting that had candidates: the row and the reminder go, the choice is dropped.
         self.write_report(drive_status="not_configured", twenty_status="needs_choice",
                           twenty_candidates=[{"object": "company", "id": "c-1", "name": "Example LLC"}])

@@ -72,6 +72,7 @@
     twentyWithheld:["lines with money or contract terms were not sent","строк с суммами или условиями договора не отправлено"],
     twentyChoose:["Choose a CRM record for this meeting","Выберите запись CRM для этой встречи"],
     twentySkip:["No CRM","Без CRM"],
+    twentyNotFound:["No CRM record found for this meeting. Choose one, or press No CRM if none is needed","В CRM не нашлось записи для этой встречи. Выберите запись или нажмите «Без CRM», если она не нужна"],
     twentySearch:["Find a company or deal","Найти компанию или сделку"], twentyNothing:["Nothing found","Ничего не найдено"],
     twentyMove:["Move to","Перевести в этап"], twentyMoved:["Stage changed","Этап изменен"],
     twentyRetry:["Add the note to the CRM again","Повторить отправку заметки в CRM"],
@@ -294,7 +295,8 @@
         line.textContent=`${text("twenty")}: ${text(report.twenty_error ? "twenty_"+report.twenty_error : "failed")}`;
       return box;
     }
-    line.textContent=text(report.twenty_error === "remembered_not_found" ? "twenty_remembered_not_found" : "twentyChoose");
+    line.textContent=text(report.twenty_error === "remembered_not_found" ? "twenty_remembered_not_found"
+      : (report.twenty_candidates || []).length ? "twentyChoose" : "twentyNotFound");
     const list=document.createElement("div"), search=document.createElement("input");
     search.type="search"; search.placeholder=text("twentySearch"); search.setAttribute("aria-label", text("twentySearch"));
     const show=candidates => list.replaceChildren(...(candidates.length ? candidates : []).map(candidate => {
