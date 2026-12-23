@@ -1,0 +1,9 @@
+# Accepted exceptions for the Security baseline check (.github/workflows/security.yml).
+
+# MEETONTRACK-288, accepted by the owner 2026-12-23: Pillow up to 13.0.0 (the latest) can crash on
+# ImageMath integer division. No fixed version exists and this repository never uses ImageMath.
+# Remove once Pillow ships a fix; the check goes red again on the date below.
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"
+ignoreUntil = 2027-03-23
+reason = "No fixed Pillow release; ImageMath is not used here"

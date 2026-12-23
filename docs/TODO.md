@@ -26,7 +26,7 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
 - [x] MEETONTRACK-284 (released in 0.1.51, Review): recordings made with a 96 kHz microphone are compressed.
 - [x] MEETONTRACK-287 (released in 0.1.51, Review): checking one report rebuilt every past call and
   delayed the send; `_continuous_chain` now builds only calls within a day.
-- [ ] MEETONTRACK-288 (P2): Security baseline is red because of a Pillow advisory without a fix.
+- [x] MEETONTRACK-288 (P2, Review): the Pillow advisory without a fix is excepted in `osv-scanner.toml` until 2027-03-23; remove it once Pillow ships a fix.
 - [ ] MEETONTRACK-281 (P1): few screenshots when the slides stay unchanged, partial files left behind.
 - [ ] MEETONTRACK-285 (P1): leftover screenshots on disk; speaker names taken from slide text.
 - [ ] MEETONTRACK-286 (P2): false English phrases on the microphone track of a Russian call.
