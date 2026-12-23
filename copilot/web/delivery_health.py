@@ -153,7 +153,7 @@ class DeliveryHealth:
                     state, reason = "sent", "sent"
                     if channel == "drive" and links_missing:
                         state, reason = "failed", "links_missing"
-                elif raw == "needs_choice" and not report.get("twenty_candidates"):
+                elif raw == "skipped" or (raw == "needs_choice" and not report.get("twenty_candidates")):
                     continue  # MEETONTRACK-291: nobody from the call is in the CRM (a webinar): nothing to choose.
                 elif raw == "needs_choice":
                     state, reason = "action_required", "needs_choice"

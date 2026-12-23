@@ -2737,6 +2737,8 @@ def twenty_action(meeting_id: str, payload: dict) -> dict:
                                    for kind in ("opportunity", "company")
                                    for record in client.search(kind, str(payload.get("query") or ""))
                                    if isinstance(record.get("id"), str)]}
+        if action == "skip":
+            return {"report": ARCHIVE.skip_twenty(meeting_id)}
         report = (ARCHIVE.report_detail(meeting_id) or {}).get("report") or {}
         target = report.get("twenty_target") or {}
         if action == "choose":

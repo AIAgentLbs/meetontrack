@@ -132,6 +132,9 @@ class DeliveryHealthTests(unittest.TestCase):
         self.report["twenty_candidates"] = [{"object": "company", "id": "c-1", "name": "Example LLC"}]
         self.save()
         self.assertEqual(self.refresh(1)["channels"]["twenty"]["issues"], [{"meeting_id": "test", "reason": "needs_choice"}])
+        self.report["twenty_status"] = "skipped"  # the person's "No CRM"
+        self.save()
+        self.assertEqual(self.refresh(2)["channels"]["twenty"]["issues"], [])
 
     def test_failures_no_retry_can_fix_stay_actionable(self):
         self.report.update(mail_status="failed", mail_error={"provider": "gws", "reason": "authorization_expired"})

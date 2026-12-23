@@ -1688,7 +1688,7 @@ class MeetingArchive:
         wants_telegram = delivery_enabled(settings, "telegram") and meta.get("telegram_status") != "unknown"
         # A record the person must choose is not retried on its own (MEETONTRACK-146).
         wants_twenty = (delivery_enabled(settings, "twenty")
-                        and meta.get("twenty_status") not in {"sent", "unknown", "needs_choice"})
+                        and meta.get("twenty_status") not in {"sent", "unknown", "needs_choice", "skipped"})
         pending = (
             (wants_drive and meta.get("drive_status") != "uploaded")
             or (wants_drive and settings.get("drive_folder_id") and not drive_links_ready(meta))
@@ -2722,7 +2722,7 @@ class MeetingArchive:
             if telegram_status == "sent":
                 telegram_to = telegram_target
         twenty = {key: previous[key] for key in TWENTY_OUTCOME if key in previous}
-        if (allowed("twenty") and twenty.get("twenty_status") not in {"sent", "unknown"}
+        if (allowed("twenty") and twenty.get("twenty_status") not in {"sent", "unknown", "skipped"}
                 and (manual or twenty.get("twenty_status") != "needs_choice")):
             twenty = {key: twenty[key] for key in ("twenty_choice",) if key in twenty}
             twenty.update(self._deliver_twenty(detail, settings, twenty.get("twenty_choice"),
@@ -2766,6 +2766,22 @@ class MeetingArchive:
         twenty_crm.Memory(self.config_root / "twenty-records.json").remember(
             twenty_crm.memory_keys([str(a) for a in detail.get("remote_attendees") or []],
                                    str(detail.get("source_title") or detail.get("title") or "")), choice)
+
+    def skip_twenty(self, meeting_id: str) -> dict:
+        """The person's "No CRM" for this meeting (MEETONTRACK-291): no note, no reminder, no retry."""
+        identity = _safe(str(meeting_id))
+        with self.report_gate(self.report_identity(identity)), self.lock:
+            path = self.reports_root / identity / "report.json"
+            report = _json(path, {})
+            if not report:
+                raise ValueError("report_not_ready")
+            if report.get("twenty_status") in {"sent", "unknown"}:
+                raise ValueError("twenty_already_sent")
+            report["twenty_status"] = "skipped"
+            report.pop("twenty_candidates", None)
+            report.pop("twenty_choice", None)
+            _atomic_json(path, report)
+        return {"twenty_status": "skipped"}
 
     def _call_context(self, detail: dict) -> tuple[list[dict], str]:
         """The call's calendar events (and the internal notes beside it) and the text of those and its memo."""

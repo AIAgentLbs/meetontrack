@@ -71,6 +71,7 @@
     twenty:["Twenty CRM","Twenty CRM"], twentySent:["Note added to","Заметка добавлена в"],
     twentyWithheld:["lines with money or contract terms were not sent","строк с суммами или условиями договора не отправлено"],
     twentyChoose:["Choose a CRM record for this meeting","Выберите запись CRM для этой встречи"],
+    twentySkip:["No CRM","Без CRM"],
     twentySearch:["Find a company or deal","Найти компанию или сделку"], twentyNothing:["Nothing found","Ничего не найдено"],
     twentyMove:["Move to","Перевести в этап"], twentyMoved:["Stage changed","Этап изменен"],
     twentyRetry:["Add the note to the CRM again","Повторить отправку заметки в CRM"],
@@ -287,6 +288,7 @@
       }).catch(() => {});
       return box;
     }
+    if(report.twenty_status === "skipped") {line.textContent=text("twentySkip"); return box;}
     if(report.twenty_status !== "needs_choice") {
       if(report.twenty_status && !["pending","waiting_for_end"].includes(report.twenty_status))
         line.textContent=`${text("twenty")}: ${text(report.twenty_error ? "twenty_"+report.twenty_error : "failed")}`;
@@ -318,7 +320,14 @@
       try { const found=(await call({action:"search", query:search.value})).candidates; show(found); if(!found.length) list.textContent=text("twentyNothing"); }
       catch(error) {list.textContent=text(error.message);}
     }, 300);});
-    box.append(search, list);
+    // MEETONTRACK-291: the person can say this meeting has no place in the CRM; the reminder goes away.
+    const skip=document.createElement("button"); skip.type="button"; skip.className="quiet-button"; skip.textContent=text("twentySkip");
+    skip.addEventListener("click", () => void run(skip, async () => {
+      meeting.report={...meeting.report, ...(await call({action:"skip"})).report};
+      box.replaceWith(twentyControls(meeting, root));
+      root.dispatchEvent(new CustomEvent("delivery-complete", {bubbles:true, detail:meeting}));
+    }));
+    box.append(search, list, skip);
     return box;
   }
   window.deliveryControls = meeting => {
