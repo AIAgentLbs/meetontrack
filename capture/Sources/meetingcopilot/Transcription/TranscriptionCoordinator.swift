@@ -69,7 +69,7 @@ actor TranscriptionCoordinator {
     /// on_stop hook still fires — it just gets an untranscribed folder.
     func enqueue(_ sessionDir: URL) {
         guard Config.transcriptionEnabled() else {
-            Task {
+            Task(priority: .background) {
                 do { try await archiveRecordingOnly(sessionDir) }
                 catch { log(sessionDir, "recording-only archive deferred: \(error)") }
             }
@@ -137,7 +137,10 @@ actor TranscriptionCoordinator {
         guard !draining, !queue.isEmpty else { return }
         draining = true
         lastFailure = nil
-        Task { await drain() }
+        // Background, not inherited: the caller is often the UI, and awaiting
+        // the utility work below from a User Initiated task escalates it, so
+        // post-call echo removal held a core at UI priority (MEETONTRACK-290).
+        Task(priority: .background) { await drain() }
     }
 
     private func drain() async {
