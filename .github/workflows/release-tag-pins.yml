@@ -1,0 +1,32 @@
+# A release tag must sit on the commit whose installer pins that release, or the in-app Install
+# refuses it (MEETONTRACK-289: v0.1.51 was tagged on the source commit, before the pins).
+name: release-tag-pins
+on:
+  push:
+    tags: ['v*', 'windows-v*']
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  pins:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.ref_name }}
+      - name: Tagged installer pins this tag
+        env:
+          TAG: ${{ github.event.release.tag_name || github.ref_name }}
+        run: |
+          python3 - <<'EOF'
+          import os, sys, pathlib
+          sys.path.insert(0, "copilot/web")
+          from release_updates import INSTALLERS, pins_release
+          tag = os.environ["TAG"]
+          platform, version = ("windows", tag[len("windows-v"):]) if tag.startswith("windows-v") else ("macos", tag[1:])
+          script = pathlib.Path(INSTALLERS[platform]).read_bytes()
+          if not pins_release(script, version, platform):
+              sys.exit(f"{tag} does not pin itself: tag the commit with the pins, then move the tag")
+          print(f"{tag}: installer pins this release")
+          EOF
