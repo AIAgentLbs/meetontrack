@@ -2840,9 +2840,15 @@ class MeetingArchive:
             if not gate.acquire(blocking=False):
                 continue
             try:
-                detail = self.report_detail(identity)
+                detail = self.report_detail(identity) or {}
+                started = _date(detail.get("started_at"))
+                old = not started or (now - started).days > days
                 if not detail or not self._ready_for_delivery(detail):
-                    continue
+                    # An old call that never becomes deliverable was rebuilt every minute, forever: 29 such
+                    # reports held a core 10-20 s of each minute with no call at all (MEETONTRACK-290).
+                    if not (outcome and old):
+                        continue
+                    rematch = False
                 changes: dict = {}
                 if rematch:
                     pdf = self.report_path(identity, "meeting-report.pdf")
@@ -2850,8 +2856,7 @@ class MeetingArchive:
                                             channels={"twenty"}, manual=True)
                     changes.update({key: value for key, value in delivery.items() if key.startswith("twenty_")},
                                    twenty_rematch=TWENTY_REMATCH)
-                started = _date(detail.get("started_at"))
-                if outcome and (not started or (now - started).days > days):
+                if outcome and old:
                     changes["kb_status"] = "too_old"  # a call from before this feature: not written back now
                 elif outcome:
                     _, text = self._call_context(detail)

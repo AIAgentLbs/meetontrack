@@ -115,6 +115,22 @@ class CallOutcomeTests(unittest.TestCase):
             self.assertEqual(archive.sync_call_outcomes(self.roots), 1)
         self.assertEqual(json.loads((folder / "report.json").read_text())["kb_status"], "pushed")
 
+    def test_old_call_that_never_delivers_is_settled_once(self):
+        """MEETONTRACK-290: it was rebuilt every minute, forever, holding a core with no call at all."""
+        archive = MeetingArchive(self.base / "recordings", self.base / "archive", self.base / "reports", self.base / "config")
+        old = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
+        for name, detail in (("m-old", {"meeting_id": "m-old", "started_at": old}), ("m-gone", None)):
+            (self.base / "reports" / name).mkdir(parents=True)
+            (self.base / "reports" / name / "report.json").write_text(json.dumps({"mail_status": "sent"}))
+        details = {"m-old": {"meeting_id": "m-old", "started_at": old}, "m-gone": None}
+        with patch.object(archive, "report_detail", side_effect=details.get) as built, \
+                patch.object(archive, "_ready_for_delivery", return_value=False):
+            self.assertEqual(archive.sync_call_outcomes(self.roots), 2)
+            self.assertEqual(archive.sync_call_outcomes(self.roots), 0)
+        self.assertEqual(built.call_count, 2, "each built once, not every pass")
+        for name in details:
+            self.assertEqual(json.loads((self.base / "reports" / name / "report.json").read_text())["kb_status"], "too_old")
+
 
 if __name__ == "__main__":
     unittest.main()
