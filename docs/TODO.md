@@ -27,7 +27,7 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
 - [x] MEETONTRACK-287 (released in 0.1.51, Review): checking one report rebuilt every past call and
   delayed the send; `_continuous_chain` now builds only calls within a day.
 - [x] MEETONTRACK-288 (P2, Review): the Pillow advisory without a fix is excepted in `osv-scanner.toml` until 2027-03-23; remove it once Pillow ships a fix.
-- [ ] MEETONTRACK-289 (P0): in-app Install fails for 0.1.50/0.1.51; the release tag sits on the source commit and its install.sh pins the previous version. Move tags to the pin commit; release gate must check the tagged installer.
+- [ ] MEETONTRACK-289 (P0, Ready to deploy): in-app Install failed for 0.1.50/0.1.51 because the tag sat before its pins. v0.1.51 tags moved; CI workflow release-tag-pins fails any tag whose installer does not pin it. Review after the 0.1.52 tag run.
 - [ ] MEETONTRACK-291 (P1): "Без CRM" closes the CRM reminder; nothing found in the CRM still alerts. Merged, next release.
 - [ ] MEETONTRACK-281 (P1): few screenshots when the slides stay unchanged, partial files left behind.
 - [ ] MEETONTRACK-285 (P1): leftover screenshots on disk; speaker names taken from slide text.
