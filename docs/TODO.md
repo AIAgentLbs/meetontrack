@@ -20,7 +20,6 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
 - [x] MEETONTRACK-280 (released in 0.1.51, Review): a stopped system-audio tap is rebuilt in about
   3 s, not about 20 s, and every gap is padded so later speech and screenshots keep their time. Live check on a call open.
 - [ ] MEETONTRACK-282 (released in 0.1.52, in Review): the silence stop is set in seconds, "Stop when there is no sound, sec", 300 by default.
-  call sound (was 10); on Mac twice that while the browser holds the output open.
 - [x] MEETONTRACK-283 (released in 0.1.51, Review): a call that starts right after another gets its own
   recording. Windows has no calendar input, so it does not split a recording there.
 - [x] MEETONTRACK-284 (released in 0.1.51, Review): recordings made with a 96 kHz microphone are compressed.
