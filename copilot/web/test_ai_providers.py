@@ -366,6 +366,7 @@ class AntigravityTests(unittest.TestCase):
             self.assertEqual(states.pop(purpose), "unavailable" if ai_providers.WINDOWS else "ready", purpose)
         self.assertEqual(set(states.values()), {"ready"})
 
+    @unittest.skipUnless(ai_providers.MACOS or ai_providers.WINDOWS, "agy sign-in opens a window only on macOS and Windows")
     def test_without_a_saved_sign_in_it_asks_for_one_without_running_agy(self):
         with self.signed_in(False) as (tmp, env):
             binary = fake_cli(tmp, "agy", "raise SystemExit('agy must not run')")
