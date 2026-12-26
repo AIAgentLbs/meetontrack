@@ -74,6 +74,26 @@ def _quote(value: str) -> str:
     return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+# MEETONTRACK-294: try a common spelling in the other script alongside the original.
+_LATIN = dict(zip("абвгдеёжзийклмнопрстуфхцчшщыэюя",
+                  "a b v g d e yo zh z i y k l m n o p r s t u f kh ts ch sh shch y e yu ya".split()))
+_CYRILLIC = {latin: letter for letter, latin in _LATIN.items()} | {"e": "е", "h": "х"}
+_LATIN_PART = re.compile("|".join(sorted(_CYRILLIC, key=len, reverse=True)))
+
+
+def _person_word(word: str) -> str:
+    word = word.casefold()
+    if re.fullmatch("[а-яё-]+", word):
+        other = word.translate(str.maketrans(_LATIN | {"ь": "", "ъ": ""}))
+    elif re.fullmatch("[a-z-]+", word):
+        other = _LATIN_PART.sub(lambda m: _CYRILLIC[m[0]], word)
+    else:
+        other = word
+    variants = [word, other] if other and other != word else [word]
+    return "or(" + ",".join(f"{field}[ilike]:{_quote('%' + value + '%')}"
+                            for value in variants for field in (PERSON_FIRST, PERSON_LAST)) + ")"
+
+
 def records(payload: object) -> list[dict]:
     """Twenty answers {data:{people:[...]}}, {data:{createNote:{...}}} or {data:{...}}."""
     data = payload.get("data") if isinstance(payload, dict) else None
@@ -163,7 +183,12 @@ class TwentyClient:
 
     def search(self, kind: str, text: str) -> list[dict]:
         text = text.replace("%", "").strip()[:80]
-        return self._list(PLURAL[kind], f"name[ilike]:{_quote('%' + text + '%')}", 5) if len(text) >= 2 else []
+        if len(text) < 2:
+            return []
+        if kind == "person":
+            words = [_person_word(word) for word in text.split()]
+            return self._list("people", words[0] if len(words) == 1 else "and(" + ",".join(words) + ")", 5)
+        return self._list(PLURAL[kind], f"name[ilike]:{_quote('%' + text + '%')}", 5)
 
     def recent_notes(self, kind: str, identity: str, limit: int = 5) -> list[dict]:
         targets = self._list("noteTargets", f"{TARGET_FIELD[kind]}[eq]:{_quote(identity)}", limit,

@@ -73,7 +73,7 @@
     twentyChoose:["Choose a CRM record for this meeting","Выберите запись CRM для этой встречи"],
     twentySkip:["No CRM","Без CRM"],
     twentyNotFound:["No CRM record found for this meeting. Choose one, or press No CRM if none is needed","В CRM не нашлось записи для этой встречи. Выберите запись или нажмите «Без CRM», если она не нужна"],
-    twentySearch:["Find a company or deal","Найти компанию или сделку"], twentyNothing:["Nothing found","Ничего не найдено"],
+    twentySearch:["Find a company, deal or person","Найти компанию, сделку или человека"], twentyNothing:["Nothing found","Ничего не найдено"],
     twentyMove:["Move to","Перевести в этап"], twentyMoved:["Stage changed","Этап изменен"],
     twentyRetry:["Add the note to the CRM again","Повторить отправку заметки в CRM"],
     error:["Could not complete the operation. Check the connection and try again.","Не удалось выполнить действие. Проверьте подключение и повторите."],
@@ -329,7 +329,7 @@
       box.replaceWith(twentyControls(meeting, root));
       root.dispatchEvent(new CustomEvent("delivery-complete", {bubbles:true, detail:meeting}));
     }));
-    box.append(search, list, skip);
+    box.append(search, skip, list);
     return box;
   }
   window.deliveryControls = meeting => {

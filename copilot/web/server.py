@@ -2734,7 +2734,7 @@ def twenty_action(meeting_id: str, payload: dict) -> dict:
     try:
         if action == "search":
             return {"candidates": [{"object": kind, "id": record["id"], "name": twenty_crm._name(record)}
-                                   for kind in ("opportunity", "company")
+                                   for kind in ("opportunity", "company", "person")
                                    for record in client.search(kind, str(payload.get("query") or ""))
                                    if isinstance(record.get("id"), str)]}
         if action == "skip":

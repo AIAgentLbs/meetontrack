@@ -32,6 +32,11 @@ class FakeCRM:
             if m == method and path.startswith(prefix):
                 raise TwentyError(error)
         flt = (query or {}).get("filter", "")
+        if path == "/people" and "[ilike]" in flt:
+            def matches(p, group):
+                return any(f'name.{field}[ilike]:"%{value.casefold()}%"' in group
+                           for field, value in p["name"].items())
+            return {"data": {"people": [p for p in self.people if all(matches(p, group) for group in flt.split("),or("))]}}
         if path == "/people":
             return {"data": {"people": [p for p in self.people if f'"{p["email"]}"' in flt
                                         or (f'"{p["name"]["firstName"]}"' in flt and f'"{p["name"]["lastName"]}"' in flt)]}}
@@ -93,6 +98,20 @@ class TwentyClientTests(unittest.TestCase):
         client = TwentyClient("https://crm.example.com/", KEY)
         client._request = fake
         return client
+
+    def test_person_search_by_last_name_and_by_both_words(self):
+        ann = person("p-1", "ann@example.com")
+        other = person("p-2", "bob@example.com", first="Bob")
+        client = self.client(FakeCRM([ann, other]))
+        self.assertEqual(client.search("person", "Lee"), [ann, other])
+        self.assertEqual(client.search("person", "Lee Ann"), [ann])
+
+    def test_person_search_across_scripts(self):
+        ru = person("p-1", "one@example.com", first="Иван", last="Казаков")
+        en = person("p-2", "two@example.com", first="Ivan", last="Kazakov")
+        client = self.client(FakeCRM([ru, en]))
+        for query in ("kazakov", "Казаков", "Ivan Kazakov"):
+            self.assertEqual(client.search("person", query), [ru, en])
 
     def test_url_and_hard_delete_are_refused(self):
         self.assertEqual(TwentyClient("https://crm.example.com/rest/", KEY).base, "https://crm.example.com/rest")
