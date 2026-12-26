@@ -3,6 +3,7 @@ import os
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -93,6 +94,74 @@ class MemoryLifecycleTests(unittest.TestCase):
                 idle()
                 self.assertNotIn(changed, archive._headers)
 
+    def test_idle_delivery_wait_uses_the_clock_and_fresh_recorder_files(self):
+        from archive import FINAL_RETRIES, FINAL_WAIT_ATTENTION_SECONDS
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
+            folder = root / "recordings" / "call"
+            folder.mkdir(parents=True)
+            now = datetime.now().astimezone()
+            path = root / "archive" / "one" / "meeting.json"
+            path.parent.mkdir()
+            snapshot = {"meeting": "Example", "status": "finished", "recording_dir": str(folder),
+                        "started_at": (now - timedelta(hours=1)).isoformat(), "updated_at": now.isoformat()}
+            path.write_text(json.dumps(snapshot))
+            (path.parent / FINAL_RETRIES).write_text('{"attempts": 10}')
+            with patch("archive.datetime", wraps=datetime) as clock:
+                clock.now.return_value = now
+                with patch.object(archive, "detail", wraps=archive.detail) as build:
+                    self.assertEqual(archive.delivery_health()["undelivered"], [])
+                    build.assert_not_called()
+                clock.now.return_value = now + timedelta(seconds=FINAL_WAIT_ATTENTION_SECONDS + 1)
+                expected = archive.detail("one")
+                cold = archive.delivery_health()
+                self.assertEqual(cold["undelivered"][0]["final_wait"], expected["final_wait"])
+                with patch.object(archive, "detail", wraps=archive.detail) as build:
+                    self.assertEqual(archive.delivery_health(), cold)
+                    build.assert_not_called()
+                (folder / "meta.json").write_text('{"transcription_failed":"No speech"}')
+                self.assertEqual(archive.delivery_health()["undelivered"], [])
+                (folder / "meta.json").unlink()
+                path.write_text(json.dumps(dict(snapshot, meeting="Changed title")))
+                self.assertEqual(archive.delivery_health()["undelivered"][0]["title"], "Changed title")
+                path.write_text(json.dumps(dict(snapshot, final_transcript="v1")))
+                self.assertEqual(archive.delivery_health()["undelivered"], [])
+
+    def test_state_reuses_zoom_labels_until_inputs_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
+            state = server.TranscriptState(root / "live.json")
+            state.meeting_id, state.status = "one", "finished"
+            state.segments = [{"source": "microphone", "text": "Hi", "timestamp": "2026-01-01T10:00:00Z"}]
+            frames = server.MeetingFrames(root / "frames.json")
+            frames.items = [{"id": "a", "meeting_id": "one", "speaker": "Guest Lee",
+                             "speaker_confidence": "zoom-floating-speaker", "participant_labels": ["Guest Lee"]}]
+            journal = server.MeetingJournal(root / "journal.json")
+            with patch.multiple(server, TRANSCRIPT=state, FRAMES=frames, ARCHIVE=archive, JOURNAL=journal,
+                                ANNOTATED_CACHE=server.AnnotationCache(), TRANSLATIONS=LiveTranslation()), \
+                    patch.object(server.COPILOT, "bind_meeting"), patch.object(server.PLANS, "calendar", None), \
+                    patch.object(server, "snap_zoom_speakers", wraps=server.snap_zoom_speakers) as snap, \
+                    patch.object(archive, "detail", wraps=archive.detail) as build:
+                cold = server.state_payload()
+                self.assertEqual(snap.call_count, 1)
+                self.assertEqual(server.state_payload(), cold)
+                build.assert_not_called()
+                self.assertEqual(snap.call_count, 1)
+                cold["frames"][0]["participant_labels"].clear()
+                journal.items.append({"meeting_id": "one", "category": "FACT", "text": "Note"})
+                frames.items.append(dict(frames.items[0], id="b", speaker="Guest Ray"))
+                changed = server.state_payload()
+                self.assertEqual(changed["journal"][0]["text"], "Note")
+                self.assertEqual(changed["frames"][0]["speaker"], "Guest Ray")
+                self.assertEqual(changed["frames"][1]["participant_labels"], ["Guest Lee"])
+                path = archive.archive_root / "one" / "meeting.json"
+                path.parent.mkdir(exist_ok=True)
+                path.write_text('{"speaker_names":{"self":"Alex Green"}}')
+                self.assertEqual(server.state_payload()["transcript"]["segments"][0]["speaker"], "Alex Green")
+                self.assertEqual(snap.call_count, 2)
+
     def test_idle_history_still_detects_recorder_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -131,6 +200,9 @@ class MemoryLifecycleTests(unittest.TestCase):
                 frames_path.write_text(json.dumps({"items": [{"meeting_id": "0", "id": "second"}]}))
                 self.assertEqual(archive.report_detail("0")["frames"][0]["id"], "second")
                 self.assertEqual(len(reads), 2)
+            with patch.object(archive, "detail", wraps=archive.detail) as build:
+                archive.after_detail("0")
+                build.assert_called_once_with("0")
 
     def test_repository_count_reuses_unchanged_file_and_detects_replacement(self):
         with tempfile.TemporaryDirectory() as directory:

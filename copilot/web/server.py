@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import Future, wait
+from copy import deepcopy
 from functools import lru_cache
 import difflib
 import hashlib
@@ -62,7 +63,7 @@ from journal_links import URL_RE, LINK_CATEGORIES, call_link, collapse_links
 from recording_health import default_guard, read_json
 from meet_participants import meet_active_speaker, meet_one_to_one_name, meet_participant_labels
 from teams_participants import teams_one_to_one_name, teams_participant_labels
-from zoom_participants import (ZOOM_OCR_SPEAKERS, is_zoom_meeting, snap_zoom_label, zoom_name,
+from zoom_participants import (ZOOM_OCR_SPEAKERS, is_zoom_meeting, snapped_labels, zoom_name,
                                zoom_participant_labels, zoom_segments)
 from first_run import AIReadiness
 from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, SignIns
@@ -1270,12 +1271,18 @@ def add_link(url: str, meeting_id: str, meeting: str, source: str) -> None:
     JOURNAL.add("SERVICE" if name else "URL", f"{name} — {url}" if name else url, meeting_id, meeting, source)
 
 
+@lru_cache(maxsize=512)
+def _mentions(text: str):
+    return tuple(extract_urls(text)), tuple((category, name) for category, name, pattern in ENTITY_MENTIONS
+                                            if pattern.search(text))
+
+
 def capture_mentions(text: str, meeting_id: str, meeting: str, source: str) -> None:
-    for url in extract_urls(text):
+    urls, entities = _mentions(text)
+    for url in urls:
         add_link(url, meeting_id, meeting, source)
-    for category, name, pattern in ENTITY_MENTIONS:
-        if pattern.search(text):
-            JOURNAL.add(category, name, meeting_id, meeting, source)
+    for category, name in entities:
+        JOURNAL.add(category, name, meeting_id, meeting, source)
 
 
 def format_timecode(seconds: int) -> str:
@@ -1527,27 +1534,24 @@ def snap_zoom_speakers(frames: list[dict]) -> list[dict]:
     border, mixed Cyrillic/Latin). Replace a garbled speaker with the one full
     label seen in the same meeting's other frames; never invent a name, and
     never merge two labels that were visible at the same time."""
-    seen: dict[str, list[tuple[int, set[str]]]] = {}
-    for index, frame in enumerate(frames):
+    rows = {}
+    speakers = {}
+    for frame in frames:
+        meeting = str(frame.get("meeting_id", ""))
         labels = {line.strip() for line in str(frame.get("visual_text", "")).splitlines()
                   if 2 <= len(line.strip()) <= 42}
-        if frame.get("speaker"):
-            labels.add(str(frame["speaker"]).strip())
-        seen.setdefault(str(frame.get("meeting_id", "")), []).append((index, labels))
-    # The answer depends only on (meeting, speaker): a frame's own labels contain its
-    # speaker, so they are always inside `together` and excluded anyway. Computing it
-    # once per pair instead of once per frame keeps the 2.5 s state poll fast
-    # (MEETONTRACK-160: 6.8k frames took ~5 s per call, ~30 s under server load).
-    snapped: dict[tuple[str, str], str] = {}
+        speaker = str(frame.get("speaker") or "").strip()
+        if speaker:
+            labels.add(speaker)
+            if frame.get("speaker_confidence") in ZOOM_OCR_SPEAKERS:
+                speakers.setdefault(meeting, set()).add(speaker)
+        rows.setdefault(meeting, []).append(frozenset(labels))
+    snapped = {meeting: dict(snapped_labels(frozenset(names), tuple(rows[meeting])))
+               for meeting, names in speakers.items()}
     for frame in frames:
         speaker = str(frame.get("speaker") or "").strip()
-        if not speaker or frame.get("speaker_confidence") not in ZOOM_OCR_SPEAKERS:
-            continue
-        key = (str(frame.get("meeting_id", "")), speaker)
-        if key not in snapped:
-            meeting = [labels for _, labels in seen.get(key[0], [])]
-            snapped[key] = snap_zoom_label(speaker, meeting)
-        frame["speaker"] = zoom_name(snapped[key] or speaker)
+        if speaker and frame.get("speaker_confidence") in ZOOM_OCR_SPEAKERS:
+            frame["speaker"] = zoom_name(snapped[str(frame.get("meeting_id", ""))][speaker])
     return frames
 
 
@@ -1577,6 +1581,7 @@ class MeetingFrames:
         self.last_success_at = ""
         self.last_error = ""
         self.last_discard_reason = ""
+        self._poll_cache = ((), [])
         self._archive_cache: tuple[tuple, list[dict]] = ((), [])
         try:
             payload = json.loads(index_path.read_text(encoding="utf-8"))
@@ -1635,25 +1640,31 @@ class MeetingFrames:
                 self._archive_cache = (key, snap_zoom_speakers([routed_event(item) for item in self.items]))
             return list(self._archive_cache[1])
 
-    def snapshot(self, meeting_id: str = "") -> list[dict]:
+    def _poll_frames(self, meeting_id: str | None) -> list[dict]:
+        """Route and snap the current call once per frame or boundary change."""
         self._reload()
         with self.lock:
-            items = [
-                {
-                    "id": item.get("id", ""),
-                    "captured_at": item.get("captured_at", ""),
-                    "speaker": item.get("speaker", ""),
-                    "speaker_confidence": item.get("speaker_confidence", ""),
-                    "participant_labels": item.get("participant_labels", []),
-                    "participant_platform": item.get("participant_platform", ""),
-                    "window_title": item.get("window_title", ""),
-                    "url": f"/api/frames/{item.get('id', '')}",
-                }
-                for item in snap_zoom_speakers([
-                    event for event in map(routed_event, self.items)
-                    if not meeting_id or event.get("meeting_id") == meeting_id
-                ])
-            ]
+            key = (meeting_id, id(self.items), len(self.items), self.index_mtime_ns, BOUNDARIES.revision)
+            if self._poll_cache[0] != key:
+                frames = [event for event in map(routed_event, self.items)
+                          if meeting_id is None or event.get("meeting_id") == meeting_id]
+                self._poll_cache = key, snap_zoom_speakers(frames)
+            return [dict(item) for item in self._poll_cache[1]]
+
+    def snapshot(self, meeting_id: str = "") -> list[dict]:
+        items = [
+            {
+                "id": item.get("id", ""),
+                "captured_at": item.get("captured_at", ""),
+                "speaker": item.get("speaker", ""),
+                "speaker_confidence": item.get("speaker_confidence", ""),
+                "participant_labels": list(item.get("participant_labels") or []),
+                "participant_platform": item.get("participant_platform", ""),
+                "window_title": item.get("window_title", ""),
+                "url": f"/api/frames/{item.get('id', '')}",
+            }
+            for item in self._poll_frames(meeting_id or None)
+        ]
         return list(reversed(items[-120:]))
 
     def status_snapshot(self) -> dict[str, str]:
@@ -1689,13 +1700,7 @@ class MeetingFrames:
         return "\n".join(unique)[-max_chars:]
 
     def ingest_artifacts(self, meeting_id: str, meeting: str) -> None:
-        self._reload()
-        with self.lock:
-            frames = [
-                dict(item) for item in map(routed_event, self.items)
-                if item.get("meeting_id") == meeting_id
-            ]
-        for frame in frames:
+        for frame in self._poll_frames(meeting_id):
             visual_text = str(frame.get("visual_text", ""))
             if visual_text:
                 capture_mentions(visual_text, meeting_id, meeting, "screen")
@@ -1923,15 +1928,9 @@ class MeetingFrames:
             self.capture_lock.release()
 
     def annotate(self, transcript: dict) -> dict:
-        self._reload()
         # Annotation must not mutate the raw, unchanged export held by TranscriptState.
         transcript = {**transcript, "segments": [dict(segment) for segment in transcript.get("segments", [])]}
-        with self.lock:
-            # Snapping is per meeting, so only this meeting's frames need it.
-            frames = snap_zoom_speakers([
-                event for event in map(routed_event, self.items)
-                if event.get("meeting_id") == transcript.get("meeting_id")
-            ])
+        frames = self._poll_frames(transcript.get("meeting_id", ""))
         segments = transcript.get("segments", [])
         meeting_frames = frames
         teams_name = teams_one_to_one_name(meeting_frames)
@@ -3223,6 +3222,7 @@ class AnnotationCache:
         self.lock = threading.Lock()
         self.key = None
         self.value = None
+        self.translated = None
         self.builds = 0
 
     def snapshot(self):
@@ -3235,14 +3235,18 @@ class AnnotationCache:
         except (OSError, ValueError):
             edits = None
         key = (id(TRANSCRIPT), id(FRAMES), id(ARCHIVE), id(TRANSLATIONS), raw.get("revision"),
-               meeting_id, raw.get("boundary_revision"), FRAMES.index_mtime_ns, TRANSLATIONS.revision, edits)
+               meeting_id, raw.get("boundary_revision"), FRAMES.index_mtime_ns, id(FRAMES.items), len(FRAMES.items),
+               edits)
         with self.lock:
             if key != self.key:
-                value = ARCHIVE.annotate_speakers(TRANSLATIONS.annotate(FRAMES.annotate(raw)))
-                self.key, self.value = key, value
+                self.value = ARCHIVE.annotate_speakers(FRAMES.annotate(raw))
+                self.key = key
+                self.translated = None
                 self.builds += 1
-            value = self.value
-            return {**value, "segments": [dict(segment) for segment in value.get("segments", [])],
+            # Translation backfill changes text metadata, never speaker attribution.
+            if self.translated is None or self.translated.get("translation_revision", 0) != TRANSLATIONS.revision:
+                self.translated = TRANSLATIONS.annotate(self.value)
+            return {**deepcopy(self.translated),
                     **{field: raw[field] for field in ("live", "latest_age_seconds", "refreshing", "error")}}
 
 

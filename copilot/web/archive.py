@@ -20,7 +20,7 @@ import threading
 import traceback
 import time
 from collections import Counter
-from functools import wraps
+from functools import lru_cache, wraps
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
@@ -257,11 +257,7 @@ class MeetingArchive:
         self.delivery_monitor = DeliveryHealth(
             reports_root, config_root / "delivery-health.json", self.delivery_retry_days, archive_root, self._meeting_header
         )
-        # ponytail: names cached for the process lifetime; a rename shows after restart.
-        self._delivery_labels: dict[str, dict] = {}
-        # A rename bumps the meeting's version, so a label read before it is never cached over the new title.
-        self._delivery_label_versions: dict[str, int] = {}
-        self._delivery_label_lock = threading.Lock()
+        self._cached_label = lru_cache(maxsize=256)(self._read_delivery_label)
         # Visual speaker names for a meeting that is no longer the live one.
         self.transcript_annotator = transcript_annotator or (lambda snapshot: snapshot)
         # A meeting whose lost live analysis is being rebuilt (MEETONTRACK-107) is
@@ -283,8 +279,24 @@ class MeetingArchive:
 
     @property
     def journal(self) -> list[dict]:
-        return [item for item in self._index_items("journal.json")
-                if register_question(item)]
+        values = getattr(self._index_state, "values", None)
+        if values is not None and "$journal" in values:
+            return values["$journal"]
+        items = [item for item in self._index_items("journal.json") if register_question(item)]
+        if values is not None:
+            values["$journal"] = items
+        return items
+
+    def _meeting_items(self, field: str, meeting_id: str) -> list[dict]:
+        """Group each index once per archive operation. A new poll reads the indexes again."""
+        values = self._index_state.values
+        key = "$by_id:" + field
+        if key not in values:
+            groups = {}
+            for item in getattr(self, field):
+                groups.setdefault(str(item.get("meeting_id")), []).append(item)
+            values[key] = groups
+        return values[key].get(meeting_id, [])
 
     def _index_items(self, filename: str) -> list[dict]:
         values = getattr(self._index_state, "values", None)
@@ -719,21 +731,26 @@ class MeetingArchive:
         roots = self.recording_locations.roots() if self.recording_locations else [self.recordings_root]
         paths = list(dict.fromkeys(path for root in roots for path in root.glob("*/meta.json")))
         for meta_path in sorted(paths, reverse=True):
-            meta = _json(meta_path, {})
-            if not isinstance(meta, dict):
-                continue
-            result.append({
-                "dir": str(meta_path.parent),
-                "folder": meta_path.parent.name,
-                "started_at": str(meta.get("started") or ""),
-                "ended_at": str(meta.get("ended") or ""),
-                "duration_seconds": int(meta.get("duration_seconds") or 0),
-                "app": str(meta.get("app") or ""),
-                "meta": meta,
-            })
+            if recording := self._recording(meta_path):
+                result.append(recording)
         if operation is not None:
             operation["$recordings"] = result
         return result
+
+    @staticmethod
+    def _recording(meta_path: Path) -> dict | None:
+        meta = _json(meta_path, None)
+        if not isinstance(meta, dict):
+            return None
+        return {
+            "dir": str(meta_path.parent),
+            "folder": meta_path.parent.name,
+            "started_at": str(meta.get("started") or ""),
+            "ended_at": str(meta.get("ended") or ""),
+            "duration_seconds": int(meta.get("duration_seconds") or 0),
+            "app": str(meta.get("app") or ""),
+            "meta": meta,
+        }
 
     @staticmethod
     def _item_time(item: dict) -> datetime | None:
@@ -773,7 +790,7 @@ class MeetingArchive:
     def _speaker_title(cls, snapshot: dict) -> str:
         names: list[str] = []
         ignored = {"я", "me", "собеседник", "собеседники", "speaker", "speakers"}
-        for segment in snapshot.get("segments", []):
+        for segment in snapshot.get("segments") or []:
             for candidate in str(segment.get("speaker") or "").split(" / "):
                 name = candidate.strip()
                 folded = name.casefold()
@@ -821,7 +838,8 @@ class MeetingArchive:
             if not cls._is_generic_title(candidate):
                 return candidate
         # Keep the original app title for chunk matching, source signatures and CRM memory.
-        return next((value for value in candidates if default_app(value)), "") or cls._speaker_title(snapshot)
+        return (next((value for value in candidates if default_app(value)), "")
+                or snapshot.get("speaker_title") or cls._speaker_title(snapshot))
 
     def display_title(self, snapshot: dict, frames: list[dict] | None = None) -> str:
         """Human meeting title for live UI; never expose a browser helper process."""
@@ -856,7 +874,13 @@ class MeetingArchive:
             if not isinstance(snapshot, dict):
                 return {}
             header = {key: str(snapshot.get(key) or "") for key in
-                      ("started_at", "ended_at", "updated_at", "status", "recording_dir")}
+                      ("started_at", "ended_at", "latest_at", "updated_at", "status", "recording_dir",
+                       "recording_trigger", "stop_reason", "meeting")}
+            if self._is_generic_title(header["meeting"]) and not default_app(header["meeting"]):
+                header["speaker_title"] = self._speaker_title(snapshot)
+            if snapshot.get("explicit_boundary"):
+                interval = snapshot.get("logical_interval") or {}
+                header.update(explicit_boundary=True, interval_start=interval.get("start"), interval_end=interval.get("end"))
             header["final_transcript"] = str(snapshot.get("final_transcript") or "")
             header["attendee_version"] = self._attendee_version(snapshot)
             header["closed_interval"] = bool(snapshot.get("explicit_boundary")
@@ -871,6 +895,53 @@ class MeetingArchive:
                 ids.add(str(item["meeting_id"]))
         return ids
 
+    def _meeting_recording(self, snapshot: dict, meeting_id: str) -> dict | None:
+        # An explicit directory is authoritative, even before meta.json exists.
+        if directory := snapshot.get("recording_dir"):
+            folder = Path(directory)
+            values = self._index_state.values
+            if "$roots" not in values:
+                values["$roots"] = self.recording_locations.roots() if self.recording_locations else [self.recordings_root]
+            if folder.name == ".." or folder.parent not in values["$roots"]:
+                return None
+            if folder not in values:
+                values[folder] = self._recording(folder / "meta.json")
+            return values[folder]
+        if not self._recordings():
+            return None
+        times = [stamp for field in ("journal", "frames", "meeting_chat")
+                 for item in self._meeting_items(field, meeting_id) if (stamp := self._item_time(item))]
+        return self._match_recording(times, str(snapshot.get("started_at") or ""))
+
+    @staticmethod
+    def _capture_fields(snapshot: dict, recording: dict | None) -> dict:
+        started = str(snapshot.get("started_at") or (recording or {}).get("started_at") or "")
+        ended = str(
+            (recording or {}).get("ended_at")
+            or snapshot.get("latest_at")
+            or snapshot.get("updated_at")
+            or ""
+        )
+        duration = int((recording or {}).get("duration_seconds") or 0)
+        if snapshot.get("explicit_boundary"):
+            interval = snapshot.get("logical_interval") or {}
+            started = interval.get("start") or snapshot.get("interval_start") or started
+            ended = (interval.get("end") or snapshot.get("interval_end")
+                     or snapshot.get("latest_at") or snapshot.get("updated_at") or started)
+            duration = 0
+        if not duration and (start_time := _date(started)) and (end_time := _date(ended)):
+            duration = max(0, int((end_time - start_time).total_seconds()))
+        return {
+            "started_at": started,
+            "ended_at": ended,
+            "duration_seconds": duration,
+            "recording_trigger": (recording or {}).get("meta", {}).get("trigger") or snapshot.get("recording_trigger", ""),
+            "stop_reason": (recording or {}).get("meta", {}).get("stop_reason", ""),
+            "capture_problems": list((recording or {}).get("meta", {}).get("capture_problems") or []),
+            "recording_discarded": bool(snapshot.get("recording_dir") and not Path(snapshot["recording_dir"]).exists()),
+        }
+
+    @_shared_indexes
     def detail(self, meeting_id: str) -> dict | None:
         meeting_id = _safe(meeting_id)
         snapshot = _json(self.archive_root / meeting_id / "meeting.json", {})
@@ -882,9 +953,9 @@ class MeetingArchive:
             if isinstance(participant_context, dict)
             else []
         )
-        journal = [i for i in self.journal if str(i.get("meeting_id")) == meeting_id]
-        frames = [i for i in self.frames if str(i.get("meeting_id")) == meeting_id]
-        chat = [i for i in self.meeting_chat if str(i.get("meeting_id")) == meeting_id]
+        journal = self._meeting_items("journal", meeting_id)
+        frames = self._meeting_items("frames", meeting_id)
+        chat = self._meeting_items("meeting_chat", meeting_id)
         if not snapshot and not journal and not frames and not chat:
             for candidate in self._recordings():
                 candidate_id = "recording-" + hashlib.sha1(
@@ -909,50 +980,22 @@ class MeetingArchive:
                     "report": {},
                 })
             return None
-        times = [
-            parsed for parsed in map(self._item_time, [*journal, *frames, *chat]) if parsed
-        ]
-        # Capture's explicit directory is authoritative, including while only
-        # .recording.json exists. Never substitute a nearby finished dictation.
+        recording = self._meeting_recording(snapshot, meeting_id)
         capture_directory = str(snapshot.get("recording_dir") or "")
-        recording = (
-            next((item for item in self._recordings() if item["dir"] == capture_directory), None)
-            if capture_directory else self._match_recording(times, str(snapshot.get("started_at") or ""))
-        )
         title = self._best_title(snapshot, frames, recording)
         # A stored "translation" repeating its own source is dropped on read (MEETONTRACK-64).
         segments = [{key: value for key, value in segment.items() if key != "translation_en"}
                     if echoes(segment.get("text"), segment.get("translation_en")) else segment
                     for segment in snapshot.get("segments") or []]
-        started = str(snapshot.get("started_at") or (recording or {}).get("started_at") or "")
-        ended = str(
-            (recording or {}).get("ended_at")
-            or snapshot.get("latest_at")
-            or snapshot.get("updated_at")
-            or ""
-        )
-        duration = int((recording or {}).get("duration_seconds") or 0)
         if snapshot.get("explicit_boundary"):
-            interval = snapshot["logical_interval"]
-            started = interval["start"]
-            ended = interval.get("end") or snapshot.get("latest_at") or snapshot.get("updated_at") or started
-            duration = 0
             title = snapshot.get("meeting") or title
-        if not duration and (start_time := _date(started)) and (end_time := _date(ended)):
-            duration = max(0, int((end_time - start_time).total_seconds()))
         report_dir = self.reports_root / meeting_id
         report_meta = _json(report_dir / "report.json", {})
         result = {
             "meeting_id": meeting_id,
             "title": title,
             "status": str(snapshot.get("status") or "finished"),
-            "started_at": started,
-            "ended_at": ended,
-            "duration_seconds": duration,
-            "recording_trigger": (recording or {}).get("meta", {}).get("trigger") or snapshot.get("recording_trigger", ""),
-            "stop_reason": (recording or {}).get("meta", {}).get("stop_reason", ""),
-            "capture_problems": list((recording or {}).get("meta", {}).get("capture_problems") or []),
-            "recording_discarded": bool(snapshot.get("recording_dir") and not Path(snapshot["recording_dir"]).exists()),
+            **self._capture_fields(snapshot, recording),
             "recording_dir": (recording or {}).get("dir") or capture_directory,
             "audio_file": self._audio_file(recording),
             "transcript": segments,
@@ -969,7 +1012,7 @@ class MeetingArchive:
                       "final_transcript", "speaker_review", "remote_attendees"):
             if field in snapshot:
                 result[field] = snapshot[field]
-        result["final_wait"] = self._final_wait(snapshot, ended, report_meta, (recording or {}).get("meta"),
+        result["final_wait"] = self._final_wait(snapshot, result["ended_at"], report_meta, (recording or {}).get("meta"),
                                                 _json(self.archive_root / meeting_id / FINAL_RETRIES, {}))
         annotated = self.annotate_speakers({**result, "segments": segments})
         annotated["fact_checks"] = with_speakers(annotated["fact_checks"], annotated["segments"])  # corrections reach rows
@@ -1146,7 +1189,6 @@ class MeetingArchive:
             path = self.archive_root / meeting_id / "library.json"
             preferences = _json(path, {})
             _atomic_json(path, {**preferences, "title": title})
-            self._forget_delivery_label(meeting_id)  # The menu bar names it by the new title.
             return self.detail(meeting_id)
 
     @staticmethod
@@ -1194,8 +1236,9 @@ class MeetingArchive:
             result.append(item)
         return result
 
+    @_shared_indexes
     def _continuous_chain(self, target: dict, max_gap_seconds: int = 90) -> list[dict]:
-        """Return recorder chunks belonging to the same uninterrupted call."""
+        """Match chunk headers first. Only the selected chunks need full transcripts."""
         if target.get("explicit_boundary"):
             return [target]
         candidates: list[dict] = []
@@ -1205,18 +1248,22 @@ class MeetingArchive:
             # Building every meeting to compare its start took 17 s per check on 146 calls and
             # held reports back for most of an hour (MEETONTRACK-287).
             # ponytail: chunks of one call start within a day of each other.
-            started = _date(self._meeting_header(self.archive_root / _safe(meeting_id) / "meeting.json").get("started_at"))
+            header = self._meeting_header(self.archive_root / _safe(meeting_id) / "meeting.json")
+            if header.get("explicit_boundary"):
+                continue
+            started = _date(header.get("started_at"))
             if (around and started and around.tzinfo and started.tzinfo
                     and abs((started - around).total_seconds()) > 86400):
                 continue
-            detail = self.detail(meeting_id)
-            if not detail or not detail.get("recording_dir") or detail.get("explicit_boundary"):
+            recording = self._meeting_recording(header, meeting_id)
+            if not recording and not header.get("recording_dir"):
                 continue
-            if str(detail.get("source_title", detail.get("title")) or "").strip().casefold() != target_title:
+            title = self._best_title(header, self._meeting_items("frames", meeting_id), recording)
+            if title.strip().casefold() != target_title:
                 continue
-            if not _date(str(detail.get("started_at") or "")):
-                continue
-            candidates.append(detail)
+            capture = self._capture_fields(header, recording)
+            if _date(capture["started_at"]):
+                candidates.append({"meeting_id": meeting_id, **capture, "final_transcript": header.get("final_transcript")})
         candidates.sort(key=lambda value: str(value.get("started_at") or ""))
         index = next(
             (
@@ -1254,12 +1301,20 @@ class MeetingArchive:
         return candidates[first:last + 1]
 
     @_shared_indexes
+    def after_detail(self, meeting_id: str):
+        detail = self.report_detail(meeting_id)
+        return detail, self._ready_for_delivery(detail) if detail else False
+
+    @_shared_indexes
     def report_detail(self, meeting_id: str) -> dict | None:
         """Build one report payload from all contiguous recorder chunks."""
         target = self.detail(meeting_id)
         if not target:
             return None
-        chain = self._continuous_chain(target)
+        chain = [target if item["meeting_id"] == meeting_id else self.detail(item["meeting_id"])
+                 for item in self._continuous_chain(target)]
+        if not all(chain):
+            return None
         canonical = dict(chain[-1])
         canonical["started_at"] = chain[0].get("started_at", "")
         canonical["ended_at"] = chain[-1].get("ended_at", "")
@@ -1850,6 +1905,7 @@ class MeetingArchive:
         except Exception:  # noqa: BLE001 - recording the error must not raise either
             traceback.print_exc()
 
+    @_shared_indexes
     def delivery_health(self) -> dict:
         """Expose all configured channels without sending or querying providers."""
         settings = _json(self.config_root / "delivery.json", {})
@@ -1897,9 +1953,13 @@ class MeetingArchive:
                     or snapshot.get("status") != "finished"
                     or not self._final_wait_from() <= ended <= now):
                 continue  # Cheap checks first: the full detail reads every index.
-            detail = self.detail(path.parent.name)
-            wait = (detail or {}).get("final_wait")
-            if not wait or wait["state"] != "missing" or self._short_automatic(detail):
+            identity = path.parent.name
+            recording = self._meeting_recording(snapshot, identity)
+            capture = self._capture_fields(snapshot, recording)
+            report = _json(self.reports_root / identity / "report.json", {})
+            wait = self._final_wait(snapshot, capture["ended_at"], report, (recording or {}).get("meta"),
+                                    _json(path.parent / FINAL_RETRIES, {}))
+            if not wait or wait["state"] != "missing" or self._short_automatic({**snapshot, **capture}):
                 continue
             health["undelivered"].append({"meeting_id": path.parent.name, "channels": [], "uncertain": False,
                                           "final_wait": wait, **self._delivery_label(path.parent.name)})
@@ -1982,22 +2042,18 @@ class MeetingArchive:
                 _atomic_json(path, repaired)
 
     def _delivery_label(self, meeting_id: str) -> dict:
-        with self._delivery_label_lock:
-            label = self._delivery_labels.get(meeting_id)
-            version = self._delivery_label_versions.get(meeting_id, 0)
-        if label is not None:
-            return label
-        detail = self.detail(meeting_id) or {}
-        label = {"title": str(detail.get("title") or ""), "started_at": str(detail.get("started_at") or "")}
-        with self._delivery_label_lock:
-            if self._delivery_label_versions.get(meeting_id, 0) == version:
-                self._delivery_labels[meeting_id] = label
-        return label
+        folder = self.archive_root / _safe(meeting_id)
+        directory = self._meeting_header(folder / "meeting.json").get("recording_dir")
+        files = [folder / "meeting.json", folder / "library.json", folder / "participants.json",
+                 self.config_root / "frames.json", self.config_root / "journal.json", self.config_root / "meeting-chat.json"]
+        if directory:
+            files.extend([Path(directory) / "speakers.json", Path(directory) / "meta.json"])
+        title, started = self._cached_label(meeting_id, tuple(map(_mtime, files)), tuple(self.owner_names()))
+        return {"title": title, "started_at": started}
 
-    def _forget_delivery_label(self, meeting_id: str) -> None:
-        with self._delivery_label_lock:
-            self._delivery_label_versions[meeting_id] = self._delivery_label_versions.get(meeting_id, 0) + 1
-            self._delivery_labels.pop(meeting_id, None)
+    def _read_delivery_label(self, meeting_id, versions, owners):
+        detail = self.detail(meeting_id) or {}
+        return str(detail.get("title") or ""), str(detail.get("started_at") or "")
 
     def check_delivery_health(self) -> dict:
         self.repair_report_states()

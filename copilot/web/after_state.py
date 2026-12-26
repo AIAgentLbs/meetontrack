@@ -197,13 +197,12 @@ def after_payload(archive, meeting_id: str, settings: dict, now: float) -> dict 
     from archive import _date, _safe, auto_send_allowed
     from delivery_settings import enabled
 
-    detail = archive.report_detail(meeting_id)
+    detail, ready = archive.after_detail(meeting_id)
     if detail is None:
         return None
     identity = _safe(str(detail.get("meeting_id") or meeting_id))
     report = detail.get("report") if isinstance(detail.get("report"), dict) else {}
     after = archive.after.read(identity)
-    ready = archive._ready_for_delivery(detail)
     matches = bool(report) and archive.report_matches(detail, report)
     ready_at = _date(str(report.get("ready_at") or ""))
     gate = archive.after.gate(identity, ready_at.timestamp() if ready_at else None)

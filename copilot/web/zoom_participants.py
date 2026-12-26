@@ -3,6 +3,7 @@
 import re
 from collections import Counter
 from difflib import SequenceMatcher
+from functools import lru_cache
 
 
 ZOOM_CONTROL_LABELS = {
@@ -59,11 +60,17 @@ def _label_fragment_of(short: str, full: str) -> bool:
     return cut
 
 
-def snap_zoom_label(label: str, rows: list[set[str]]) -> str:
+def snap_zoom_label(label: str, rows: tuple[frozenset[str], ...]) -> str:
     """Only complete a fragment when one label fits and the two were never visible together."""
     together = set().union(*(row for row in rows if label in row))
     matches = {other for other in set().union(*rows) - together if _label_fragment_of(label, other)}
     return matches.pop() if len(matches) == 1 else ""
+
+
+@lru_cache(maxsize=32)
+def snapped_labels(labels: frozenset[str], rows: tuple[frozenset[str], ...]) -> tuple[tuple[str, str], ...]:
+    """MEETONTRACK-290: reuse only immutable OCR inputs and answers, never a frame or transcript."""
+    return tuple((label, snap_zoom_label(label, rows) or label) for label in labels)
 
 
 # Synthetic Vision geometry (origin bottom left). Verify these bands on the next real Zoom call.
@@ -127,7 +134,7 @@ def zoom_label_counts(frames: list[dict], owner_names=()) -> Counter:
             for frame in frames
             if frame.get("participant_platform") == "zoom" and frame.get("participant_labels")]
     names = set().union(*rows)
-    canonical = {name: snap_zoom_label(name, rows) or name for name in names}
+    canonical = dict(snapped_labels(frozenset(names), tuple(map(frozenset, rows))))
     mine = {name for name in names if any(SequenceMatcher(None, name.casefold(), owner.casefold()).ratio() >= .75
                                           for owner in owner_names)}
     counts = Counter()
