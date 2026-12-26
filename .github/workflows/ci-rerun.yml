@@ -1,0 +1,17 @@
+# MEETONTRACK-292: hosted macOS arm64 runners are sometimes unavailable; GitHub then cancels
+# the queued job after 15 minutes ("not acquired by Runner"). Rerun the cancelled jobs, at most twice.
+name: CI rerun
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+permissions:
+  actions: write
+jobs:
+  rerun:
+    if: github.event.workflow_run.conclusion == 'cancelled' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh run rerun "${{ github.event.workflow_run.id }}" --failed -R "${{ github.repository }}"
+        env:
+          GH_TOKEN: ${{ github.token }}
