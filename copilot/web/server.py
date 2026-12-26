@@ -1640,19 +1640,21 @@ class MeetingFrames:
                 self._archive_cache = (key, snap_zoom_speakers([routed_event(item) for item in self.items]))
             return list(self._archive_cache[1])
 
-    def _poll_frames(self, meeting_id: str | None) -> list[dict]:
+    def _poll_frames(self, meeting_id: str) -> list[dict]:
         """Route and snap the current call once per frame or boundary change."""
         self._reload()
         with self.lock:
             key = (meeting_id, id(self.items), len(self.items), self.index_mtime_ns, BOUNDARIES.revision)
             if self._poll_cache[0] != key:
                 frames = [event for event in map(routed_event, self.items)
-                          if meeting_id is None or event.get("meeting_id") == meeting_id]
+                          if event.get("meeting_id") == meeting_id]
                 self._poll_cache = key, snap_zoom_speakers(frames)
             return [dict(item) for item in self._poll_cache[1]]
 
     def snapshot(self, meeting_id: str = "") -> list[dict]:
-        items = [
+        # MEETONTRACK-290: the idle UI shows all calls. Keep the empty-ID ingestion slot intact.
+        frames = self._poll_frames(meeting_id) if meeting_id else self.archive_items()
+        return [
             {
                 "id": item.get("id", ""),
                 "captured_at": item.get("captured_at", ""),
@@ -1663,9 +1665,8 @@ class MeetingFrames:
                 "window_title": item.get("window_title", ""),
                 "url": f"/api/frames/{item.get('id', '')}",
             }
-            for item in self._poll_frames(meeting_id or None)
+            for item in reversed(frames[-120:])
         ]
-        return list(reversed(items[-120:]))
 
     def status_snapshot(self) -> dict[str, str]:
         with self.lock:

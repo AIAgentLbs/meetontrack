@@ -162,6 +162,20 @@ class MemoryLifecycleTests(unittest.TestCase):
                 self.assertEqual(server.state_payload()["transcript"]["segments"][0]["speaker"], "Alex Green")
                 self.assertEqual(snap.call_count, 2)
 
+                # With no current call, ingestion reads the empty ID but the UI shows recent frames from all calls.
+                state.meeting_id, state.segments = "", []
+                frames.items = [dict(frames.items[0], id=str(i), meeting_id=f"call-{i % 41}", speaker=f"Guest {i % 41}")
+                                for i in range(125)]
+                idle = server.state_payload()
+                self.assertEqual([frame["id"] for frame in idle["frames"]], [str(i) for i in range(124, 4, -1)])
+                snap.reset_mock()
+                self.assertEqual(server.state_payload(), idle)
+                snap.assert_not_called()
+                build.assert_not_called()
+                frames.items.append(dict(frames.items[0], id="new"))
+                self.assertEqual(server.state_payload()["frames"][0]["id"], "new")
+                self.assertEqual(snap.call_count, 2)
+
     def test_idle_history_still_detects_recorder_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

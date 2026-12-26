@@ -67,7 +67,7 @@ def snap_zoom_label(label: str, rows: tuple[frozenset[str], ...]) -> str:
     return matches.pop() if len(matches) == 1 else ""
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=512)
 def snapped_labels(labels: frozenset[str], rows: tuple[frozenset[str], ...]) -> tuple[tuple[str, str], ...]:
     """MEETONTRACK-290: reuse only immutable OCR inputs and answers, never a frame or transcript."""
     return tuple((label, snap_zoom_label(label, rows) or label) for label in labels)
