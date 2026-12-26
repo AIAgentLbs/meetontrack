@@ -29,6 +29,7 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
 - [ ] MEETONTRACK-289 (released in 0.1.52, in Review, P0): tags sit on the pin commit; release-tag-pins passed on the 0.1.52 tags.
 - [ ] MEETONTRACK-290 (released in 0.1.52, Ready to deploy, P1): idle CPU was the Python server rebuilding 29 old undeliverable reports every minute (134f6d2); post-call work keeps low priority (8cb5844). Review after the owner's Mac runs 0.1.52.
 - [ ] MEETONTRACK-291 (released in 0.1.52, in Review, P1): "No CRM" closes the CRM reminder; nothing found in the CRM still alerts.
+- [ ] MEETONTRACK-294 (Ready to deploy, P1): CRM record picker searches people too (Latin/Cyrillic), tidy picker layout (3127802). Review after the next release once a person search works on the owner's Mac.
 - [ ] MEETONTRACK-281 (P1): few screenshots when the slides stay unchanged, partial files left behind.
 - [ ] MEETONTRACK-285 (P1): leftover screenshots on disk; speaker names taken from slide text.
 - [ ] MEETONTRACK-286 (P2): false English phrases on the microphone track of a Russian call.
