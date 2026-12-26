@@ -695,6 +695,30 @@ async function interactions(browser) {
   await page.context().close();
 }
 
+// MEETONTRACK-297: Past calls covers After, including an open transcript panel.
+async function libraryOverAfter(browser) {
+  const page = await afterPage(browser, 'draft');
+  const draft = page.locator('#after-summary');
+  let release; // Keep the edit unsaved even on a slow browser.
+  page.api.responses['/api/after/edit'] = new Promise(resolve => { release = resolve; });
+  await draft.fill('Keep this draft');
+  for (const panel of [false, true]) {
+    if (panel) await page.click('#after-transcript');
+    await page.click('#archive-button');
+    assert.equal(await page.locator('#after, #call, #call-back, .workspace').filter({ visible: true }).count(), 0);
+    const bar = await page.locator('.topbar').boundingBox();
+    const library = await page.locator('#archive-dialog').boundingBox();
+    assert.ok(Math.abs(library.y - bar.y - bar.height) < 2);
+    assert.ok(Math.abs(library.y + library.height - page.viewportSize().height) < 2);
+    await page.keyboard.press('Escape');
+    if (panel) await page.click('#call-back');
+    assert.ok(await draft.isVisible());
+    assert.equal(await draft.inputValue(), 'Keep this draft');
+  }
+  release({ json: { ok: true } });
+  await page.context().close();
+}
+
 // The CRM line shows while it waits for a record, whatever the send state (carry from Task 4).
 async function needsChoice(browser) {
   const page = await afterPage(browser, 'sending');
@@ -798,6 +822,7 @@ async function words(browser) {
     await words(browser);
     await interactions(browser);
     await critique1(browser);
+    await libraryOverAfter(browser);
     await needsChoice(browser);
     await createInCRM(browser);
     await fixWave(browser);
