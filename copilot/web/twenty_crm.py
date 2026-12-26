@@ -187,8 +187,8 @@ class TwentyClient:
             return []
         if kind == "person":
             words = [_person_word(word) for word in text.split()]
-            return self._list("people", words[0] if len(words) == 1 else "and(" + ",".join(words) + ")", 5)
-        return self._list(PLURAL[kind], f"name[ilike]:{_quote('%' + text + '%')}", 5)
+            return self._list("people", words[0] if len(words) == 1 else "and(" + ",".join(words) + ")", 10)
+        return self._list(PLURAL[kind], f"name[ilike]:{_quote('%' + text + '%')}", 10)
 
     def recent_notes(self, kind: str, identity: str, limit: int = 5) -> list[dict]:
         targets = self._list("noteTargets", f"{TARGET_FIELD[kind]}[eq]:{_quote(identity)}", limit,
@@ -654,6 +654,39 @@ def apply_stage(client: TwentyClient, opportunity_id: str, stage: str) -> None:
     client.update_opportunity(opportunity_id, {"stage": stage})
 
 
+def ensure_person(client: TwentyClient, name: str, email: str = "", company: str = "",
+                  companies: dict | None = None) -> tuple[str, bool]:
+    """Return the person ID and whether it was created. Bulk imports share the domain cache."""
+    email = email.strip().lower()
+    company_id = ""
+    if email:
+        existing = client.people_by_email(email)
+        if existing:
+            return existing[0]["id"], False
+        domain = email.rpartition("@")[2]
+        if domain not in PUBLIC_DOMAINS:
+            if companies is None:
+                companies = {}
+            if domain not in companies:
+                found = client.companies_by_domain(domain)
+                companies[domain] = found[0]["id"] if found else client.create(
+                    "company", {"name": (company or domain)[:200],
+                                "domainName": {"primaryLinkUrl": f"https://{domain}"}})
+            company_id = companies[domain]
+    elif company:
+        company_id = next((c["id"] for c in client.search("company", company)
+                           if _name(c).strip().casefold() == company.casefold()), "")
+        if not company_id:
+            company_id = client.create("company", {"name": company})
+    first, _, last = " ".join(name.split()).partition(" ")
+    body = {"name": {"firstName": first[:200], "lastName": last[:200]}}
+    if email:
+        body["emails"] = {"primaryEmail": email}
+    if company_id:
+        body["companyId"] = company_id
+    return client.create("person", body), True
+
+
 def add_contacts(client: TwentyClient, people: list[dict]) -> dict:
     """Add contact (MEETONTRACK-213): each person (name, email, company label) becomes a CRM person, linked to the
     company of their e-mail domain, found by its site or created once. An e-mail already in the CRM is left as it is;
@@ -666,22 +699,9 @@ def add_contacts(client: TwentyClient, people: list[dict]) -> dict:
             skipped.append(email)
             continue
         try:
-            if client.people_by_email(email):
-                existing.append(email)
-                continue
-            domain = email.rpartition("@")[2]
-            if domain not in PUBLIC_DOMAINS and domain not in companies:
-                found = client.companies_by_domain(domain)
-                companies[domain] = found[0]["id"] if found else client.create(
-                    "company", {"name": str(person.get("company") or domain)[:200],
-                                "domainName": {"primaryLinkUrl": f"https://{domain}"}})
-            first, _, last = " ".join(str(person.get("name") or "").split()).partition(" ")
-            # PERSON_FIRST, PERSON_LAST and PERSON_EMAIL as a body.
-            body = {"name": {"firstName": first[:200], "lastName": last[:200]}, "emails": {"primaryEmail": email}}
-            if companies.get(domain):
-                body["companyId"] = companies[domain]
-            client.create("person", body)
-            created.append(email)
+            _, added = ensure_person(client, str(person.get("name") or ""), email,
+                                     str(person.get("company") or ""), companies)
+            (created if added else existing).append(email)
         except TwentyError as error:
             failed.append(email)
             if not created and not existing and len(failed) == len(people) - len(skipped):

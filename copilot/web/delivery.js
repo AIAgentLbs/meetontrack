@@ -71,6 +71,9 @@
     twenty:["Twenty CRM","Twenty CRM"], twentySent:["Note added to","Заметка добавлена в"],
     twentyWithheld:["lines with money or contract terms were not sent","строк с суммами или условиями договора не отправлено"],
     twentyChoose:["Choose a CRM record for this meeting","Выберите запись CRM для этой встречи"],
+    twentyCreate:["Create in CRM","Создать в CRM"], twentyAttach:["Create and attach","Создать и привязать"],
+    twentyName:["Name (required)","Имя (обязательно)"], twentyEmail:["Email (optional)","Электронная почта (необязательно)"],
+    twentyCompany:["Company (optional)","Компания (необязательно)"],
     twentySkip:["No CRM","Без CRM"],
     twentyNotFound:["No CRM record found for this meeting. Choose one, or press No CRM if none is needed","В CRM не нашлось записи для этой встречи. Выберите запись или нажмите «Без CRM», если она не нужна"],
     twentySearch:["Find a company, deal or person","Найти компанию, сделку или человека"], twentyNothing:["Nothing found","Ничего не найдено"],
@@ -99,6 +102,7 @@
     google_login_failed:["Google sign-in failed. Check your client, enabled APIs and test-user access, then reconnect.","Вход в Google не завершен. Проверьте OAuth-клиент, включенные API и доступ тестового пользователя, затем подключитесь заново."],
     oauth_file_required:["Choose a JSON file no larger than 16 KB.","Выберите JSON-файл не больше 16 КБ."],
     account_mismatch:["Account mismatch. Delivery stopped for safety.","Аккаунт не совпадает. Отправка остановлена для безопасности."],
+    invalid_twenty_record:["Enter a name. The name and company can each be up to 200 characters.","Укажите имя. Имя и название компании не должны превышать 200 символов каждое."],
     invalid_email:["Enter a valid email address.","Введите корректный адрес почты."],
     recipient_required:["Enter the report recipient.","Укажите получателя отчета."],
     drive_folder_required:["Choose a Google Drive folder.","Укажите папку Google Drive."],
@@ -299,20 +303,21 @@
       : (report.twenty_candidates || []).length ? "twentyChoose" : "twentyNotFound");
     const list=document.createElement("div"), search=document.createElement("input");
     search.type="search"; search.placeholder=text("twentySearch"); search.setAttribute("aria-label", text("twentySearch"));
+    const attach=body => async () => {
+      line.textContent=text("sending");
+      const request_id=crypto.randomUUID();
+      let job=(await call({...body, request_id})).job;
+      const deadline=Date.now()+300000;
+      while(job.state === "sending") {if(Date.now()>deadline) throw new Error("timeout_outcome_unknown"); await new Promise(resolve=>setTimeout(resolve,1500)); job=(await api("/api/delivery/job")).job;}
+      if(job.error) throw new Error(job.error);
+      meeting.report={...meeting.report, ...job.report};
+      box.replaceWith(twentyControls(meeting, root));
+      root.dispatchEvent(new CustomEvent("delivery-complete", {bubbles:true, detail:meeting}));
+    };
     const show=candidates => list.replaceChildren(...(candidates.length ? candidates : []).map(candidate => {
       const pick=document.createElement("button"); pick.type="button"; pick.className="quiet-button";
       pick.textContent=candidate.name || candidate.id;
-      pick.addEventListener("click", () => void run(pick, async () => {
-        line.textContent=text("sending");
-        const request_id=crypto.randomUUID();
-        let job=(await call({action:"choose", ...candidate, request_id})).job;
-        const deadline=Date.now()+300000;
-        while(job.state === "sending") {if(Date.now()>deadline) throw new Error("timeout_outcome_unknown"); await new Promise(resolve=>setTimeout(resolve,1500)); job=(await api("/api/delivery/job")).job;}
-        if(job.error) throw new Error(job.error);
-        meeting.report={...meeting.report, ...job.report};
-        box.replaceWith(twentyControls(meeting, root));
-        root.dispatchEvent(new CustomEvent("delivery-complete", {bubbles:true, detail:meeting}));
-      }));
+      pick.addEventListener("click", () => void run(pick, attach({action:"choose", ...candidate})));
       return pick;
     }));
     show(report.twenty_candidates || []);
@@ -329,7 +334,43 @@
       box.replaceWith(twentyControls(meeting, root));
       root.dispatchEvent(new CustomEvent("delivery-complete", {bubbles:true, detail:meeting}));
     }));
-    box.append(search, skip, list);
+    const create=document.createElement("button");
+    create.type="button"; create.className="quiet-button"; create.textContent=text("twentyCreate");
+    create.addEventListener("click", () => {
+      const people=(meeting.participants || []).filter(p => !p.self && !p.is_self);
+      const guests=meeting.remote_attendees || [];
+      const person=people.length === 1 && guests.length <= 1 ? people[0] : {};
+      const guest=guests.length === 1 && people.length <= 1 ? guests[0] : "";
+      const email=person.email || person.identities?.find(i => i.value?.includes("@"))?.value || (guest.includes("@") ? guest : "");
+      const form=document.createElement("form");
+      form.noValidate=true; // Show validation errors in the same line as Twenty errors.
+      const field=(key, value, type="text") => {
+        const label=document.createElement("label"), input=document.createElement("input");
+        label.textContent=text(key); input.type=type; input.maxLength=type === "email" ? 254 : 200;
+        input.value=value; label.append(input); form.append(label);
+        return input;
+      };
+      const name=field("twentyName", search.value.trim() || person.name || (guest.includes("@") ? "" : guest));
+      name.required=true;
+      const mail=field("twentyEmail", email, "email"), company=field("twentyCompany", "");
+      const submit=document.createElement("button"), cancel=document.createElement("button");
+      submit.type="submit"; submit.className="quiet-button"; submit.textContent=text("twentyAttach");
+      cancel.type="button"; cancel.className="quiet-button"; cancel.textContent=t("common.cancel");
+      const message=line.textContent;
+      cancel.addEventListener("click", () => {
+        line.textContent=message; box.replaceChildren(line, search, skip, create, list); create.focus();
+      });
+      form.addEventListener("submit", async event => {
+        event.preventDefault();
+        if(submit.disabled) return;
+        cancel.disabled=true;
+        await run(submit, attach({action:"create", name:name.value.trim(), email:mail.value.trim(), company:company.value.trim()}));
+        cancel.disabled=false;
+      });
+      line.textContent=text("twentyCreate");
+      form.append(submit, cancel); box.replaceChildren(line, form); name.focus();
+    });
+    box.append(search, skip, create, list);
     return box;
   }
   window.deliveryControls = meeting => {

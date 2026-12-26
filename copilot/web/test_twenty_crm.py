@@ -8,7 +8,7 @@ import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import twenty_crm
 from twenty_crm import TwentyClient, TwentyContext, TwentyError, match, note_markdown, screen
@@ -112,6 +112,66 @@ class TwentyClientTests(unittest.TestCase):
         client = self.client(FakeCRM([ru, en]))
         for query in ("kazakov", "Казаков", "Ivan Kazakov"):
             self.assertEqual(client.search("person", query), [ru, en])
+
+    def test_picker_requests_ten_results_per_kind(self):
+        fake = FakeCRM()
+        client = self.client(fake)
+        for kind in ("company", "opportunity", "person"):
+            client.search(kind, "Example")
+            self.assertEqual(fake.calls[-1][2]["limit"], "10")
+
+    def test_person_by_email_reuses_existing_or_links_domain(self):
+        client = Mock(spec=TwentyClient)
+        client.people_by_email.side_effect = [[{"id": "p0"}], []]
+        self.assertEqual(twenty_crm.ensure_person(client, "Ann", "ANN@example.org"), ("p0", False))
+        client.create.assert_not_called()
+        client.companies_by_domain.return_value = []
+        client.create.side_effect = ["c1", "p1"]
+        self.assertEqual(twenty_crm.ensure_person(client, "Ann Lee", "ann@example.org", "Example"), ("p1", True))
+        self.assertEqual(client.create.call_args_list, [
+            call("company", {"name": "Example", "domainName": {"primaryLinkUrl": "https://example.org"}}),
+            call("person", {"name": {"firstName": "Ann", "lastName": "Lee"},
+                            "emails": {"primaryEmail": "ann@example.org"}, "companyId": "c1"})])
+
+    def test_public_mailbox_or_no_email_needs_no_company(self):
+        client = Mock(spec=TwentyClient)
+        client.people_by_email.return_value = []
+        client.create.return_value = "p1"
+        for email in ("", "ann@gmail.com"):
+            self.assertEqual(twenty_crm.ensure_person(client, "Ann", email), ("p1", True))
+            body = client.create.call_args.args[1]
+            self.assertNotIn("companyId", body)
+            self.assertEqual("emails" in body, bool(email))
+        client.people_by_email.assert_called_once_with("ann@gmail.com")
+        client.companies_by_domain.assert_not_called()
+
+    def test_without_email_only_an_exact_company_name_is_reused(self):
+        client = Mock(spec=TwentyClient)
+        partial = {"name": "Example Labs", "id": "other"}
+        client.search.side_effect = [[partial, {"name": "EXAMPLE", "id": "c1"}], [partial]]
+        client.create.side_effect = ["p1", "c2", "p2"]
+        for n in ("1", "2"):
+            self.assertEqual(twenty_crm.ensure_person(client, "Ann", company="Example"), ("p" + n, True))
+            self.assertEqual(client.create.call_args.args[1]["companyId"], "c" + n)
+        self.assertEqual(client.create.call_args_list[1], call("company", {"name": "Example"}))
+
+    def test_create_action_validates_before_writing_and_submits_person_choice(self):
+        import server
+        client = Mock(spec=TwentyClient)
+        client.create.return_value = "p1"
+        payload = {"action": "create", "name": "Ann Lee", "request_id": "a" * 32}
+        with patch.object(server, "twenty_reader", return_value=client), patch.object(server, "ARCHIVE") as archive, \
+                patch.object(server, "DELIVERY_RETRY") as retry, patch.object(server.TWENTY_CONTEXT, "reset") as reset:
+            archive.report_detail.return_value = {"report": {"twenty_status": "needs_choice"}}
+            for invalid in ({"email": "bad"}, {"name": ["x"]}, {"name": " "}, {"company": "x" * 201}, {"request_id": ""}):
+                with self.assertRaises(ValueError):
+                    server.twenty_action("m1", {**payload, **invalid})
+            client.create.assert_not_called()
+            retry.submit.return_value = {"state": "sending"}
+            self.assertEqual(server.twenty_action("m1", payload), {"job": {"state": "sending"}})
+            archive.choose_twenty_record.assert_called_once_with("m1", {"object": "person", "id": "p1", "name": "Ann Lee"})
+            retry.submit.assert_called_once_with({"meeting_id": "m1", "channels": ["twenty"], "request_id": "a" * 32})
+            reset.assert_called_once_with()
 
     def test_url_and_hard_delete_are_refused(self):
         self.assertEqual(TwentyClient("https://crm.example.com/rest/", KEY).base, "https://crm.example.com/rest")

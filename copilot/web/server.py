@@ -2741,7 +2741,24 @@ def twenty_action(meeting_id: str, payload: dict) -> dict:
             return {"report": ARCHIVE.skip_twenty(meeting_id)}
         report = (ARCHIVE.report_detail(meeting_id) or {}).get("report") or {}
         target = report.get("twenty_target") or {}
-        if action == "choose":
+        if action == "create":  # MEETONTRACK-295: validate before writing to Twenty.
+            if report.get("twenty_status") != "needs_choice":
+                raise ValueError("twenty_already_sent" if report.get("twenty_status") in {"sent", "unknown"} else "report_not_ready")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{16,80}", str(payload.get("request_id") or "")):
+                raise ValueError("invalid_retry_request")
+            fields = ("name", "email", "company")
+            if any(not isinstance(payload.get(key, ""), str) for key in fields):
+                raise ValueError("invalid_twenty_record")
+            name, email, company = (payload.get(key, "").strip() for key in fields)
+            if not name or len(name) > 200 or len(company) > 200:
+                raise ValueError("invalid_twenty_record")
+            if email and (len(email) > 254 or not twenty_crm.EMAIL.fullmatch(email)):
+                raise ValueError("invalid_email")
+            person_id, created = twenty_crm.ensure_person(client, name, email, company)
+            if created:
+                TWENTY_CONTEXT.reset()
+            payload = {**payload, "object": "person", "id": person_id, "name": name}
+        if action in {"choose", "create"}:
             choice = {"object": payload.get("object"), "id": str(payload.get("id") or ""),
                       "name": str(payload.get("name") or "")[:200]}
             if choice["object"] not in twenty_crm.TARGET_FIELD or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", choice["id"]):

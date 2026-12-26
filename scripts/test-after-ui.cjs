@@ -704,6 +704,40 @@ async function needsChoice(browser) {
   await page.context().close();
 }
 
+// MEETONTRACK-295: the actual picker lives in the archived report.
+async function createInCRM(browser) {
+  const page = await require('./home-fixtures.cjs').open(browser, { fixture: 'ready', lang: 'en', width: 400 });
+  const meeting = { meeting_id: 'm1', title: 'Pilot', started_at: new Date().toISOString(),
+    participants: [{ name: 'Ann Lee', email: 'ann@example.org' }], report: { html: true, twenty_status: 'needs_choice' } };
+  await page.route('**/api/archive**', r => r.fulfill({ json: { ok: true, meetings: [meeting], meeting } }));
+  await page.waitForFunction(() => document.body.dataset.view && window.deliveryControls);
+  // The fake HTTP origin lacks the secure-context UUID API available on localhost.
+  await page.evaluate(() => { crypto.randomUUID ??= () => '11111111-2222-4333-8444-555555555555'; });
+  await page.locator('#archive-button').evaluate(button => button.click());
+  const box = page.locator('.twenty-controls');
+  const create = box.getByText('Create in CRM', { exact: true });
+  await create.click();
+  assert.equal(await box.getByLabel('Name (required)').inputValue(), 'Ann Lee');
+  await box.getByText('Cancel').click();
+  await box.getByRole('searchbox').fill('Anna Lee');
+  await create.click();
+  assert.equal(await box.getByLabel('Name (required)').inputValue(), 'Anna Lee');
+  assert.equal(await box.getByLabel('Email (optional)').inputValue(), 'ann@example.org');
+  await box.getByLabel('Company (optional)').fill('Example');
+  const path = '/api/crm/twenty';
+  page.api.responses[path] = { json: { ok: true, job: { state: 'sending' } } };
+  await page.route('**/api/delivery/job', r => r.fulfill({ json: { ok: true, job: { state: 'sent',
+    report: { twenty_status: 'sent', twenty_target: { object: 'person', name: 'Anna Lee' } } } } }));
+  await box.getByText('Create and attach').click();
+  await box.getByText('Note added to Anna Lee', { exact: false }).waitFor({ timeout: 8000 });
+  const [{ body }] = page.api.posts.filter(post => post.path === path && post.body.action === 'create');
+  assert.match(body.request_id, /^[a-f0-9-]{36}$/i);
+  assert.deepEqual(body, { meeting_id: 'm1', action: 'create', request_id: body.request_id,
+    name: 'Anna Lee', email: 'ann@example.org', company: 'Example' });
+  assert.equal(await box.locator('form').count(), 0);
+  await page.context().close();
+}
+
 // The top bar in After says the recording stopped, as the mockup does, and keeps Start recording; Home keeps its waiting line.
 // MEETONTRACK-189 P1-10: a report built without the other side says so on After, and only then.
 async function captureProblem(browser) {
@@ -765,6 +799,7 @@ async function words(browser) {
     await interactions(browser);
     await critique1(browser);
     await needsChoice(browser);
+    await createInCRM(browser);
     await fixWave(browser);
     await topBar(browser);
     await captureProblem(browser);
