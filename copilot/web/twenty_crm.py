@@ -81,7 +81,24 @@ _LATIN = dict(zip("абвгдеёжзийклмнопрстуфхцчшщыэю�
                   "a b v g d e yo zh z i y k l m n o p r s t u f kh ts ch sh shch y e yu ya".split()))
 # Twenty ilike matches one character for ambiguous y (й/ы/ь) and e (е/э/ё).
 _CYRILLIC = {latin: letter for letter, latin in _LATIN.items()} | {"e": "_", "y": "_", "h": "х"}
+_SURNAME = _CYRILLIC | {"y": "[йыь]", "e": "[еэё]"}
 _LATIN_PART = re.compile("|".join(sorted(_CYRILLIC, key=len, reverse=True)))
+
+
+def same_person_name(left: str, right: str) -> bool:
+    """Match owner aliases across scripts without treating a shared first name as a full match."""
+    a, b = (name.casefold().split(" @", 1)[0].split() for name in (left, right))
+    if len(a) == 1 or len(b) == 1:
+        return a[0] == b[0]
+    if a[-1].isascii() == b[-1].isascii():
+        return (a[0], a[-1]) == (b[0], b[-1])
+    latin, cyr = (a, b) if a[-1].isascii() else (b, a)
+    if latin[0][0] != _LATIN.get(cyr[0][0], cyr[0][0])[0]:
+        return False
+    # English -ow can be written -оу. Restrict the search wildcards to their ambiguous letters.
+    surname = re.sub("ow$", "ou", latin[-1])
+    pattern = _LATIN_PART.sub(lambda m: _SURNAME[m[0]], re.escape(surname))
+    return bool(re.fullmatch(pattern, cyr[-1]))
 
 
 def _person_word(word: str) -> str:

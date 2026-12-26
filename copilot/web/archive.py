@@ -3249,23 +3249,27 @@ class MeetingArchive:
             if any(p["name"] == host[1] and not p["speech"] and p["seen"] & {"кадр встречи", "аккаунт Zoom"}
                    for p in ranked):
                 owners.append(host[1])
-        mine = {name.split()[0].casefold() for name in owners}
+        from twenty_crm import same_person_name
+        # A first-name-only alias must not override a more specific owner name.
+        full = [owner for owner in owners if len(owner.split()) > 1]
         # A panel or slide alone is not attendance. Repeated active tiles can confirm a silent guest.
         tiles = Counter(f.get("speaker") for f in detail.get("frames", []) if f.get("speaker"))
         confirmed = {s.get("speaker") for s in detail.get("transcript", [])
                      if s.get("speaker_confidence") not in ZOOM_OCR_SPEAKERS}
-        people = []
+        people = {}
         for item in ranked:
             name = item["name"]
-            if name.split()[0].casefold() in mine:
+            if re.search(r",|\d[^\w\s]", name) or not any(c.isupper() for c in name):
+                continue
+            if any(same_person_name(name, owner) for owner in (full or owners)):
                 continue
             if name not in confirmed and not item["seen"] & {"контекст встречи", "чат"}:
                 if tiles[name] < 2 or (name.isupper() and len(name) <= 4):
                     continue  # Short OCR fragments can also label a few transcript lines.
                 if not item["speech"] and "аккаунт Zoom" not in item["seen"]:
                     continue
-            people.append(name)
-        return people[:3], next(iter(owners), "")
+            people.setdefault("".join(name.casefold().split()), name)
+        return list(people.values())[:3], next(iter(owners), "")
 
     def _app_title(self, app: str, detail: dict) -> str:
         people, owner = self._meeting_people(detail)

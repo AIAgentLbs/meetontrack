@@ -53,6 +53,24 @@ class MeetingLibraryTests(unittest.TestCase):
         frames = [dict(panel, speaker="Jo Hart"), dict(panel, speaker="XZZ")] * 2
         self.assertEqual(self.archive.display_title(snapshot, frames), "Zoom: Ann Lee, Jo Hart — Bob Ray")
 
+    def test_owner_aliases_and_guests_with_the_same_first_name(self):
+        for owner, alias, guest in [("Марк Харроу", "Max Harrow", "Mark Hill"),
+                                    ("Max Trofyev", "Марк Трофьев", "Анна Трофьев"),
+                                    ("Ann Green", "Ann", "Ann Gray")]:
+            with self.subTest(owner=owner):
+                self.archive.owner_names = lambda: [owner]
+                detail = {"transcript": [{"speaker": name, "text": "Hi"} for name in (alias, guest)]}
+                self.assertEqual(self.archive._app_title("Zoom", detail), f"Zoom: {guest} — {owner}")
+
+    def test_titles_and_mail_reject_screen_text_and_deduplicate_spacing(self):
+        names = ["go to tab", "Later, please", "Day 12.", "Ann&Co", "ANN& Co", "Jo Lee @jotest", "Max Post.ai"]
+        detail = {"title": "Zoom", "journal": [], "transcript": [
+            {"speaker": name, "text": "x" * (len(names) - i)} for i, name in enumerate(names)]}
+        people = "Ann&Co, Jo Lee @jotest, Max Post.ai"
+        self.assertEqual(self.archive._app_title("Zoom", detail), "Zoom: " + people)
+        self.assertEqual(self.archive.mail_identity(detail)[1][0], "С кем: " + people)
+        self.assertEqual(self.archive._meeting_people({"transcript": [{"speaker": "Jo42", "text": "Hi"}]})[0], ["Jo42"])
+
     def test_default_app_date_or_real_event(self):
         when = datetime.fromisoformat(self.snapshot["started_at"].replace("Z", "+00:00")).astimezone()
         for title, app in [("Zoom Meeting", "Zoom"), ("Yandex Telemost", "Yandex Telemost"),
