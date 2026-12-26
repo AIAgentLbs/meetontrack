@@ -405,7 +405,9 @@ class TwentyClientTests(unittest.TestCase):
             self.assertEqual(result["twenty_status"], "needs_choice")
 
     def test_made_up_titles_are_not_remembered_as_recurring(self):
-        for title in ("Встреча 10.11.2026 10:00", "Встреча: Ann, Bob", "Запись без названия", "Zoom", "ab"):
+        for title in ("Встреча 10.11.2026 10:00", "Встреча: Ann, Bob", "Запись без названия", "Zoom", "ab",
+                      "Bob Ray's Zoom Meeting", "Bob Ray’s Personal Meeting Room", "Конференция Zoom Bob Ray",
+                      "Zoom Meeting", "Google Meet", "Meet - abc-defg-hij", "Yandex Telemost", "Microsoft Teams"):
             self.assertEqual(twenty_crm.memory_keys([], title), [], title)
         self.assertEqual(twenty_crm.memory_keys([], "Acme weekly 10.11"), ["title:acme weekly"])
 

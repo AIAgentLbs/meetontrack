@@ -36,6 +36,7 @@ from delivery_settings import DeliverySettings, enabled as delivery_enabled
 from private_dirs import private_dir
 from canonical_transcript import canonical_segments
 from meeting_boundaries import interval_contains
+from meeting_titles import default_app
 from live_translation import echoes
 from after_state import AfterState
 from respell import original_segments, respell_segments
@@ -735,7 +736,7 @@ class MeetingArchive:
         clean = re.sub(r"-\d+$", "", value.strip())
         # Any browser helper process ("Google Chrome Helper (Ap", "Microsoft
         # Edge Helper"), full or cut mid-word (MEETONTRACK-145).
-        return clean in cls.generic_titles or bool(re.fullmatch(r".+ Helper(?: \(.*)?", clean))
+        return clean in cls.generic_titles or bool(default_app(clean)) or bool(re.fullmatch(r".+ Helper(?: \(.*)?", clean))
 
     @classmethod
     def _speaker_title(cls, snapshot: dict) -> str:
@@ -764,7 +765,7 @@ class MeetingArchive:
     @classmethod
     def _recording_title(cls, recording: dict) -> str:
         title = str(recording.get("folder") or "").split(" ", 1)[-1].strip()
-        if not cls._is_generic_title(title):
+        if default_app(title) or not cls._is_generic_title(title):
             return title
         started = _date(str(recording.get("started_at") or ""))
         return (
@@ -780,22 +781,26 @@ class MeetingArchive:
             for item in frames
         ]
         visible = [value for value in visible if value and "Meeting Copilot" not in value and "MeetOnTrack" not in value]
+        candidates = [title]
         if visible:
-            most_common = Counter(visible).most_common(1)[0][0]
-            if cls._is_generic_title(title) and not cls._is_generic_title(most_common):
-                title = most_common
-        if cls._is_generic_title(title) and recording:
-            recording_title = recording["folder"].split(" ", 1)[-1]
-            if not cls._is_generic_title(recording_title):
-                title = recording_title
-        return cls._speaker_title(snapshot) if cls._is_generic_title(title) else title
+            candidates.append(Counter(visible).most_common(1)[0][0])
+        if recording:
+            candidates.append(recording["folder"].split(" ", 1)[-1])
+        for candidate in candidates:
+            if not cls._is_generic_title(candidate):
+                return candidate
+        # Keep the original app title for chunk matching, source signatures and CRM memory.
+        return next((value for value in candidates if default_app(value)), "") or cls._speaker_title(snapshot)
 
     def display_title(self, snapshot: dict, frames: list[dict] | None = None) -> str:
         """Human meeting title for live UI; never expose a browser helper process."""
         meeting_id = str(snapshot.get("meeting_id") or "")
         if frames is None:
             frames = [item for item in self.frames if str(item.get("meeting_id") or "") == meeting_id]
-        return self._best_title(snapshot, frames, None)
+        title = self._best_title(snapshot, frames, None)
+        if app := default_app(title):
+            return self._app_title(app, {**snapshot, "title": title, "frames": frames, "transcript": snapshot.get("segments", [])})
+        return title
 
     def _known_ids(self) -> set[str]:
         ids = {
@@ -1021,6 +1026,8 @@ class MeetingArchive:
         preferences = _json(self.archive_root / _safe(detail["meeting_id"]) / "library.json", {})
         if isinstance(preferences, dict) and preferences.get("title"):
             detail["title"] = str(preferences["title"])[:200]
+        elif app := default_app(detail["source_title"]):
+            detail["title"] = self._app_title(app, detail)
         journal = detail.get("journal", [])
         points = [self._brief_line(item.get("text")) for item in journal
                   if item.get("category") in {"FACT", "DECISION", "COMMITMENT"}]
@@ -1252,6 +1259,15 @@ class MeetingArchive:
         canonical["fact_checks"] = [item for item in canonical["fact_checks"] if f"fact:{item.get('id')}" not in removed]
         canonical["after_edits"] = {key: after[key] for key in ("summary", "next_steps", "removed") if after[key]}
         self._name_zoom_host(canonical)
+        if len(chain) > 1 and (app := default_app(canonical["source_title"])):
+            # Use all chunks for the generated title, preserving an explicit rename.
+            for chunk in reversed(chain):
+                preferences = _json(self.archive_root / chunk["meeting_id"] / "library.json", {})
+                if isinstance(preferences, dict) and preferences.get("title"):
+                    canonical["title"] = chunk["title"]
+                    break
+            else:
+                canonical["title"] = self._app_title(app, canonical)
         return canonical
 
     @staticmethod
@@ -3219,16 +3235,50 @@ class MeetingArchive:
                          if line]
         return followups[:5]
 
+    def _meeting_people(self, detail: dict) -> tuple[list[str], str]:
+        directory = detail.get("recording_dir")
+        speakers = _json(Path(directory) / "speakers.json", {}) if directory else {}
+        me = str(((speakers.get("speakers") or {}).get("me") or {}).get("name") or "") if isinstance(speakers, dict) else ""
+        owners = [detail.get("speaker_names", {}).get("self"), me, *self.owner_names()]
+        owners.extend(s.get("speaker") for s in detail.get("transcript", []) if s.get("source") == "microphone")
+        owners = [name.strip() for name in owners if self._known_speaker(name)]
+        ranked, _ = self._front_participants(detail)
+        # Old recordings may have no self label. Only use a Zoom host also seen off the far track.
+        source = detail.get("source_title") or detail.get("title") or ""
+        if not owners and (host := re.fullmatch(r"(.+)['’]s Zoom Meeting", source.removesuffix(" 🔊"), re.I)):
+            if any(p["name"] == host[1] and not p["speech"] and p["seen"] & {"кадр встречи", "аккаунт Zoom"}
+                   for p in ranked):
+                owners.append(host[1])
+        mine = {name.split()[0].casefold() for name in owners}
+        # A panel or slide alone is not attendance. Repeated active tiles can confirm a silent guest.
+        tiles = Counter(f.get("speaker") for f in detail.get("frames", []) if f.get("speaker"))
+        confirmed = {s.get("speaker") for s in detail.get("transcript", [])
+                     if s.get("speaker_confidence") not in ZOOM_OCR_SPEAKERS}
+        people = []
+        for item in ranked:
+            name = item["name"]
+            if name.split()[0].casefold() in mine:
+                continue
+            if name not in confirmed and not item["seen"] & {"контекст встречи", "чат"}:
+                if tiles[name] < 2 or (name.isupper() and len(name) <= 4):
+                    continue  # Short OCR fragments can also label a few transcript lines.
+                if not item["speech"] and "аккаунт Zoom" not in item["seen"]:
+                    continue
+            people.append(name)
+        return people[:3], next(iter(owners), "")
+
+    def _app_title(self, app: str, detail: dict) -> str:
+        people, owner = self._meeting_people(detail)
+        if people:
+            return f"{app}: {', '.join(people)}" + (f" — {owner}" if owner else "")
+        started = _date(str(detail.get("started_at") or ""))
+        return f"{app}: {started.astimezone():%d.%m.%Y %H:%M}" if started else app
+
     def mail_identity(self, detail: dict) -> tuple[str, list[str]]:
         """Subject and body header of a report message: who, about what, when (MEETONTRACK-241).
 
         The window title ("Claude Code") says nothing about the call; names and the gist do."""
-        speakers = _json(Path(str(detail.get("recording_dir") or "")) / "speakers.json", {})
-        me = str(((speakers.get("speakers") or {}).get("me") or {}).get("name") or "") if isinstance(speakers, dict) else ""
-        mine = {name.split()[0].casefold() for name in (me, *(str(item.get("speaker") or "") for item in
-                detail.get("transcript", []) if item.get("source") == "microphone")) if name.strip()}
-        ranked, _ = self._front_participants(detail)
-        people = [item["name"] for item in ranked if item["name"].split()[0].casefold() not in mine][:3]
+        people, _ = self._meeting_people(detail)
         note = self._recorder_note(detail)
         about = " ".join(note[0]) if note else ""
         gist = re.split(r"(?<=[.!?])\s", about.strip(), maxsplit=1)[0] or next(iter(self.report_summary(detail)), "")

@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from datetime import datetime
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -29,6 +30,39 @@ class MeetingLibraryTests(unittest.TestCase):
             {"id": "fact", "meeting_id": "example", "category": "FACT", "text": "A pilot was discussed.", "created_at": "2026-10-16T10:01:00Z"},
             {"id": "question", "meeting_id": "example", "category": "ASK", "text": "Who will approve the integration?", "created_at": "2026-10-16T10:02:00Z"},
             {"id": "resolved", "meeting_id": "example", "category": "ASK", "text": "When will the pilot start?", "status": "resolved"}]}))
+
+    def test_app_titles_use_participants_without_changing_the_chunk_key(self):
+        self.archive.owner_names = lambda: ["Bob Ray"]
+        self.archive.frames_provider = lambda: [{"meeting_id": "example", "speaker": "Slide Heading"}]
+        for title in ("Bob Ray's Zoom Meeting", "Конференция Zoom – Bob Ray", "Bob Ray’s Personal Meeting Room"):
+            self.archive.sync_transcript({**self.snapshot, "meeting": title, "segments": [
+                {"timestamp": "2026-10-16T10:01:00Z", "source": "microphone", "speaker": "Bob Ray", "text": "Hi"},
+                {"timestamp": "2026-10-16T10:01:01Z", "source": "system", "speaker": "Ann Lee", "text": "Hello"}]})
+            detail = self.archive.report_detail("example")
+            self.assertEqual(detail["source_title"], title)
+            self.assertEqual(detail["title"], "Zoom: Ann Lee — Bob Ray")
+            self.assertEqual(self.archive.list_meetings()[0]["title"], detail["title"])
+        self.assertEqual(self.archive._delivery_label("example")["title"], detail["title"])
+        self.assertEqual(self.archive.rename_meeting("example", "My title")["title"], "My title")
+
+    def test_zoom_host_and_guest_need_corroboration_for_old_recordings(self):
+        snapshot = {**self.snapshot, "meeting": "Bob Ray's Zoom Meeting", "segments": [
+            {"source": "system", "speaker": "Ann Lee", "text": "Hi"},
+            {"source": "system", "speaker": "XZZ", "text": "Yes", "speaker_confidence": "zoom-floating-speaker"}]}
+        panel = {"participant_platform": "zoom", "participant_labels": ["Bob Ray", "Slide Heading", "Jo Hart", "XZZ"]}
+        frames = [dict(panel, speaker="Jo Hart"), dict(panel, speaker="XZZ")] * 2
+        self.assertEqual(self.archive.display_title(snapshot, frames), "Zoom: Ann Lee, Jo Hart — Bob Ray")
+
+    def test_default_app_date_or_real_event(self):
+        when = datetime.fromisoformat(self.snapshot["started_at"].replace("Z", "+00:00")).astimezone()
+        for title, app in [("Zoom Meeting", "Zoom"), ("Yandex Telemost", "Yandex Telemost"),
+                           ("Microsoft Teams", "Microsoft Teams"), ("Google Meet", "Google Meet"),
+                           ("Meet - abc-defg-hij", "Google Meet")]:
+            snapshot = {**self.snapshot, "meeting": title, "segments": []}
+            self.assertEqual(self.archive.display_title(snapshot, [{"speaker": "Single Frame"}]),
+                             f"{app}: {when:%d.%m.%Y %H:%M}")
+            self.assertEqual(self.archive.display_title(snapshot, [{"window_title": "Pilot webinar"}]), "Pilot webinar")
+        self.assertEqual(self.archive.display_title(self.snapshot, [{"window_title": "Zoom Meeting"}]), "Customer discussion")
 
     def test_search_matches_contents_speaker_and_title_but_never_returns_full_transcript(self):
         for query in ["LIGHTHOUSE", "alice", "customer", "pilot"]:
@@ -100,6 +134,18 @@ class MeetingLibraryTests(unittest.TestCase):
             with self.subTest(identity=identity, title=title):
                 with self.assertRaises(ValueError):
                     self.archive.rename_meeting(identity, title)
+
+    def test_zoom_chunks_with_different_display_titles_still_join(self):
+        first = dict(self.snapshot, meeting="Zoom Meeting", recording_dir=str(self.root / "recordings/one"))
+        self.archive.sync_transcript(first)
+        self.archive.sync_transcript(dict(first, meeting_id="second", recording_dir=str(self.root / "recordings/two"),
+                                          started_at="2026-10-16T10:12:30Z", updated_at="2026-10-16T10:25:00Z",
+                                          segments=[{"speaker": "Jo", "text": "Hi", "timestamp": "2026-10-16T10:13:00Z"}]))
+        report = self.archive.report_detail("example")
+        self.assertEqual(report["source_meeting_ids"], ["example", "second"])
+        self.assertEqual(report["title"], "Zoom: Alice, Jo")
+        self.archive.rename_meeting("example", "Pilot")
+        self.assertEqual(self.archive.report_detail("example")["title"], "Pilot")
 
     def test_rename_does_not_change_continuous_recording_chain(self):
         first = dict(self.snapshot, recording_dir=str(self.root / "recordings/one"))

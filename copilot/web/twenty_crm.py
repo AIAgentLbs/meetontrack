@@ -20,6 +20,8 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
+from meeting_titles import default_app
+
 KEY_SERVICE = "com.aiagentlbs.meetontrack.twenty"
 KEY_FILE = "twenty-key.dpapi"
 
@@ -323,6 +325,8 @@ def domains(attendees: list[str]) -> list[str]:
 def memory_keys(attendees: list[str], title: str = "") -> list[str]:
     emails = [a.strip().lower() for a in attendees if isinstance(a, str) and EMAIL.fullmatch(a.strip().lower())]
     keys = [f"email:{e}" for e in dict.fromkeys(emails)] + [f"domain:{d}" for d in domains(attendees)]
+    if default_app(title):
+        return keys
     recurring = normalize_title(title)
     return keys + ([f"title:{recurring}"] if len(recurring) >= 3 and not GENERIC_TITLE.fullmatch(recurring) else [])
 
