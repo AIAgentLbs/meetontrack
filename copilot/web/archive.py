@@ -39,7 +39,7 @@ from meeting_boundaries import interval_contains
 from live_translation import echoes
 from after_state import AfterState
 from respell import original_segments, respell_segments
-from zoom_participants import zoom_label_counts
+from zoom_participants import ZOOM_OCR_SPEAKERS, zoom_label_counts, zoom_name, zoom_segments
 
 
 ZOOM_ROOM = re.compile(r"^(.{2,80}?)['’]s Personal Meeting Room\b")
@@ -292,6 +292,8 @@ class MeetingArchive:
         return values[filename]
 
     def annotate_speakers(self, snapshot: dict, *, not_by_id: frozenset[str] | set[str] = frozenset()) -> dict:
+        if snapshot.get("frames"):
+            snapshot = {**snapshot, "segments": zoom_segments(snapshot["segments"], snapshot["frames"], self.owner_names())}
         return self.speaker_edits.annotate(snapshot, not_by_id=not_by_id)
 
     @property
@@ -3021,7 +3023,7 @@ class MeetingArchive:
             if "@" not in name and len(name) <= 80 and cls._known_speaker(name):
                 person(name)["seen"].add("приглашение в календаре")
 
-        for item in detail.get("transcript", []):
+        for item in zoom_segments(detail.get("transcript", []), detail.get("frames", [])):
             name = str(item.get("speaker") or "").strip()
             if name:
                 speech_by_label[name.casefold()] += len(str(item.get("text") or ""))
@@ -3034,6 +3036,8 @@ class MeetingArchive:
         accounts = Counter()
         for item in detail.get("frames", []):
             name = str(item.get("speaker") or "").strip()
+            if item.get("speaker_confidence") in ZOOM_OCR_SPEAKERS or item.get("participant_platform") == "zoom":
+                name = zoom_name(name)
             if cls._known_speaker(name):
                 person(name)["seen"].add("активная плитка Meet" if item.get("speaker_confidence") == "meet-active-tile" else "кадр встречи")
             if item.get("participant_platform") != "zoom":

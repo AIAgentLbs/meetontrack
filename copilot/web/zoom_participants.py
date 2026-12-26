@@ -12,11 +12,29 @@ ZOOM_CONTROL_LABELS = {
     "ai companion", "meeting summary", "view options", "stop share", "stop sharing",
     "security", "raise hand", "включить звук", "выключить звук", "начать видео",
     "остановить видео", "участники", "чат", "демонстрация экрана", "запись",
-    "реакции", "ещё", "еще", "выйти", "завершить",
+    "invite", "mute all", "unmute all", "ask all to unmute", "rename",
+    "пригласить", "выключить звук для всех", "включить звук для всех", "попросить всех включить звук",
+    "переименовать", "дополнительно", "реакции", "ещё", "еще", "выйти", "завершить",
 }
 ZOOM_OVERLAYS = {"talking", "recording", "gallery view", "speaker view", "zoom meeting", "zoom workplace"}
 SHARING = re.compile(r"you are viewing|is sharing|you are screen sharing|stop shar(?:e|ing)|view options|"
                      r"демонстрирует экран|остановить демонстрацию|вы просматриваете экран", re.I)
+
+
+ZOOM_OCR_SPEAKERS = {"visual-active-speaker", "zoom-floating-speaker"}
+_ROLE = re.compile(r"\s*\((?:guest|host|co-host|me|гость|организатор|соорганизатор|я)\)$", re.I)
+
+
+def zoom_name(text: str) -> str:
+    """MEETONTRACK-296: the participants panel leaks buttons and cropped text into account chips."""
+    text = _ROLE.sub("", text.strip())
+    if text.casefold() in ZOOM_CONTROL_LABELS or text.casefold() in ZOOM_OVERLAYS:
+        return ""
+    prefix, _, rest = text.partition(" ")
+    rest = rest.lstrip()
+    if len(prefix) <= 4 and prefix.isalpha() and prefix.islower() and rest[:1].isupper():
+        text = rest
+    return "" if text.casefold() in ZOOM_CONTROL_LABELS else text
 
 
 def _label_fragment_of(short: str, full: str) -> bool:
@@ -81,7 +99,8 @@ def zoom_participant_labels(observations: list[dict]) -> list[str]:
         # A slide can contain aligned rows of names. Abstain while sharing is visible.
         if SHARING.search(text):
             return []
-        if text.casefold() in ZOOM_CONTROL_LABELS or text.casefold() in ZOOM_OVERLAYS or not 2 <= len(text) <= 42:
+        text = zoom_name(text)
+        if not 2 <= len(text) <= 42:
             continue
         if not 1 <= len(text.split()) <= 4 or not all(c.isalpha() or c in " .'-’" for c in text):
             continue  # Includes counters and the separate Talking: overlay.
@@ -104,7 +123,7 @@ def zoom_participant_labels(observations: list[dict]) -> list[str]:
 
 
 def zoom_label_counts(frames: list[dict], owner_names=()) -> Counter:
-    rows = [{name.strip() for name in frame["participant_labels"] if isinstance(name, str) and name.strip()}
+    rows = [{clean for name in frame["participant_labels"] if isinstance(name, str) and (clean := zoom_name(name))}
             for frame in frames
             if frame.get("participant_platform") == "zoom" and frame.get("participant_labels")]
     names = set().union(*rows)
@@ -118,8 +137,51 @@ def zoom_label_counts(frames: list[dict], owner_names=()) -> Counter:
 
 
 def zoom_one_to_one_name(frames: list[dict], owner_names: list[str]) -> str:
-    counts = zoom_label_counts(frames, owner_names)
+    return _single_account(zoom_label_counts(frames, owner_names))
+
+
+def _single_account(counts: Counter) -> str:
     if len(counts) != 1:
         return ""
-    name, seen = counts.popitem()
+    name, seen = next(iter(counts.items()))
     return name if seen >= 2 else ""
+
+
+def zoom_segments(segments: list[dict], frames: list[dict], owners=()) -> list[dict]:
+    """Use one repeated Zoom account for one inferred far voice, including archived transcripts."""
+    counts = zoom_label_counts(frames, owners)
+    if not counts and not any(s.get("speaker_confidence") in ZOOM_OCR_SPEAKERS for s in segments):
+        return segments
+    account = _single_account(counts)
+    result = list(segments)
+    remote = []
+    slots: dict[str, set[str]] = {}
+    for i, segment in enumerate(segments):
+        if segment.get("source") != "system" or segment.get("speaker_identity") in {"manual", "unverified"}:
+            continue
+        if segment.get("speaker_confidence") in ZOOM_OCR_SPEAKERS:
+            segment = {**segment, "speaker": zoom_name(segment.get("speaker") or "")}
+            result[i] = segment
+        remote.append(i)
+        if voice := segment.get("voice_id"):
+            slots.setdefault(voice, set()).add(segment.get("speaker") or "")
+
+    aliases = {result[i]["speaker"].casefold() for i in remote if result[i].get("speaker")} - {account.casefold()}
+    if not account or len(slots) > 1 or len(aliases) > 1:
+        # A shared audio slot must not collapse two distinct Zoom accounts in the speaker list.
+        shared = {voice for voice, names in slots.items() if len(names.intersection(counts)) > 1}
+        for i in remote:
+            if result[i].get("voice_id") in shared and result[i].get("speaker") in counts:
+                result[i] = dict(result[i])
+                result[i].pop("voice_id")
+        return result
+
+    for i in remote:
+        segment = result[i]
+        if segment.get("speaker_confidence") in {None, "", "recorder-naming", "calendar-one-on-one", "acoustic-diarization"}:
+            segment = {**segment, "speaker": account, "speaker_confidence": "zoom-one-on-one"}
+        # The speaker list keys diarized lines by voice ID and other lines by name.
+        if slots and segment.get("speaker") == account and not segment.get("voice_id"):
+            segment = {**segment, "voice_id": next(iter(slots))}
+        result[i] = segment
+    return result

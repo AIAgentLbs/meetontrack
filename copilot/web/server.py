@@ -62,8 +62,8 @@ from journal_links import URL_RE, LINK_CATEGORIES, call_link, collapse_links
 from recording_health import default_guard, read_json
 from meet_participants import meet_active_speaker, meet_one_to_one_name, meet_participant_labels
 from teams_participants import teams_one_to_one_name, teams_participant_labels
-from zoom_participants import (ZOOM_CONTROL_LABELS, is_zoom_meeting, snap_zoom_label, zoom_one_to_one_name,
-                               zoom_participant_labels)
+from zoom_participants import (ZOOM_OCR_SPEAKERS, is_zoom_meeting, snap_zoom_label, zoom_name,
+                               zoom_participant_labels, zoom_segments)
 from first_run import AIReadiness
 from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, SignIns
 import contact_cards
@@ -1522,9 +1522,6 @@ class TranscriptState:
             self.trigger.clear()
 
 
-ZOOM_OCR_SPEAKERS = {"visual-active-speaker", "zoom-floating-speaker"}
-
-
 def snap_zoom_speakers(frames: list[dict]) -> list[dict]:
     """MEETONTRACK-91: the highlighted Zoom tile's label is OCR'd worst (green
     border, mixed Cyrillic/Latin). Replace a garbled speaker with the one full
@@ -1550,8 +1547,7 @@ def snap_zoom_speakers(frames: list[dict]) -> list[dict]:
         if key not in snapped:
             meeting = [labels for _, labels in seen.get(key[0], [])]
             snapped[key] = snap_zoom_label(speaker, meeting)
-        if snapped[key]:
-            frame["speaker"] = snapped[key]
+        frame["speaker"] = zoom_name(snapped[key] or speaker)
     return frames
 
 
@@ -1766,13 +1762,12 @@ class MeetingFrames:
                 if any(str(item.get("text", "")).endswith("app.zoom.us") and float(item.get("y", 0)) > 0.75
                        for item in observations):
                     labels = [
-                        (float(item.get("y", 0)), str(item.get("text", "")).strip(" :;,.%🔇🎙"))
+                        (float(item.get("y", 0)), zoom_name(str(item.get("text", "")).strip(" :;,.%🔇🎙")))
                         for item in observations
                         if float(item.get("y", 1)) < 0.2 and float(item.get("x", 1)) < 0.4
                     ]
                     labels = [(y, text) for y, text in labels
-                              if 2 <= len(text) <= 42 and all(c.isalpha() or c in " .'-’" for c in text)
-                              and text.casefold() not in ZOOM_CONTROL_LABELS]
+                              if 2 <= len(text) <= 42 and all(c.isalpha() or c in " .'-’" for c in text)]
                     if labels:
                         return max(labels)[1], "zoom-floating-speaker"
                 return "", ""
@@ -1950,14 +1945,15 @@ class MeetingFrames:
         # Repeated account chips outrank inferred names, never a correction (MEETONTRACK-262, MEETONTRACK-197).
         owners = PLANS.calendar.known_owner()["names"] if PLANS.calendar else []
         meet_name = meet_one_to_one_name(meeting_frames, owners) if PLANS.calendar else ""
-        account = meet_name or zoom_one_to_one_name(meeting_frames, owners)
-        if account and len(acoustic_slots) <= 1:
+        if not meet_name:
+            segments = transcript["segments"] = zoom_segments(segments, meeting_frames, owners)
+        elif len(acoustic_slots) <= 1:
             for segment in segments:
                 if segment.get("source") == "system" and segment.get("speaker_identity") != "manual" and \
                         segment.get("speaker_confidence") in {None, "", "recorder-naming", "calendar-one-on-one",
                                                               "acoustic-diarization"}:
-                    segment["speaker"] = account
-                    segment["speaker_confidence"] = "meet-one-on-one" if meet_name else "zoom-one-on-one"
+                    segment["speaker"] = meet_name
+                    segment["speaker_confidence"] = "meet-one-on-one"
 
         # A speech model without diarization labels all call audio as one
         # voice. When frames show two or more different people talking, that

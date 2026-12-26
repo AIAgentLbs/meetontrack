@@ -116,9 +116,9 @@ class VisualSpeakerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             result = MeetingFrames._speaker_from_frame(self.blank_frame(directory), [
                 {"text": "°. app.zoom.us", "y": 0.866, "x": 0.084},
-                {"text": "Mike Shishkin", "x": 0.066, "y": 0.113, "width": 0.18},
+                {"text": "Lina Mossvale(Guest)", "x": 0.066, "y": 0.113, "width": 0.18},
             ])
-        self.assertEqual(result, ("Mike Shishkin", "zoom-floating-speaker"))
+        self.assertEqual(result, ("Lina Mossvale", "zoom-floating-speaker"))
 
     def test_floating_window_toolbar_caption_is_not_the_speaker(self):
         with tempfile.TemporaryDirectory() as directory:

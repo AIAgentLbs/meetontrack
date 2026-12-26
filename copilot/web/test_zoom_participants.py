@@ -39,6 +39,45 @@ class ZoomParticipantTests(unittest.TestCase):
                                   chip("Quarterly Goals", .31, .37), chip("Project Overview", .03, .12, .42)]
         self.assertEqual(zoom_participant_labels(observations), [OWNER, GUEST])
 
+    def test_panel_controls_cropped_prefixes_and_roles(self):
+        controls = ["Invite", "Mute All", "Unmute All", "Ask All to Unmute", "Rename", "More",
+                    "Пригласить", "Выключить звук для всех", "Включить звук для всех",
+                    "Попросить всех включить звук", "Переименовать", "Ещё"]
+        self.assertEqual(zoom_participant_labels(TOOLBAR + list(map(chip, controls))), [])
+        for prefix in ("il", "ail", "al", "all"):
+            self.assertEqual(zoom_participant_labels(TOOLBAR + [chip(prefix + " " + GUEST)]), [GUEST])
+        for suffix in ("(Guest)", " (Host)", "(Co-host)", " (me)", "(Гость)", " (Организатор)", "(Соорганизатор)", " (я)"):
+            self.assertEqual(zoom_participant_labels(TOOLBAR + [chip(GUEST + suffix)]), [GUEST])
+
+    def test_archived_panel_and_floating_speaker_are_one_guest(self):
+        # MEETONTRACK-296: the same voice occurs with a recorder name, an acoustic slot and a tile name.
+        frames = [frame("Invite", "Mute All", prefix + " " + GUEST) for prefix in ("il", "ail", "al", "all")]
+        frames += [{"speaker": name, "speaker_confidence": "zoom-floating-speaker"}
+                   for name in (OWNER, GUEST + "(Guest)")]
+        lines = [{"source": "microphone", "text": "Hi"},
+                 {"source": "system", "speaker": "Лина", "speaker_confidence": "recorder-naming", "text": "Hello"},
+                 {"source": "system", "speaker": "Лина", "speaker_confidence": "acoustic-diarization",
+                  "voice_id": "remote-1", "text": "Here"},
+                 {"source": "system", "speaker": GUEST + "(Guest)", "speaker_confidence": "zoom-floating-speaker",
+                  "text": "Yes"}]
+        people, main = MeetingArchive._front_participants({"frames": frames, "transcript": lines})
+        self.assertEqual([p["name"] for p in people], [GUEST, OWNER])
+        self.assertEqual(main, GUEST)
+        self.assertEqual(people[0]["seen"], {"стенограмма", "кадр встречи", "аккаунт Zoom"})
+        archive = MeetingArchive(*(self.root / name for name in ("recordings", "archive", "reports", "config")))
+        result = archive.annotate_speakers({"meeting_id": "pilot", "frames": frames, "segments": lines})
+        self.assertEqual([(p["name"], p["count"]) for p in result["speakers"]], [("Я", 1), (GUEST, 3)])
+        self.assertEqual({s["speaker"] for s in result["segments"][1:]}, {GUEST})
+        self.assertEqual(lines[1]["speaker"], "Лина")
+
+    def test_two_remote_people_keep_their_own_names(self):
+        frames = [frame(OWNER + " (Host)", "ail " + GUEST, OTHER + "(Guest)")] * 2
+        lines = [{"source": "system", "speaker": GUEST + "(Guest)", "speaker_confidence": "zoom-floating-speaker"},
+                 {"source": "system", "speaker": OTHER, "speaker_confidence": "recorder-naming"}]
+        people, _ = MeetingArchive._front_participants({"frames": frames, "transcript": lines})
+        self.assertEqual({p["name"] for p in people}, {OWNER, GUEST, OTHER})
+        self.assertEqual([s["speaker"] for s in self.annotate(frames, *lines)], [GUEST, OTHER])
+
     def test_speaker_view_requires_meeting_evidence(self):
         main = [chip(GUEST), chip("Talking: " + OTHER, .5, .76)]
         self.assertEqual(zoom_participant_labels(main + TOOLBAR), [GUEST])
