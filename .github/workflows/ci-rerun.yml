@@ -1,5 +1,6 @@
 # MEETONTRACK-292: hosted macOS arm64 runners are sometimes unavailable; GitHub then cancels
-# the queued job after 15 minutes ("not acquired by Runner"). Rerun the cancelled jobs, at most twice.
+# the queued job after 15 minutes ("not acquired by Runner") and calls the whole run a failure.
+# Rerun such a run, at most twice. A run with a job that really failed is left alone.
 name: CI rerun
 on:
   workflow_run:
@@ -9,9 +10,16 @@ permissions:
   actions: write
 jobs:
   rerun:
-    if: github.event.workflow_run.conclusion == 'cancelled' && github.event.workflow_run.run_attempt < 3
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 3
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id }}
     steps:
-      - run: gh run rerun "${{ github.event.workflow_run.id }}" --failed -R "${{ github.repository }}"
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - run: |
+          jobs="$(gh api "repos/$GH_REPO/actions/runs/$RUN/jobs" --jq '.jobs[].conclusion')"
+          echo "$jobs"
+          if grep -qx cancelled <<<"$jobs" && ! grep -qxE 'failure|timed_out' <<<"$jobs"; then
+            gh run rerun "$RUN" --failed
+          fi
