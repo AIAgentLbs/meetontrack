@@ -27,11 +27,13 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
   delayed the send; `_continuous_chain` now builds only calls within a day.
 - [x] MEETONTRACK-288 (P2, Review): the Pillow advisory without a fix is excepted in `osv-scanner.toml` until 2027-03-23; remove it once Pillow ships a fix.
 - [ ] MEETONTRACK-289 (released in 0.1.52, in Review, P0): tags sit on the pin commit; release-tag-pins passed on the 0.1.52 tags.
-- [ ] MEETONTRACK-290 (released in 0.1.52, Ready to deploy, P1): idle CPU was the Python server rebuilding 29 old undeliverable reports every minute (134f6d2); post-call work keeps low priority (8cb5844). Review after the owner's Mac runs 0.1.52.
+- [ ] MEETONTRACK-290 (reopened 2026-12-26 on 0.1.53, In Progress, P1: archive_loop re-reads every meeting.json each 10 s; first fix released in 0.1.52): idle CPU was the Python server rebuilding 29 old undeliverable reports every minute (134f6d2); post-call work keeps low priority (8cb5844). Review after the owner's Mac runs 0.1.52.
 - [ ] MEETONTRACK-291 (released in 0.1.52, in Review, P1): "No CRM" closes the CRM reminder; nothing found in the CRM still alerts.
 - [ ] MEETONTRACK-294 (released in 0.1.53, in Review, P1): the CRM record picker also searches people (Latin/Cyrillic), tidy picker layout.
 - [ ] MEETONTRACK-295 (released in 0.1.53, in Review, P1): "Create in CRM" adds the person from the report and attaches the call; search shows 10 per kind.
 - [ ] MEETONTRACK-296 (released in 0.1.53, in Review, P0): Zoom 1:1 report lists the two people; Review after the 2026-12-25 report is rebuilt on the owner's Mac.
+- [ ] MEETONTRACK-297 (0d9a350, Ready to deploy, P1): Past calls covers the After view instead of opening under it.
+- [ ] MEETONTRACK-298 (da4bd5e, f2149aa, Ready to deploy, P1): default Zoom/Meet/Teams/Telemost titles become "Zoom: names - owner"; they no longer give a CRM memory key.
 - [ ] MEETONTRACK-281 (P1): few screenshots when the slides stay unchanged, partial files left behind.
 - [ ] MEETONTRACK-285 (P1): leftover screenshots on disk; speaker names taken from slide text.
 - [ ] MEETONTRACK-286 (P2): false English phrases on the microphone track of a Russian call.
