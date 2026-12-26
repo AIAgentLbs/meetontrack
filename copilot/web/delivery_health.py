@@ -71,9 +71,11 @@ class DeliveryHealth:
     mail_auth_reasons = {"authorization_expired", "authorization_required", "authorization_missing",
                          "permission_missing", "smtp_auth_failed"}
 
-    def __init__(self, reports_root: Path, state_file: Path, retry_days: int = 3, archive_root: Path | None = None):
+    def __init__(self, reports_root: Path, state_file: Path, retry_days: int = 3,
+                 archive_root: Path | None = None, meeting_header=_read):
         self.reports_root = reports_root
         self.archive_root = archive_root or reports_root.parent / "archive"
+        self.meeting_header = meeting_header
         self.state_file = state_file
         self.retry_days = retry_days
         self.lock = threading.RLock()
@@ -134,7 +136,7 @@ class DeliveryHealth:
                 # channel was turned on; such a report is not a failed delivery.
                 boundary = _date(settings.get(("email" if channel == "gmail" else channel) + "_enabled_at"))
                 if boundary and raw in {None, "not_configured"} and not report.get("report_missing"):
-                    meeting_start = _date(_read_unchanged(self.archive_root / path.parent.name / "meeting.json").get("started_at"))
+                    meeting_start = _date(self.meeting_header(self.archive_root / path.parent.name / "meeting.json").get("started_at"))
                     if (meeting_start or started or generated or boundary) < boundary:
                         continue
                 if expired and raw in {None, "not_configured"} and not report.get("report_missing"):

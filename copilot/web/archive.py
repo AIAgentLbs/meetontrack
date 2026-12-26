@@ -247,13 +247,15 @@ class MeetingArchive:
         self._report_gates: dict[str, threading.Lock] = {}
         self.delivery_settings = DeliverySettings(config_root, self.lock)
         self._index_state = threading.local()
+        self._header_lock = threading.Lock()
+        self._headers: dict[Path, tuple[tuple[int, int], dict]] = {}
         self.speaker_edits = SpeakerEdits(archive_root)
         # The person's hold, send now, edits and removals per report (MEETONTRACK-163).
         self.after = AfterState(reports_root)
         # Called with the meeting id once a report is made (the Markdown copy, MEETONTRACK-219).
         self.after_report: Callable[[str], None] | None = None
         self.delivery_monitor = DeliveryHealth(
-            reports_root, config_root / "delivery-health.json", self.delivery_retry_days, archive_root
+            reports_root, config_root / "delivery-health.json", self.delivery_retry_days, archive_root, self._meeting_header
         )
         # ponytail: names cached for the process lifetime; a rename shows after restart.
         self._delivery_labels: dict[str, dict] = {}
@@ -422,6 +424,26 @@ class MeetingArchive:
             for part in boundaries.project(physical):
                 self.sync_transcript(part)
 
+    @staticmethod
+    def _attendee_version(snapshot: dict) -> str:
+        # The calendar may answer after the recorder wrote the transcript.
+        if not snapshot.get("remote_attendees"):
+            return ""
+        return ":" + hashlib.sha256("\n".join(map(str, snapshot["remote_attendees"])).encode()).hexdigest()[:12]
+
+    @staticmethod
+    def _recorder_version(directory: str, attendee_version: str) -> str:
+        try:
+            stat = (Path(directory) / "transcript.json").stat()
+        except OSError:
+            return ""
+        version = f"{stat.st_size}:{stat.st_mtime_ns}"
+        try:  # The recorder names speakers after the transcript: re-read when it does (MEETONTRACK-197).
+            version += f":{(Path(directory) / 'speakers.json').stat().st_mtime_ns}"
+        except OSError:
+            pass
+        return version + attendee_version
+
     def import_final_transcript(self, snapshot: dict) -> bool:
         """Replace a finished meeting's live text with the recorder's final transcript.
 
@@ -433,18 +455,8 @@ class MeetingArchive:
         if snapshot.get("status") != "finished" or not directory or (
                 snapshot.get("explicit_boundary") and not interval.get("end")):
             return False
-        try:
-            stat = (Path(directory) / "transcript.json").stat()
-        except OSError:
-            return False
-        version = f"{stat.st_size}:{stat.st_mtime_ns}"
-        try:  # The recorder names speakers after the transcript: re-read when it does (MEETONTRACK-197).
-            version += f":{(Path(directory) / 'speakers.json').stat().st_mtime_ns}"
-        except OSError:
-            pass
-        if snapshot.get("remote_attendees"):  # the calendar answers during the call, rarely after it
-            version += ":" + hashlib.sha256("\n".join(map(str, snapshot["remote_attendees"])).encode()).hexdigest()[:12]
-        if snapshot.get("final_transcript") == version:
+        version = self._recorder_version(directory, self._attendee_version(snapshot))
+        if not version or snapshot.get("final_transcript") == version:
             return False
         if snapshot.get("explicit_boundary"):
             # A split meeting is its own part of the physical recording's final transcript.
@@ -565,18 +577,29 @@ class MeetingArchive:
 
     def create_due_report(self, meeting_id: str) -> bool:
         """Create a report the meeting still needs; send it only inside the delivery window."""
-        identity = self.report_identity(meeting_id)
+        detail = self._due_report_detail(meeting_id)
+        if not detail:
+            return False
+        self.generate_report(meeting_id, on_request=not self._in_delivery_window(detail))
+        return True
+
+    @_shared_indexes
+    def _due_report_detail(self, meeting_id: str) -> dict | None:
+        with self.lock:
+            detail = self.report_detail(meeting_id)
+        if not detail:
+            return None
+        identity = _safe(str(detail.get("meeting_id") or meeting_id))
         failure = self.reports_root / identity / REPORT_FAILURE
         if self._report_failed_recently(identity):
-            return False
-        if not self.needs_report(meeting_id):
-            if failure.exists() and self._report_current(identity):
+            return None
+        if not self.needs_report(meeting_id, detail):
+            if failure.exists() and self._report_current(identity, detail):
                 failure.unlink(missing_ok=True)  # The report on disk is current: nothing failed is missing.
-                return False
-            if not failure.exists() or not self._report_retry_ready(meeting_id):
-                return False
-        self.generate_report(meeting_id, on_request=not self._in_delivery_window(self.report_detail(meeting_id) or {}))
-        return True
+                return None
+            if not failure.exists() or not self._report_retry_ready(meeting_id, detail):
+                return None
+        return detail
 
     def _in_delivery_window(self, detail: dict) -> bool:
         """The call is recent enough to be sent on its own (and memo-checked)."""
@@ -595,19 +618,18 @@ class MeetingArchive:
             detail = self.report_detail(meeting_id)
         return _safe(str((detail or {}).get("meeting_id") or meeting_id))
 
-    def _report_current(self, identity: str) -> bool:
+    def _report_current(self, identity: str, detail: dict | None = None) -> bool:
         report = _json(self.reports_root / identity / "report.json", {})
-        detail = self.report_detail(identity)
+        if detail is None:
+            detail = self.report_detail(identity)
         return bool(isinstance(report, dict) and report.get("html") and report.get("pdf") and detail
                     and Path(str(report.get("pdf_path") or "")).is_file()
                     and report.get("source_signature") == self.source_signature(detail))
 
-    def _report_retry_ready(self, meeting_id: str) -> bool:
+    def _report_retry_ready(self, meeting_id: str, detail: dict) -> bool:
         """A failed report is retried on its own only once the call is over, like any report."""
-        snapshot = _json(self.archive_root / _safe(meeting_id) / "meeting.json", {})
-        closed = bool(snapshot.get("explicit_boundary") and snapshot.get("logical_interval", {}).get("end"))
-        detail = self.report_detail(meeting_id)
-        return bool(detail and (closed or not self._capture_active(_date(str(detail.get("ended_at") or ""))))
+        header = self._meeting_header(self.archive_root / _safe(meeting_id) / "meeting.json")
+        return bool((header.get("closed_interval") or not self._capture_active(_date(str(detail.get("ended_at") or ""))))
                     and self._ready_for_delivery(detail))
 
     def _report_failed_recently(self, meeting_id: str) -> bool:
@@ -622,8 +644,16 @@ class MeetingArchive:
         imported = []
         # Every final transcript first: a merged report must never be sent
         # while a later chunk of the same call still holds live text.
-        for path in sorted(self.archive_root.glob("*/meeting.json")):
+        for path in sorted(self._meeting_paths()):
             try:
+                header = self._meeting_header(path)
+                if header.get("status") == "finished":
+                    directory = header["recording_dir"]
+                    version = directory and self._recorder_version(directory, header["attendee_version"])
+                    if not version or version == header["final_transcript"]:
+                        if header["final_transcript"]:
+                            imported.append((path, _date(header["updated_at"])))
+                        continue
                 snapshot = self._finish_stopped(path, _json(path, {}))
                 if not isinstance(snapshot, dict) or snapshot.get("status") != "finished":
                     continue
@@ -644,9 +674,10 @@ class MeetingArchive:
             meeting_id = path.parent.name
             try:
                 # A finished analysis rebuild changes no file of the meeting, yet its report may go now.
-                version = (path.stat().st_mtime_ns, _mtime(self.reports_root / meeting_id / "report.json"),
+                stat = path.stat()
+                version = (stat.st_mtime_ns, stat.st_size, _mtime(self.reports_root / meeting_id / "report.json"),
                            self.analysis_pending(meeting_id), _mtime(self.reports_root / meeting_id / "after.json"),
-                           capturing, self._summary_wait(_json(path, {})))
+                           capturing, self._summary_wait(self._meeting_header(path)))
                 if self._history_checked.get(meeting_id) == version:
                     continue
                 # Remember "nothing to do" only once the 2-minute settling time is long over.
@@ -802,12 +833,39 @@ class MeetingArchive:
             return self._app_title(app, {**snapshot, "title": title, "frames": frames, "transcript": snapshot.get("segments", [])})
         return title
 
+    def _meeting_paths(self) -> set[Path]:
+        paths = set(self.archive_root.glob("*/meeting.json"))
+        with self._header_lock:
+            for removed in self._headers.keys() - paths:
+                del self._headers[removed]
+        return paths
+
+    def _meeting_header(self, path: Path) -> dict:
+        """MEETONTRACK-290: idle scans need only scalar fields, never a cached transcript."""
+        with self._header_lock:
+            try:
+                stat = path.stat()
+            except OSError:
+                self._headers.pop(path, None)
+                return {}
+            version = (stat.st_mtime_ns, stat.st_size)
+            cached = self._headers.get(path)
+            if cached and cached[0] == version:
+                return cached[1].copy()
+            snapshot = _json(path, None)
+            if not isinstance(snapshot, dict):
+                return {}
+            header = {key: str(snapshot.get(key) or "") for key in
+                      ("started_at", "ended_at", "updated_at", "status", "recording_dir")}
+            header["final_transcript"] = str(snapshot.get("final_transcript") or "")
+            header["attendee_version"] = self._attendee_version(snapshot)
+            header["closed_interval"] = bool(snapshot.get("explicit_boundary")
+                                             and (snapshot.get("logical_interval") or {}).get("end"))
+            self._headers[path] = (version, header)
+            return header.copy()
+
     def _known_ids(self) -> set[str]:
-        ids = {
-            path.parent.name
-            for path in self.archive_root.glob("*/meeting.json")
-            if path.parent.name
-        }
+        ids = {path.parent.name for path in self._meeting_paths() if path.parent.name}
         for item in [*self.journal, *self.frames, *self.meeting_chat]:
             if item.get("meeting_id"):
                 ids.add(str(item["meeting_id"]))
@@ -994,9 +1052,9 @@ class MeetingArchive:
             return []
         now = datetime.now().astimezone()
         due = []
-        for path in sorted(self.archive_root.glob("*/meeting.json")):
-            snapshot = _json(path, {})
-            if (not isinstance(snapshot, dict) or snapshot.get("final_transcript")
+        for path in sorted(self._meeting_paths()):
+            snapshot = self._meeting_header(path)
+            if (snapshot.get("final_transcript")
                     or snapshot.get("status") != "finished" or not snapshot.get("recording_dir")):
                 continue  # Cheap checks first: the full detail reads every index.
             retries_path = path.parent / FINAL_RETRIES
@@ -1147,7 +1205,7 @@ class MeetingArchive:
             # Building every meeting to compare its start took 17 s per check on 146 calls and
             # held reports back for most of an hour (MEETONTRACK-287).
             # ponytail: chunks of one call start within a day of each other.
-            started = _date(str(_json(self.archive_root / _safe(meeting_id) / "meeting.json", {}).get("started_at") or ""))
+            started = _date(self._meeting_header(self.archive_root / _safe(meeting_id) / "meeting.json").get("started_at"))
             if (around and started and around.tzinfo and started.tzinfo
                     and abs((started - around).total_seconds()) > 86400):
                 continue
@@ -1832,9 +1890,9 @@ class MeetingArchive:
         # A finished call still without its final transcript: its report waits, unsent (MEETONTRACK-94).
         listed = {item["meeting_id"] for item in health["undelivered"]}
         now = datetime.now().astimezone()
-        for path in sorted(self.archive_root.glob("*/meeting.json")):
-            snapshot = _json(path, {})
-            ended = _date(str(snapshot.get("ended_at") or snapshot.get("updated_at") or "")) if isinstance(snapshot, dict) else None
+        for path in sorted(self._meeting_paths()):
+            snapshot = self._meeting_header(path)
+            ended = _date(snapshot.get("ended_at") or snapshot.get("updated_at"))
             if (path.parent.name in listed or not ended or snapshot.get("final_transcript")
                     or snapshot.get("status") != "finished"
                     or not self._final_wait_from() <= ended <= now):
@@ -2136,15 +2194,15 @@ class MeetingArchive:
         return False
 
     @_shared_indexes
-    def needs_report(self, meeting_id: str) -> bool:
+    def needs_report(self, meeting_id: str, detail: dict | None = None) -> bool:
         # Archive sync still runs during recording. Only report generation is
         # deferred, as before; check the marker before scanning the full history.
-        snapshot = _json(self.archive_root / _safe(meeting_id) / "meeting.json", {})
-        closed_interval = bool(snapshot.get("explicit_boundary") and snapshot.get("logical_interval", {}).get("end"))
-        if self._capture_active(_date(str(snapshot.get("ended_at") or snapshot.get("updated_at") or ""))) \
-                and not closed_interval:
+        header = self._meeting_header(self.archive_root / _safe(meeting_id) / "meeting.json")
+        if self._capture_active(_date(header.get("ended_at") or header.get("updated_at"))) \
+                and not header.get("closed_interval"):
             return False
-        detail = self.report_detail(meeting_id)
+        if detail is None:
+            detail = self.report_detail(meeting_id)
         if not detail or not self._ready_for_delivery(detail):
             return False
         if not detail["transcript"] and not detail["journal"] and not detail["frames"]:

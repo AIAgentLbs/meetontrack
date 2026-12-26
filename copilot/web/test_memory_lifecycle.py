@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -39,6 +40,74 @@ class MemoryLifecycleTests(unittest.TestCase):
             marker.write_text("{}")
             with patch.object(archive, "report_detail", side_effect=AssertionError("active archive scan")):
                 self.assertFalse(archive.needs_report("one"))
+
+    def test_idle_scans_only_parse_changed_meetings_outside_the_call_day(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
+            paths = []
+            for day in range(1, 16, 2):
+                path = root / "archive" / str(day) / "meeting.json"
+                path.parent.mkdir()
+                path.write_text(json.dumps({"meeting_id": str(day), "meeting": "Example", "status": "finished",
+                                            "started_at": f"2025-01-{day:02d}T12:00:00Z",
+                                            "updated_at": f"2025-01-{day:02d}T12:30:00Z", "segments": []}))
+                paths.append(path)
+
+            def idle():
+                self.assertFalse(archive.create_due_report("1"))
+                archive.delivery_health()
+                archive.finalize_history()
+
+            idle()
+            original = Path.read_text
+            reads = []
+
+            def count(path, *args, **kwargs):
+                if path in paths[1:]:
+                    reads.append(path)
+                return original(path, *args, **kwargs)
+
+            changed = paths[3]
+            data = original(changed).replace("12:00:00", "13:00:00")
+            with patch.object(Path, "read_text", count), patch.object(archive, "report_detail", wraps=archive.report_detail) as build:
+                idle()
+                build.assert_called_once_with("1")
+                self.assertEqual(reads, [])
+                stamp = changed.stat().st_mtime_ns + 2_000_000_000
+                changed.write_text(data)
+                os.utime(changed, ns=(stamp, stamp))
+                idle()
+                self.assertEqual(reads, [changed])
+                header = archive._meeting_header(changed)
+                self.assertEqual(header["started_at"], "2025-01-07T13:00:00Z")
+                self.assertNotIn("segments", header)
+                header.clear()
+                self.assertIn("started_at", archive._meeting_header(changed))
+                reads.clear()
+                changed.write_text(data + " ")
+                os.utime(changed, ns=(stamp, stamp))
+                idle()
+                self.assertEqual(reads, [changed])
+                changed.unlink()
+                idle()
+                self.assertNotIn(changed, archive._headers)
+
+    def test_idle_history_still_detects_recorder_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
+            folder = root / "recordings" / "call"
+            folder.mkdir(parents=True)
+            path = root / "archive" / "one" / "meeting.json"
+            path.parent.mkdir()
+            path.write_text(json.dumps({"meeting_id": "one", "status": "finished", "recording_dir": str(folder)}))
+            with patch.object(archive, "import_final_transcript", return_value=False) as ingest:
+                archive.finalize_history()
+                ingest.assert_not_called()
+                (folder / "transcript.json").write_text("{}")
+                archive.finalize_history()
+                ingest.assert_called_once_with(json.loads(path.read_text()))
 
     def test_report_chain_reads_shared_indexes_once_and_refreshes_next_operation(self):
         with tempfile.TemporaryDirectory() as directory:
