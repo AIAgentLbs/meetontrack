@@ -77,7 +77,8 @@ def _quote(value: str) -> str:
 # MEETONTRACK-294: try a common spelling in the other script alongside the original.
 _LATIN = dict(zip("абвгдеёжзийклмнопрстуфхцчшщыэюя",
                   "a b v g d e yo zh z i y k l m n o p r s t u f kh ts ch sh shch y e yu ya".split()))
-_CYRILLIC = {latin: letter for letter, latin in _LATIN.items()} | {"e": "е", "h": "х"}
+# Twenty ilike matches one character for ambiguous y (й/ы/ь) and e (е/э/ё).
+_CYRILLIC = {latin: letter for letter, latin in _LATIN.items()} | {"e": "_", "y": "_", "h": "х"}
 _LATIN_PART = re.compile("|".join(sorted(_CYRILLIC, key=len, reverse=True)))
 
 
@@ -182,7 +183,7 @@ class TwentyClient:
         return [item for item in found if not CLOSED_STAGE.search(str(item.get("stage") or ""))]
 
     def search(self, kind: str, text: str) -> list[dict]:
-        text = text.replace("%", "").strip()[:80]
+        text = text.replace("%", "").replace("_", "").strip()[:80]
         if len(text) < 2:
             return []
         if kind == "person":

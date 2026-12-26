@@ -2,6 +2,7 @@
 
 import io
 import json
+import re
 import tempfile
 import time
 import unittest
@@ -34,8 +35,8 @@ class FakeCRM:
         flt = (query or {}).get("filter", "")
         if path == "/people" and "[ilike]" in flt:
             def matches(p, group):
-                return any(f'name.{field}[ilike]:"%{value.casefold()}%"' in group
-                           for field, value in p["name"].items())
+                return any(re.search(re.escape(term).replace("_", "."), p["name"][field], re.I)
+                           for field, term in re.findall(r'name\.(\w+)\[ilike\]:"%([^"]+)%"', group))
             return {"data": {"people": [p for p in self.people if all(matches(p, group) for group in flt.split("),or("))]}}
         if path == "/people":
             return {"data": {"people": [p for p in self.people if f'"{p["email"]}"' in flt
@@ -112,6 +113,15 @@ class TwentyClientTests(unittest.TestCase):
         client = self.client(FakeCRM([ru, en]))
         for query in ("kazakov", "Казаков", "Ivan Kazakov"):
             self.assertEqual(client.search("person", query), [ru, en])
+
+    def test_person_search_ambiguous_letters_and_literal_wildcards(self):
+        guest = person("p-1", "one@example.com", first="Дмитрий", last="Казаков")
+        other = person("p-2", "two@example.com", first="Эля", last="Шёпот")
+        client = self.client(FakeCRM([guest, other]))
+        for query in ("Dmitriy Kazakov", "Dmitry Kazakov", "Dmi_t%riy Kazakov"):
+            self.assertEqual(client.search("person", query), [guest])
+        self.assertEqual(client.search("person", "Elya Shepot"), [other])
+        self.assertEqual(client.search("person", "каз_ков"), [])
 
     def test_picker_requests_ten_results_per_kind(self):
         fake = FakeCRM()
