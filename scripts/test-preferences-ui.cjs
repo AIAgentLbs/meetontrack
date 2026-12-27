@@ -61,6 +61,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     assert.deepEqual(saved.splice(0), [{user_name: 'Ваня'}]);
     await language.selectOption('en');
     await page.waitForFunction(() => document.documentElement.lang === 'en');
+    for (let i = 0; i < 100 && !saved.length; i++) await page.waitForTimeout(20);  // The page switches before the save arrives.
     assert.deepEqual(saved, [{interface_language: 'en'}]);
     assert.equal(await page.getByRole('combobox', {name: 'Your name', exact: true}).inputValue(), 'Ваня', 'the name stays when the language changes');
     await page.waitForFunction(() => document.querySelector('#ai-settings-heading')?.textContent === 'AI model and speech recognition');
