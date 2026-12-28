@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
-import subprocess
+import stat
 import threading
 import time
 from datetime import date, timedelta
+from fnmatch import fnmatchcase
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -30,6 +32,8 @@ LINK_RE = re.compile(r"\[([^\]]{2,100})\]\((https://[^\s)]+)\)")
 NUMBERED_RE = re.compile(r"^\s*\d+[.)]\s+(.+)$")
 UNCHECKED_RE = re.compile(r"^\s*-\s*\[\s\]\s+(.+)$")
 MAX_DOCUMENT_BYTES = 512_000
+SCAN_SECONDS = 4
+READ_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
 
 # MEETONTRACK-267: file headings are a fallback when the selected AI has no usable labels.
@@ -97,10 +101,28 @@ def _sections(markdown: str, entry) -> dict[str, str]:
             for role, names in ROLES.items()}
 
 
+def _document(path: str | Path) -> bytes | None:
+    try:
+        info = os.stat(path, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            return b""
+        if info.st_size > MAX_DOCUMENT_BYTES:
+            return None
+        fd = os.open(path, READ_FLAGS)
+        try:
+            data = os.read(fd, info.st_size)
+            return data if len(data) == info.st_size else None
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return b""
+    except OSError:
+        return None
+
+
 def _read(path: Path) -> tuple[str, str]:
     try:
-        if path.stat().st_size <= MAX_DOCUMENT_BYTES:
-            data = path.read_bytes()
+        if data := _document(path):
             key = f"{LABEL_FORMAT}:{hashlib.sha256(data).hexdigest()}:{path.resolve()}"
             return data.decode("utf-8").replace("\r\n", "\n"), key
     except (OSError, UnicodeError):
@@ -238,6 +260,87 @@ def parse_preparation(path: Path, *, repo_name: str = "", cache: dict | None = N
             word in link["label"].casefold() for word in ("телемост", "meet")
         )), ""),
     }
+
+
+def _ignore_rules(directory: Path):
+    """(exclude, pattern) per .gitignore line. Only folders are matched: a git-ignored private memo is still a memo.
+    Git may be absent, or its macOS launcher may prompt to install developer tools (MEETONTRACK-302)."""
+    for line in (_document(directory / ".gitignore") or b"").decode("utf-8-sig", "replace").splitlines():
+        line = line.rstrip(" ")
+        if not line or line.startswith("#"):
+            continue
+        pattern = line.removeprefix("!").removesuffix("/")
+        if "/" not in pattern:
+            pattern = "**/" + pattern
+        pattern = re.sub(r"\\(.)", lambda m: f"[{m[1]}]" if m[1] in "*?[" else m[1], pattern.removeprefix("/"))
+        yield not line.startswith("!"), re.sub(r"(?:\*\*/){2,}", "**/", pattern)
+
+
+def _ignored(rules, name):
+    """Match one folder name. Only pass applicable rules down to its children, in file order."""
+    ignored = False
+    below = []
+    for exclude, pattern in rules:
+        if pattern.startswith("**/"):
+            below.append((exclude, pattern))
+            pattern = pattern[3:]
+        part, _, rest = pattern.partition("/")
+        if fnmatchcase(name, part):
+            if rest:
+                below.append((exclude, rest))
+            else:
+                ignored = exclude
+    return ignored, below
+
+
+def _markdown_files(root: Path):
+    deadline = time.monotonic() + SCAN_SECONDS
+    # A connected folder can itself be a subdirectory of a working tree.
+    rules = None
+    for parent in (root, *root.parents):
+        git = parent / ".git"
+        if not git.is_symlink() and (git.is_file() or os.path.lexists(git / "HEAD")):
+            rules = []
+            for name in root.relative_to(parent).parts:
+                rules.extend(_ignore_rules(parent))
+                ignored, rules = _ignored(rules, name)
+                if ignored or time.monotonic() >= deadline:
+                    return
+                parent = parent / name
+            break
+    pending = [(root, rules)]
+    while pending and time.monotonic() < deadline:
+        directory, rules = pending.pop()
+        try:
+            if directory.resolve(strict=True) != directory:
+                continue
+            if rules is not None or os.path.lexists(directory / ".git"):
+                rules = [*(rules or []), *_ignore_rules(directory)]
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if time.monotonic() >= deadline:
+                        return
+                    name = entry.name
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            if name.endswith(".md") and entry.is_file(follow_symlinks=False):
+                                yield entry
+                            continue
+                        if name.startswith(".") or name == "node_modules" or (name == "vendor" and directory == root):
+                            continue
+                        if os.name == "nt" and entry.stat(follow_symlinks=False).st_file_attributes & (
+                                stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                            continue
+                    except OSError:
+                        continue
+                    below = rules
+                    if rules:
+                        ignored, below = _ignored(rules, name)
+                        if ignored:
+                            continue
+                    pending.append((Path(entry.path), below))
+        except (OSError, RuntimeError):
+            continue
 
 
 class RepositoryPreparations:
@@ -390,27 +493,26 @@ class RepositoryPreparations:
             if cached and time.monotonic() - cached[0] < 120:
                 return list(cached[1])
         results = []
-        excluded = ["-g", "!node_modules/**", "-g", "!vendor/**"]
-        scans = (
-            (["rg", "-l", "-m", "1", "-g", "*.md", *excluded, f"^call_date:\\s*{call_date}\\s*$", "."], 40),
-            # Consultation prep files: frontmatter `date:` or only the date their name starts with.
-            (["rg", "-l", "-m", "1", "-g", f"*{PREP_SUFFIX}", *excluded,
-              f"^date:\\s*[\"']?{call_date}[\"']?\\s*$", "."], 20),
-            (["rg", "--files", "-g", f"{call_date}-*{PREP_SUFFIX}", *excluded, "."], 20),
-        )
+        date_bytes = call_date.encode()
         for name, root in self.active_roots():
-            found: list[str] = []
-            for command, limit in scans:
-                try:
-                    scan = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=4, check=False)
-                except (OSError, subprocess.TimeoutExpired):
+            calls, dated, named = [], [], []
+            for entry in _markdown_files(root):
+                prep = entry.name.endswith(PREP_SUFFIX)
+                if prep and len(named) < 20 and fnmatchcase(entry.name, f"{call_date}-*{PREP_SUFFIX}"):
+                    named.append(entry.path)
+                if len(calls) == 40 and len(dated) == 20 and len(named) == 20:
+                    break
+                if len(calls) == 40 and (not prep or len(dated) == 20):
                     continue
-                found += scan.stdout.splitlines()[:limit]
-            for relative in dict.fromkeys(found):
-                path = (root / relative).resolve()
-                if not path.is_relative_to(root) or not path.is_file():
+                data = _document(entry.path)
+                if not data or date_bytes not in data:
                     continue
-                results.append((name, path))
+                lines = [line for line in data.decode("utf-8", "replace").splitlines() if call_date in line]
+                if len(calls) < 40 and any(DATE_RE.fullmatch(line) for line in lines):
+                    calls.append(entry.path)
+                if prep and len(dated) < 20 and any(PREP_DATE_RE.fullmatch(line) for line in lines):
+                    dated.append(entry.path)
+            results.extend((name, Path(path)) for path in dict.fromkeys(calls + dated + named))
         with self._lock:
             # Several dates stay cached (the live call's day and the agenda's days).
             self._cache = {k: v for k, v in self._cache.items()

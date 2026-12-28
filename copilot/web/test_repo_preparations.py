@@ -1,4 +1,4 @@
-"""MEETONTRACK-267: label dated preparation sections off the request path."""
+"""Discover dated call preparations and label their sections off the request path."""
 
 import json
 import tempfile
@@ -10,7 +10,98 @@ from unittest.mock import Mock, patch
 from ai_providers import Reply, Ticket
 from call_plan import CallPlans, _script
 from memo_writer import MemoWriter
-from repo_preparations import LABEL_PROMPT, TALK_TRACK, _section
+from repo_preparations import LABEL_PROMPT, MAX_DOCUMENT_BYTES, TALK_TRACK, RepositoryPreparations, _section
+
+
+class PreparationDiscovery(unittest.TestCase):
+    day = "2026-09-29"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.repo = self.root / "selected"
+        self.repo.mkdir()
+        self.active = self.root / "active.json"
+        self.connect(self.repo)
+        self.files = RepositoryPreparations(self.active)
+
+    def connect(self, *folders):
+        self.active.write_text(json.dumps({"repositories": [{"path": str(p)} for p in folders]}))
+
+    def test_plain_folder_all_three_rules_and_crlf(self):
+        (self.repo / "вопросы.md").write_bytes(
+            b"call_date: 2026-09-29\r\n# Pilot\r\n## Questions\r\n1. Why?\r\n")
+        (self.repo / "notes-prep.md").write_bytes(b"---\r\ndate: '2026-09-29'\r\n---\r\n# Brief\r\n")
+        (self.repo / "2026-09-29-demo-prep.md").write_bytes(b"# Demo\n")
+        (self.repo / "2026-09-29-both-prep.md").write_bytes(b"---\ndate: 2026-09-29\n---\n# Both\n")
+        (self.repo / "other.md").write_bytes(b"date: 2026-09-29\n# Other\n## Questions\n1. Why?\n")
+        (self.repo / ".gitignore").write_bytes(b"*.md\n")
+        with patch("subprocess.Popen", side_effect=AssertionError("unexpected external tool")):
+            plans = self.files.for_date(self.day)
+        self.assertCountEqual([p["title"] for p in plans], ["Pilot", "Brief", "Demo", "Both"])
+        self.assertEqual(len(self.files._files_for_date(self.day)), 4)
+
+    def test_exclusions_and_nested_gitignore(self):
+        (self.repo / ".git").mkdir()
+        (self.repo / ".git/HEAD").write_bytes(b"ref: refs/heads/main\n")
+        (self.repo / ".gitignore").write_bytes(b"private/\n/build\n**/out*\nsecret-prep.md\n")
+        for name in (".hidden/note.md", "vendor/note.md", "docs/node_modules/note.md", "docs/private/note.md",
+                     "build/note.md", "docs/out/note.md", "docs/tmp/note.md",
+                     "secret-prep.md", ".note.md", "docs/build/note.md", "docs/out-ok/note.md", "docs/vendor/note.md"):
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"call_date: 2026-09-29\n")
+        (self.repo / "docs/.gitignore").write_bytes(b"!out-ok\n/tmp/\n")
+        found = {p.relative_to(self.repo).as_posix() for _, p in self.files._files_for_date(self.day)}
+        # Ignore rules drop folders; a prepared file itself may be git-ignored or hidden.
+        kept = {"docs/build/note.md", "docs/out-ok/note.md", "docs/vendor/note.md"}
+        self.assertEqual(found, {"secret-prep.md", ".note.md", *kept})
+        self.connect(self.repo / "docs")
+        subset = RepositoryPreparations(self.active)._files_for_date(self.day)
+        self.assertEqual({p.relative_to(self.repo).as_posix() for _, p in subset}, kept - {"docs/vendor/note.md"})
+
+    def test_skips_file_and_directory_symlinks(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "note.md").write_bytes(b"call_date: 2026-09-29\n")
+        try:
+            (self.repo / "linked.md").symlink_to(outside / "note.md")
+            (self.repo / "linked").symlink_to(outside, target_is_directory=True)
+        except OSError as error:
+            self.skipTest(str(error))
+        self.assertEqual(self.files._files_for_date(self.day), [])
+        self.connect(self.repo / "linked")  # The owner may connect a folder through a link.
+        self.assertEqual([p.name for _, p in RepositoryPreparations(self.active)._files_for_date(self.day)], ["note.md"])
+
+    def test_deadline_keeps_partial_results_and_resets_per_folder(self):
+        other = self.root / "other"
+        other.mkdir()
+        self.connect(self.repo, other)
+        for folder in (self.repo, other):
+            for name in ("first.md", "second.md"):
+                (folder / name).touch()
+        with patch("repo_preparations.time") as clock:
+            clock.monotonic.return_value = 0
+
+            def read(path):
+                clock.monotonic.return_value += 4
+                return b"call_date: 2026-09-29\n"
+
+            with patch("repo_preparations._document", side_effect=read):
+                found = self.files._files_for_date(self.day)
+                self.assertEqual([name for name, _ in found], ["selected", "other"])
+                self.assertEqual(self.files._files_for_date(self.day), found)
+                self.assertEqual(clock.monotonic.return_value, 8)
+
+    def test_independent_limits_and_rule_order(self):
+        for n in range(41):
+            (self.repo / f"call-{n}.md").write_bytes(b"call_date: 2026-09-29\n")
+        for n in range(21):
+            (self.repo / f"dated-{n}-prep.md").write_bytes(b"date: 2026-09-29\n")
+            (self.repo / f"2026-09-29-{n}-prep.md").touch()
+        groups = [p.name.partition("-")[0] for _, p in self.files._files_for_date(self.day)]
+        self.assertEqual(groups, ["call"] * 40 + ["dated"] * 20 + ["2026"] * 20)
 
 
 class PreparationLabels(unittest.TestCase):
