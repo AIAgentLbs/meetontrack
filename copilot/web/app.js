@@ -1890,6 +1890,37 @@ Object.assign(translations.en, {
   "after.remove": "Remove", "after.removed": "Removed from the report.", "after.bring_back": "Bring back", "after.empty": "Nothing here",
 });
 
+Object.assign(translations.en, {
+  "review.open": "Review this call", "review.checklist": "Checklist", "review.run": "Run review",
+  "review.new": "New checklist", "review.copy": "Edit a copy", "review.edit": "Edit checklist",
+  "review.name": "Checklist name", "review.steps": "One step per line", "review.save": "Save",
+  "review.invalid": "Use a unique name and 1 to 30 steps of up to 300 characters each.",
+  "review.0": "Missed", "review.1": "Partly", "review.2": "Done", "review.ai": "AI",
+  "review.unproven": "Not proven", "review.promises": "Promises", "review.correct": "Change score",
+  "review.score": "Score", "review.reason": "Reason",
+  "review.confirm": "Run again? Corrections carry over only for the same checklist version.",
+  "review.changed": "The review or checklist changed. Reopen the review.",
+  "review.stale": "The transcript or chat changed. Run the review again.",
+  "review.weak": "Some or all of the other side’s audio is missing. A missed step may have gone unrecorded.",
+  "review.busy": "Another review is running. Try again shortly.",
+  "review.not_ready": "Choose a finished call with a transcript.",
+});
+Object.assign(translations.ru, {
+  "review.open": "Разобрать звонок", "review.checklist": "Чек-лист", "review.run": "Начать разбор",
+  "review.new": "Новый чек-лист", "review.copy": "Изменить копию", "review.edit": "Изменить чек-лист",
+  "review.name": "Название чек-листа", "review.steps": "Каждый пункт с новой строки", "review.save": "Сохранить",
+  "review.invalid": "Укажите уникальное название и от 1 до 30 пунктов до 300 символов каждый.",
+  "review.0": "Пропущено", "review.1": "Частично", "review.2": "Выполнено", "review.ai": "ИИ",
+  "review.unproven": "Нет подтверждения", "review.promises": "Обещания", "review.correct": "Изменить оценку",
+  "review.score": "Оценка", "review.reason": "Причина",
+  "review.confirm": "Повторить разбор? Правки сохранятся только для той же версии чек-листа.",
+  "review.changed": "Разбор или чек-лист изменился. Откройте разбор заново.",
+  "review.stale": "Расшифровка или чат изменились. Повторите разбор.",
+  "review.weak": "Голос собеседника записан частично или отсутствует. Пропущенный пункт мог не попасть в запись.",
+  "review.busy": "Идет другой разбор. Попробуйте чуть позже.",
+  "review.not_ready": "Выберите завершенный звонок с расшифровкой.",
+});
+
 const journalGroups = {
   notes: new Set(["NOTE"]),
   entities: new Set(["URL", "PRODUCT", "SERVICE"]),
@@ -3366,6 +3397,11 @@ function renderArchiveDetail(meeting) {
     finally { saveTitle.disabled = false; }
   });
   root.append(renameButton, rename);
+  if (meeting.transcript?.length && ["finished", "complete", "completed", "stopped", "idle"].includes(meeting.status)) {
+    const review = textNode("button", "quiet-button archive-review", t("review.open"));
+    review.addEventListener("click", () => openCallReview(meeting.meeting_id, meeting.title, review));
+    root.append(review);
+  }
 
   const overview = document.createElement("section");
   overview.className = "archive-overview";

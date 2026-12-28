@@ -73,6 +73,14 @@ installs new releases in-app.
   Telegram delivery is retried after transient failures, and the UI shows
   recent unsent email reports. Email can include the PDF even if Drive fails.
 
+After a call, choose **Review this call** on the results screen or in Past
+calls. Pick a checklist or write your own. Your chosen AI reads the steps,
+transcript and chat. Each step scores 0 (missed), 1 (partly) or 2 (done).
+If a quote for a 1 or 2 cannot be traced to one spoken line, the score is marked
+**Not proven**. Review promises or change a score with a reason. Reviews
+and corrections stay on this computer and out of reports, exports and
+Cloud sync.
+
 ## Privacy model
 
 The web server binds only to `127.0.0.1`. Transcript snapshots and reports

@@ -522,3 +522,26 @@ body[data-view="call"]:is([data-call-panel="board"], [data-call-panel="transcrip
   .row .who { padding-top: 0; }
 }
 .after .row-act .after-why { color: var(--muted); font-size: 13px; align-self: center; }
+
+.archive-review { margin-inline-start: 8px; }
+#call-review { width: min(680px, calc(100vw - 24px)); font-size: 15px; line-height: 1.5; overflow-wrap: anywhere; }
+#call-review .repo-dialog-header { padding: 0 0 12px; }
+#call-review h2 { margin: 0; }
+#call-review p { margin: 6px 0; }
+#call-review .review-picker { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-block: 16px; }
+#call-review .review-picker select { flex: 1 1 180px; }
+#call-review :is(select, textarea) {
+  display: block; max-width: 100%; padding: 8px; border: 1px solid var(--line-strong); border-radius: 6px;
+  background: var(--surface); color: var(--text); font: inherit;
+}
+#call-review textarea { width: 100%; resize: vertical; }
+#call-review label { margin: 8px 0; }
+#call-review button { min-height: 38px; font-size: 14px; white-space: normal; }
+#call-review .primary-button { background: var(--accent-strong); color: var(--surface-strong); padding: 8px 14px; border: 0; border-radius: 6px; cursor: pointer; }
+#call-review button:disabled { opacity: 0.6; cursor: wait; }
+#call-review ol { padding-left: 24px; }
+#call-review li { padding: 14px 0; border-top: 1px solid var(--line); }
+#call-review summary { cursor: pointer; color: var(--accent-strong); }
+#call-review .review-meta { color: var(--muted); font-size: 14px; }
+#call-review .review-proof { padding-inline-start: 12px; }
+#call-review .review-unproven { color: var(--warning); }

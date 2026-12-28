@@ -55,6 +55,7 @@ from interface_preferences import interface_preferences, save_preferences, fill_
 from delivery_retry import DeliveryRetry
 from release_updates import RECORDING, ReleaseUpdates, installed_release
 from summary_rewrite import SummaryRewrites
+from call_review import CallReviews, ReviewError
 import library_ask
 from respell import original_segments
 import mcp_server
@@ -2809,6 +2810,7 @@ def twenty_action(meeting_id: str, payload: dict) -> dict:
         raise ValueError("twenty_" + str(error)) from None
     raise ValueError("invalid_twenty_action")
 SUMMARY_REWRITES = SummaryRewrites(ARCHIVE, lambda prompt: AI.run("summary_rewrite", prompt, timeout=180))
+CALL_REVIEWS = CallReviews(ARCHIVE, lambda prompt: AI.run("summary_rewrite", prompt, timeout=180))
 
 
 def ask_library(question, meeting_ids=None) -> dict:
@@ -3770,6 +3772,34 @@ class Handler(BaseHTTPRequestHandler):
             )
         return text
 
+    def _call_review(self) -> None:
+        try:
+            if self.command == "GET":
+                query = parse_qs(urlparse(self.path).query)
+                data = CALL_REVIEWS.snapshot(query.get("meeting_id", [""])[0], query.get("language", ["en"])[0])
+            else:
+                body = self._body()
+                if not isinstance(body, dict):
+                    raise ReviewError("invalid")
+                action, identity = body.get("action"), body.get("meeting_id")
+                data = {}
+                if action == "save":
+                    data["version"] = CALL_REVIEWS.save_checklist(body.get("name"), body.get("steps"), body.get("previous"))
+                elif action == "run":
+                    CALL_REVIEWS.submit(identity, body.get("language"), body.get("version"),
+                                        body.get("confirm"), body.get("revision"))
+                elif action == "correct":
+                    CALL_REVIEWS.correct(identity, body.get("revision"), body.get("step"),
+                                         body.get("score"), body.get("reason"))
+                else:
+                    raise ReviewError("invalid")
+        except ReviewError as error:
+            self._json({"ok": False, "error": str(error)}, HTTPStatus.BAD_REQUEST)
+        except Exception:
+            self._json({"ok": False, "error": "error"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        else:
+            self._json({"ok": True, **data})
+
     def do_GET(self) -> None:
         if not self._valid_host():
             self.send_error(HTTPStatus.BAD_REQUEST)
@@ -3841,6 +3871,8 @@ class Handler(BaseHTTPRequestHandler):
                         "instance": os.environ.get("MEETONTRACK_INSTANCE", "")})
         elif path in POLLS:
             self._send_json(POLLS[path].get(), HTTPStatus.OK)
+        elif path == "/api/call-review":
+            self._call_review()
         elif path == "/api/after":
             # The After screen's 3 s poll: never wait long behind a send that holds the archive.
             meeting_id = parse_qs(urlparse(self.path).query).get("meeting_id", [""])[0]
@@ -3926,6 +3958,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.FORBIDDEN)
             return
         path = urlparse(self.path).path
+        if path == "/api/call-review":
+            return self._call_review()
         try:
             payload = self._body()
             if path == "/api/getting-started/check-ai":

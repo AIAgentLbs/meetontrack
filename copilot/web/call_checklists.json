@@ -1,0 +1,96 @@
+{
+  "en": [
+    {
+      "name": "Discovery",
+      "steps": [
+        "Agenda and time agreed at the start.",
+        "The client's situation in their words: process, volumes, who does what today.",
+        "The pain, with a number or an example (lost leads, hours, errors), not a guess.",
+        "What it costs them if nothing changes.",
+        "Who decides, who pays, who uses it; how they buy (budget, approval path).",
+        "What they tried before and why it did not work.",
+        "Our offer tied to their pain in their words, one concrete example, no feature tour.",
+        "Objections heard and answered or written down.",
+        "Promises made on both sides, with owner and date.",
+        "A concrete next step with a date, agreed before the end."
+      ]
+    },
+    {
+      "name": "Demo",
+      "steps": [
+        "Agenda agreed and the client's goal for the demo restated in their words.",
+        "The pain from the earlier call recalled and confirmed before showing anything.",
+        "The demo runs on the client's case or data, not a generic sample.",
+        "Each feature shown is tied to a stated pain; no feature tour.",
+        "The client is asked to react during the demo (what fits, what is missing).",
+        "Objections and doubts heard and answered or written down.",
+        "Who else must see it and who decides, confirmed.",
+        "Price or the way to a price discussed, or the next call for it agreed.",
+        "Promises made on both sides, with owner and date.",
+        "A concrete next step with a date (pilot, proposal, second demo), agreed before the end."
+      ]
+    },
+    {
+      "name": "Follow-up",
+      "steps": [
+        "Agenda agreed; what changed since the last contact asked first.",
+        "Promises from the last contact checked on both sides (done, late, dropped).",
+        "New pain, scope or constraints heard in the client's words.",
+        "Decision status and decision makers re-checked (still the same people, budget, timing).",
+        "Our proposal or progress tied to the client's goal, not a list of work done.",
+        "Objections or doubts heard and answered or written down.",
+        "Money discussed when it matters (price, budget, payment), not avoided.",
+        "Risks to the deal named openly (timing, competitor, internal blocker).",
+        "Promises made on both sides, with owner and date.",
+        "A concrete next step with a date, agreed before the end."
+      ]
+    }
+  ],
+  "ru": [
+    {
+      "name": "Выявление потребностей",
+      "steps": [
+        "В начале согласовали повестку и длительность разговора.",
+        "Клиент своими словами рассказал, как устроена работа, каковы объемы и кто за что отвечает.",
+        "Клиент подтвердил проблему цифрой или примером (потерянные заявки, часы, ошибки).",
+        "Выяснили, во что обойдется клиенту бездействие.",
+        "Уточнили, кто принимает решение, платит и пользуется продуктом, как устроена закупка (бюджет, согласование).",
+        "Выяснили, что уже пробовали и почему это не сработало.",
+        "Описали проблему словами клиента и на одном примере показали, как ее решает наше предложение, без обзора функций.",
+        "Выслушали возражения и ответили на них или записали.",
+        "Для обещаний обеих сторон указали ответственных и сроки.",
+        "До конца разговора согласовали конкретный следующий шаг и дату."
+      ]
+    },
+    {
+      "name": "Демонстрация",
+      "steps": [
+        "Согласовали повестку и повторили цель демонстрации словами клиента.",
+        "До начала показа вспомнили проблему с прошлого звонка и получили подтверждение клиента.",
+        "Для показа взяли задачу или данные клиента вместо общего примера.",
+        "Каждую показанную функцию связали с названной проблемой, без обзора всех возможностей.",
+        "По ходу показа спрашивали клиента, что подходит и чего не хватает.",
+        "Выслушали возражения и сомнения, ответили на них или записали.",
+        "Уточнили, кому еще нужно показать продукт и кто принимает решение.",
+        "Обсудили цену или порядок расчета либо договорились о звонке по цене.",
+        "Для обещаний обеих сторон указали ответственных и сроки.",
+        "До конца разговора согласовали конкретный следующий шаг (пилот, предложение, повторный показ) и дату."
+      ]
+    },
+    {
+      "name": "Повторный звонок",
+      "steps": [
+        "Согласовали повестку и первым делом спросили, что изменилось с прошлого разговора.",
+        "Сверили обещания обеих сторон с прошлого разговора (выполнены, просрочены, отменены).",
+        "Клиент своими словами описал новые проблемы, объем работ или ограничения.",
+        "Уточнили, как продвигается принятие решения, кто его принимает, изменились ли бюджет и сроки.",
+        "Связали предложение или результаты работы с целью клиента, без перечисления выполненных задач.",
+        "Выслушали возражения или сомнения, ответили на них или записали.",
+        "Обсудили деньги, когда это было важно (цена, бюджет, оплата).",
+        "Открыто назвали риски для сделки (сроки, конкурент, внутренние препятствия).",
+        "Для обещаний обеих сторон указали ответственных и сроки.",
+        "До конца разговора согласовали конкретный следующий шаг и дату."
+      ]
+    }
+  ]
+}

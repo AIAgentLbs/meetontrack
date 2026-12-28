@@ -485,6 +485,9 @@ function renderAfter(state) {
 }
 
 addEventListener("DOMContentLoaded", () => {
+  $("after-review").addEventListener("click", event => {
+    openCallReview(window.appState.transcript.meeting_id, $("after-title").textContent, event.currentTarget);
+  });
   for (const field of Object.keys(AFTER_FIELDS)) $(AFTER_FIELDS[field]).addEventListener("input", () => afterInput(field));
   // The opener takes focus first: WebKit does not focus a clicked button, and Escape or Back returns to it.
   for (const [id, panel] of [["after-transcript", "transcript"], ["after-chat", "chat"]]) {
@@ -494,3 +497,182 @@ addEventListener("DOMContentLoaded", () => {
     });
   }
 });
+
+// Both After and Past calls open this private view. Keep it outside the report and its polling updates.
+function openCallReview(meetingId, title, opener) {
+  const dialog = textNode("dialog", "meeting-boundary-dialog", "");
+  dialog.id = "call-review";
+  dialog.setAttribute("aria-labelledby", "review-heading");
+  const heading = textNode("h2", "", t("review.open"));
+  heading.id = "review-heading";
+  const close = textNode("button", "quiet-button", t("common.close"));
+  close.onclick = () => dialog.close();
+  const header = textNode("div", "repo-dialog-header", "");
+  header.append(heading, close);
+  const status = textNode("p", "", "");
+  status.setAttribute("role", "status");
+  const picker = textNode("div", "review-picker", "");
+  const editor = document.createElement("form");
+  editor.hidden = true;
+  const results = document.createElement("section");
+  dialog.append(header, textNode("p", "", title), picker, editor, status, results);
+  dialog.addEventListener("close", () => { dialog.remove(); returnFocus(opener); });
+  document.body.append(dialog);
+  dialog.showModal();
+
+  const language = uiLanguage;
+  const endpoint = "/api/call-review";
+  const url = endpoint + "?meeting_id=" + encodeURIComponent(meetingId) + "&language=" + language;
+  const select = document.createElement("select");
+  select.setAttribute("aria-label", t("review.checklist"));
+  const run = textNode("button", "primary-button", t("review.run"));
+  const create = textNode("button", "quiet-button", t("review.new"));
+  const edit = textNode("button", "quiet-button", "");
+  let data, pending = false;
+  const selected = () => data.checklists[select.selectedIndex];
+  select.onchange = () => { edit.textContent = t(selected().custom ? "review.edit" : "review.copy"); };
+  run.onclick = () => {
+    const confirm = Boolean(data.review?.rows.some(row => row.correction));
+    if (confirm && !window.confirm(t("review.confirm"))) return;
+    void update({ action: "run", version: select.value, confirm, revision: data.review?.revision });
+  };
+  create.onclick = () => editList();
+  edit.onclick = () => editList(selected());
+
+  function field(key, input) {
+    const label = textNode("label", "", t(key));
+    input.required = true;
+    label.append(input);
+    return label;
+  }
+
+  function editList(list) {
+    picker.hidden = true;
+    editor.hidden = false;
+    const name = document.createElement("input");
+    name.maxLength = 100;
+    name.value = list?.custom ? list.name : "";
+    const steps = document.createElement("textarea");
+    steps.rows = 8;
+    steps.maxLength = 10000;
+    steps.value = list?.steps.join("\n") || "";
+    const cancel = textNode("button", "quiet-button", t("common.cancel"));
+    cancel.type = "button";
+    cancel.onclick = () => {
+      picker.hidden = false;
+      editor.hidden = true;
+      (list ? edit : create).focus();
+    };
+    editor.replaceChildren(field("review.name", name), field("review.steps", steps), cancel,
+      textNode("button", "quiet-button", t("review.save")));
+    editor.onsubmit = event => {
+      event.preventDefault();
+      void update({ action: "save", name: name.value, steps: steps.value, previous: list?.custom ? list.version : undefined });
+    };
+    name.focus();
+  }
+
+  const scoreText = score => score + " · " + t("review." + score);
+  function correction(row, step, revision) {
+    const details = document.createElement("details");
+    const toggle = textNode("summary", "", t("review.correct"));
+    toggle.id = "correct-" + step;
+    const form = document.createElement("form");
+    const score = document.createElement("select");
+    for (const n of [0, 1, 2]) score.add(new Option(scoreText(n), n));
+    score.value = row.correction?.score ?? row.score;
+    const reason = document.createElement("input");
+    reason.maxLength = 500;
+    reason.pattern = ".*\\S.*";
+    reason.value = row.correction?.reason || "";
+    form.append(field("review.score", score), field("review.reason", reason), textNode("button", "quiet-button", t("review.save")));
+    form.onsubmit = event => {
+      event.preventDefault();
+      void update({ action: "correct", step, revision, score: Number(score.value), reason: reason.value });
+    };
+    details.append(toggle, form);
+    return details;
+  }
+
+  function renderResults() {
+    const { review, stale, weak, state } = data;
+    results.replaceChildren();
+    if (weak) results.append(textNode("p", "after-capture", t("review.weak")));
+    if (stale) results.append(textNode("p", "after-capture", t("review.stale")));
+    if (!review) return;
+    const proof = hit => {
+      const time = Date.parse(hit.at) >= Date.parse(review.start) ? afterTime(hit.at, review.start) : archiveDate(hit.at);
+      const quote = language === "ru" ? "«" + hit.quote + "»" : "“" + hit.quote + "”";
+      return textNode("p", "review-proof", [quote, hit.speaker, time].join(", "));
+    };
+    results.append(textNode("h3", "", review.checklist.name), textNode("p", "review-meta",
+      [archiveDate(review.generated_at), review.model].filter(Boolean).join(" · ")));
+    const list = document.createElement("ol");
+    review.rows.forEach((row, i) => {
+      const item = textNode("li", "", review.checklist.steps[i]);
+      const change = row.correction;
+      item.append(textNode("p", "review-meta", t("review.ai") + " · " + scoreText(row.score)));
+      if (change) {
+        const original = change.ai_score === row.score ? "" : t("review.ai") + " · " + scoreText(change.ai_score) + " → ";
+        item.append(textNode("p", "", original + [t("message.you"), scoreText(change.score),
+          change.reason, archiveDate(change.at)].join(" · ")));
+      }
+      if (!stale && row.proof) item.append(proof(row.proof));
+      else if (row.score || change?.score) item.append(textNode("p", "review-unproven", t("review.unproven")));
+      if (!stale && state !== "running") item.append(correction(row, i + 1, review.revision));
+      list.append(item);
+    });
+    results.append(list);
+    if (stale) return;
+    results.append(textNode("h3", "", t("review.promises")));
+    if (!review.promises.length) results.append(textNode("p", "review-meta", t("after.empty")));
+    for (const promise of review.promises) {
+      results.append(textNode("p", "", [promise.who, promise.what, promise.when].filter(Boolean).join(" · ")), proof(promise.proof));
+    }
+  }
+
+  async function update(change) {
+    if (pending) return;
+    pending = true;
+    if (change?.action === "run") status.textContent = t("status.checking");
+    try {
+      const saved = change && await post(endpoint, { meeting_id: meetingId, language, ...change });
+      let version = saved?.version || select.value;
+      do {
+        if (!dialog.open) return;
+        data = await getJSON(url, { timeout: 10000 });
+        if (!dialog.open) return;
+        const running = data.state === "running";
+        editor.hidden = true;
+        picker.hidden = false;
+        if (!picker.childElementCount) picker.append(select, run, create, edit);
+        select.replaceChildren(...data.checklists.map(c => new Option(c.name, c.version)));
+        version ||= data.review?.checklist.version;
+        if (data.checklists.some(c => c.version === version)) select.value = version;
+        select.onchange();
+        for (const control of picker.children) control.disabled = running;
+        status.textContent = running ? t("status.checking") : data.reason ? afterReason(data.reason) : "";
+        if (data.reason === "stale") status.textContent = data.stale ? "" : t("review.stale");
+        renderResults();
+        if (!running) {
+          (dialog.querySelector("#correct-" + change?.step) || select).focus();
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 1500));
+      } while (dialog.open);
+    } catch (error) {
+      const code = plainError(error);
+      if (code === "stale" && data?.review) {
+        data.stale = true;
+        renderResults();
+        select.focus();
+        status.textContent = "";
+        return;
+      }
+      const key = code === "confirm" ? "review.changed" : "review." + code;
+      status.textContent = t(key) !== key ? t(key) : t("error.generic");
+      status.scrollIntoView({ block: "nearest" });
+    } finally { pending = false; }
+  }
+  void update();
+}
