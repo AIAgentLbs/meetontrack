@@ -2026,6 +2026,7 @@ function readableAnswer(text) {
 }
 
 function speakerLabel(segment) {
+  if (segment.source === "system" && (segment.speaker_identity === "unverified" || segment.speaker_confidence === "capture-channel-loss")) return t("call.other");
   if (segment.speaker_id === "unassigned") return t("speakers.pending");
   if (segment.speaker_identity === "manual") return segment.speaker_label || segment.speaker;
   // Call says "Вы" for the person everywhere, the heartbeat included (G4).

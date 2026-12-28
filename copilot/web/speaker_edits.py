@@ -25,7 +25,7 @@ def base_speaker(segment: dict) -> tuple[str, str]:
     if segment.get("source") == "microphone":
         return "self", "Я"
     if segment.get("speaker_identity") == "unverified":
-        return "unassigned", "Распределить"
+        return "unassigned", "Собеседник" if segment.get("speaker_confidence") == "capture-channel-loss" else "Распределить"
     voice = str(segment.get("voice_id") or "")
     if re.fullmatch(r"remote-[1-9][0-9]*", voice):
         slot = int(voice.split("-")[-1])
@@ -103,7 +103,7 @@ def carry_corrections(live: list[dict], names: dict, final: list[dict]) -> tuple
                 overlap = min(end, last) - max(start, first)
                 if source == segment.get("source") and overlap > 0:
                     weights[identity] += overlap
-        if weights:
+        if weights and voice != "unassigned":
             voices.setdefault(voice, Counter()).update(weights)
         lines.append((segment, voice, weights))
     by_voice = {voice: winner(weights) for voice, weights in voices.items()}  # Dominance only.
@@ -227,7 +227,7 @@ class SpeakerEdits:
                 segment["speaker_confidence"] = "manual"
                 segment["speaker_identity"] = "manual"
             elif target == "unassigned":
-                segment["speaker"] = "Распределить"
+                segment["speaker"] = label
             counts[target] += 1
         result["speakers"] = [
             {"id": key, "name": labels[key], "count": counts[key],

@@ -8,6 +8,53 @@ import server
 
 
 class CanonicalTranscriptTests(unittest.TestCase):
+    def test_a_finished_report_does_not_change_on_replay(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
+        start = "2026-10-16T09:00:00Z"
+        old = {"meeting_id": "m", "status": "finished", "meeting": "Talk", "started_at": start,
+               "updated_at": "2026-10-16T09:10:00Z", "final_transcript": "old",
+               "capture_warnings": [{"reason": "system-audio-lost", "started_at": start}],
+               "segments": [{"source": "system", "timestamp": start, "text": "Hello"}]}
+        path = root / "archive/m/meeting.json"
+        server._atomic_json(path, old)
+        server._atomic_json(root / "frames.json", {"items": [
+            {"meeting_id": "m", "window_title": "Ana Ruiz's Personal Meeting Room"}]})
+        meta = root / "reports/m/report.json"
+        server._atomic_json(meta, {"html": "index.html", "source_signature": "old"})
+        detail = archive.report_detail("m")
+        detail["transcript"][0].update(speaker="Ana Ruiz", speaker_confidence="zoom-room-host")
+        signature = archive.source_signature(detail)
+        server._atomic_json(meta, {"html": "index.html", "source_signature": signature})
+        before = path.read_bytes()
+        archive.sync_transcript({k: v for k, v in old.items() if k != "final_transcript"})
+        self.assertEqual(before, path.read_bytes())
+        self.assertEqual(archive.source_signature(archive.report_detail("m")), signature)
+
+    def test_lost_system_audio_cannot_be_named_from_an_invitation_or_room_title(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        start = "2026-10-16T09:00:00Z"
+        (root / "meta.json").write_text(json.dumps({"started": start}))
+        (root / "transcript.json").write_text(json.dumps({"engine": "fixture", "segments": [
+            {"speaker": "them", "start_ms": 1000, "end_ms": 2000, "text": "Hello"}]}))
+        snapshot = {"meeting_id": "m", "status": "finished", "started_at": start, "recording_dir": str(root),
+                    "capture_warnings": [{"reason": "system-audio-lost", "started_at": start}],
+                    "remote_attendees": ["Ana Ruiz"]}
+        with self.subTest("invite"):
+            self.assertFalse(server.canonical_segments(snapshot)[0].get("speaker"))
+        with self.subTest("host"):
+            detail = dict(snapshot, frames=[{"window_title": "Ana Ruiz's Personal Meeting Room"}],
+                          transcript=[{"source": "system", "timestamp": start}])
+            server.MeetingArchive._name_zoom_host(detail)
+            self.assertFalse(detail["transcript"][0].get("speaker"))
+        with self.subTest("archive"):
+            archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
+            archive.sync_transcript(dict(snapshot, segments=[{"source": "system", "timestamp": start,
+                "speaker": "Ana Ruiz", "speaker_confidence": "calendar-one-on-one", "text": "Hello"}]))
+            detail = archive.report_detail("m")
+            self.assertEqual(detail["transcript"][0]["speaker_id"], "unassigned")
+            self.assertNotIn("<strong>Ana Ruiz</strong>", archive._report_html(detail, []).split('class="utterance"')[-1])
+
     def test_missing_live_end_does_not_assign_a_voice_across_a_recognition_gap(self):
         from canonical_transcript import canonical_segments
         with tempfile.TemporaryDirectory() as directory:

@@ -1,9 +1,10 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from server import MeetingFrames, snap_zoom_speakers, spoken_name
-from speaker_edits import SpeakerEdits
+from server import MeetingFrames, PLANS, snap_zoom_speakers, spoken_name
+from speaker_edits import SpeakerEdits, carry_corrections
 
 
 def frame(at, speaker):
@@ -21,6 +22,69 @@ def phrase(at, voice="remote-1", until=None, text="x", source="system"):
 
 
 class VisualSpeakerTests(unittest.TestCase):
+    def test_loss_rejects_guesses_and_voice_backfill_only_on_affected_lines(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        frames = MeetingFrames(root / "frames.json")
+        tile = dict(frame("00:20", "Ana"), participant_platform="zoom", participant_labels=["Ana"])
+        gap = {"reason": "system-audio-lost", "started_at": phrase("00:10")["timestamp"],
+               "ended_at": phrase("00:40")["timestamp"]}
+        for evidence, lines in [
+            ("single account", [phrase("00:20")]),
+            ("calendar", [dict(phrase("00:20"), speaker="Ana", speaker_confidence="calendar-one-on-one")]),
+            ("visual vote", [phrase("00:20"), phrase("00:32")]),
+            ("nearby voice", [dict(phrase("00:05"), speaker="Ana", speaker_confidence="recorder-naming"),
+                              phrase("00:15", voice="")]),
+            ("mic overlap", [phrase("00:20", source="microphone"), phrase("00:20", voice="")]),
+            ("crossing", [dict(phrase("00:08", until="00:12"), speaker="Ana")]),
+        ]:
+            with self.subTest(evidence):
+                frames.items = [tile, tile] if evidence == "single account" else [frame("00:20", "Ana")]
+                result = frames.annotate({"meeting_id": "m", "capture_warnings": [gap], "segments": lines})
+                self.assertFalse(result["segments"][-1].get("speaker"))
+                labelled = SpeakerEdits(root / "archive").annotate(result)["segments"]
+                self.assertEqual(labelled[-1]["speaker_id"], "unassigned")
+                self.assertEqual(labelled[-1]["speaker_label"], "Собеседник")
+                if evidence == "mic overlap":
+                    self.assertEqual(labelled[0]["speaker_id"], "self")
+        frames.items = [tile, tile]
+        result = frames.annotate({"meeting_id": "m", "capture_warnings": [gap], "segments": [
+            dict(phrase("00:22"), speaker_identity="manual", speaker="Edited"),
+            phrase("00:40"), phrase("00:04")]})
+        self.assertEqual([s.get("speaker") for s in result["segments"]], ["Edited", "Ana", "Ana"])
+
+    def test_one_corrected_gap_line_does_not_name_the_other_missing_voice(self):
+        final = [dict(phrase(at, voice=""), speaker_identity="unverified") for at in ("00:00", "01:00")]
+        corrected = dict(phrase("00:00"), speaker_identity="manual", speaker="Edited", speaker_id="manual-1")
+        lines, _, _ = carry_corrections([corrected], {}, final)
+        self.assertEqual([s.get("speaker") for s in lines], ["Edited", None])
+
+    def test_zoom_main_tile_only_names_its_own_turn(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        frames = MeetingFrames(root / "frames.json")
+        rows = [{"text": "Chat", "y": .03}, {"text": "Mute", "y": .03},
+                {"text": "Ana Ruiz", "x": .03, "y": .10, "width": .12}]
+        with patch.object(frames, "_speaker_from_frame", return_value=("", "")):
+            name, confidence, labels, platform = frames._people_from_frame(root / "frame", {}, rows)
+            self.assertEqual((name, confidence, labels, platform), ("Ana Ruiz", "zoom-main-tile", ["Ana Ruiz"], "zoom"))
+            for extra in ({"text": "Other Guest", "x": .42, "y": .1, "width": .12},
+                          {"text": "View Options", "y": .92}):
+                self.assertFalse(frames._people_from_frame(root / "frame", {}, rows + [extra])[0])
+        frames.items = [dict(frame(at, name), speaker_confidence=confidence, participant_labels=labels,
+                             participant_platform=platform) for at in ("00:12", "00:14")]
+        only = frames.annotate({"meeting_id": "m", "segments": [phrase("00:30")]})["segments"][0]
+        self.assertEqual(only.get("speaker"), name)  # One account in the whole call is a one-to-one call.
+        frames.items.append(dict(frames.items[0], captured_at=frame("00:40", "")["captured_at"],
+                                 speaker="Other Guest", participant_labels=["Other Guest"]))
+        def annotate(*lines):
+            return frames.annotate({"meeting_id": "m", "segments": list(lines)})["segments"]
+        first, later = annotate(phrase("00:00", until="00:15"), phrase("00:18", until="00:30"))
+        self.assertEqual((first.get("speaker"), first.get("speaker_confidence")), (name, confidence))
+        self.assertFalse(later.get("speaker"))
+        known, = annotate(dict(phrase("00:12"), speaker="Diarized", speaker_confidence="recorder-naming"))
+        self.assertEqual(known["speaker"], "Diarized")
+        with patch.object(PLANS.calendar, "known_owner", return_value={"names": [name]}):
+            self.assertFalse(annotate(phrase("00:12"))[0].get("speaker"))
+
     def annotate(self, items, segments, field="speaker"):
         with tempfile.TemporaryDirectory() as directory:
             frames = MeetingFrames(Path(directory) / "frames.json")

@@ -34,7 +34,7 @@ from question_quality import register_question
 from journal_links import collapse_links
 from delivery_settings import DeliverySettings, enabled as delivery_enabled
 from private_dirs import private_dir
-from canonical_transcript import canonical_segments
+from canonical_transcript import canonical_segments, guard_lost_audio
 from meeting_boundaries import interval_contains
 from meeting_titles import default_app
 from live_translation import echoes
@@ -331,6 +331,8 @@ class MeetingArchive:
         return values[filename]
 
     def annotate_speakers(self, snapshot: dict, *, not_by_id: frozenset[str] | set[str] = frozenset()) -> dict:
+        if snapshot.get("capture_warnings") and not snapshot.get("report"):
+            snapshot = {**snapshot, "segments": guard_lost_audio(snapshot["segments"], snapshot["capture_warnings"])}
         if snapshot.get("frames"):
             snapshot = {**snapshot, "segments": zoom_segments(snapshot["segments"], snapshot["frames"], self.owner_names())}
         return self.speaker_edits.annotate(snapshot, not_by_id=not_by_id)
@@ -408,6 +410,11 @@ class MeetingArchive:
             elif previous.get("final_transcript") and (
                     not clean.get("explicit_boundary")
                     or previous.get("logical_interval") == clean.get("logical_interval")):
+                # Replaying the last live export on startup must not republish a finished call.
+                if (previous.get("status") == clean["status"] == "finished"
+                        and previous.get("capture_warnings") and previous.get("updated_at") == clean["updated_at"]
+                        and (self.reports_root / _safe(meeting_id) / "report.json").is_file()):
+                    return
                 # The recorder's final transcript wins: a later live export may
                 # add names or translations to the same lines, never replace them.
                 # A split meeting keeps it until its boundary moves; its part of
@@ -1532,8 +1539,11 @@ class MeetingArchive:
         hosts = {match.group(1).strip() for frame in detail.get("frames", [])
                  if (match := ZOOM_ROOM.match(str(frame.get("window_title") or "").replace("🔊", "").strip()))}
         far = [item for item in detail.get("transcript", []) if item.get("source") == "system"]
-        if len(hosts) != 1 or not far or any(item.get("speaker") for item in far) \
-                or len({item.get("voice_id") for item in far if item.get("voice_id")}) > 1:
+        if not detail.get("report"):
+            far = guard_lost_audio(far, detail.get("capture_warnings"))
+        if (len(hosts) != 1 or not far
+                or any(item.get("speaker") or item.get("speaker_identity") == "unverified" for item in far)
+                or len({item.get("voice_id") for item in far if item.get("voice_id")}) > 1):
             return
         host = hosts.pop()
         speakers = _json(Path(str(detail.get("recording_dir") or "")) / "speakers.json", {})
@@ -3383,7 +3393,10 @@ class MeetingArchive:
                              else esc(url))
             fact = f'<p>На самом деле: {esc(item.get("fact"))}</p>' if item.get("status") == "refuted" else ""
             source_html = f'<small class="provenance">Источник: {", ".join(links)}</small>' if links else ""
-            rows.append(f'<article class="note"><div class="time">{esc(labels[item["status"]])} · {esc(speaker)}</div>'
+            citation = esc(speaker)
+            if segment.get("source") == "meeting_chat":
+                citation += ' · <a href="#chat">Чат встречи</a> ' + esc(segment.get("displayed_at", ""))
+            rows.append(f'<article class="note"><div class="time">{esc(labels[item["status"]])} · {citation}</div>'
                         f'<p>{esc(item.get("claim"))}</p>{fact}{source_html}</article>')
         return "".join(rows)
 
@@ -3403,9 +3416,12 @@ class MeetingArchive:
 
         def said(item: dict) -> str:
             moment = _date(str(item.get("at") or ""))
-            where = " · ".join(part for part in (
-                str(item.get("speaker") or ""), moment.astimezone().strftime("%H:%M:%S") if moment else "") if part)
-            return f'<p>«{esc(item.get("quote"))}»</p><small class="provenance">{esc(where)}</small>'
+            where = esc(item.get("speaker") or "")
+            if item.get("source") == "meeting_chat":
+                where += ' · <a href="#chat">Чат встречи</a> ' + esc(item.get("displayed_at", ""))
+            elif moment:
+                where = " · ".join(filter(None, [where, moment.astimezone().strftime("%H:%M:%S")]))
+            return f'<p>«{esc(item.get("quote"))}»</p><small class="provenance">{where}</small>'
 
         questions = [item for item in memo_check.get("questions") or [] if f"memo:{item.get('id')}" not in removed]
         answered = "".join(f'<article class="note"><p><strong>{esc(item.get("text") or item.get("id"))}</strong></p>'
@@ -3578,6 +3594,8 @@ class MeetingArchive:
         esc = lambda value: html.escape(str(value or ""))
         def provenance(item):
             notes = []
+            if item.get("speaker_confidence") == "zoom-main-tile":
+                notes.append("кадр встречи")
             if item.get("spans_boundary"):
                 notes.append("Реплика пересекает границу встреч; сохранена целиком в части, где началась.")
             if item.get("boundary_unassigned"):

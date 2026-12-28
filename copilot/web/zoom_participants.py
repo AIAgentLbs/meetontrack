@@ -24,7 +24,7 @@ SHARING = re.compile(r"you are viewing|is sharing|you are screen sharing|stop sh
                      r"демонстрирует экран|остановить демонстрацию|вы просматриваете экран", re.I)
 
 
-ZOOM_OCR_SPEAKERS = {"visual-active-speaker", "zoom-floating-speaker"}
+ZOOM_OCR_SPEAKERS = {"visual-active-speaker", "zoom-floating-speaker", "zoom-main-tile"}
 _ROLE = re.compile(r"\s*\((?:guest|host|co-host|me|гость|организатор|соорганизатор|я)\)$", re.I)
 
 
@@ -117,14 +117,18 @@ def is_zoom_meeting(observations: list[dict]) -> bool:
 
 
 def zoom_participant_labels(observations: list[dict]) -> list[str]:
+    return zoom_tiles(observations)[0]
+
+
+def zoom_tiles(observations: list[dict]) -> tuple[list[str], str]:
     if not is_zoom_meeting(observations):
-        return []
+        return [], ""
     chips = []
     for item in observations:
         text = str(item.get("text") or "").strip(" 🔇🎙•%")
         # A slide can contain aligned rows of names. Abstain while sharing is visible.
         if SHARING.search(text):
-            return []
+            return [], ""
         text = zoom_name(text)
         if not 2 <= len(text) <= 42:
             continue
@@ -141,11 +145,14 @@ def zoom_participant_labels(observations: list[dict]) -> list[str]:
             chips.append((x, y, text))
     # A single main tile has its chip at bottom left. Gallery chips share a baseline.
     labels = []
+    main = []
     for x, y, text in chips:
-        if (x <= SPEAKER_LEFT and y <= SPEAKER_BOTTOM) or any(
-                abs(y - oy) <= ROW_TOLERANCE and abs(x - ox) >= TILE_GAP for ox, oy, _ in chips):
+        if any(abs(y - oy) <= ROW_TOLERANCE and abs(x - ox) >= TILE_GAP for ox, oy, _ in chips):
             labels.append(text)
-    return list(dict.fromkeys(labels))
+        elif x <= SPEAKER_LEFT and y <= SPEAKER_BOTTOM:
+            labels.append(text)
+            main.append(text)
+    return list(dict.fromkeys(labels)), main[0] if len(main) == 1 else ""
 
 
 def zoom_label_counts(frames: list[dict], owner_names=()) -> Counter:

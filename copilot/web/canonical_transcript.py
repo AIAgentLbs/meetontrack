@@ -5,6 +5,30 @@ import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from meeting_boundaries import epoch
+
+
+def guard_lost_audio(segments, warnings):
+    """MEETONTRACK-245: no voice or inferred identity can bridge missing system audio."""
+    gaps = [(epoch(w.get("started_at")), epoch(w.get("ended_at"))) for w in warnings or []
+            if w.get("reason") == "system-audio-lost"]
+    if not gaps:
+        return segments
+    result = list(segments)
+    for i, line in enumerate(segments):
+        if line.get("source") != "system" or line.get("speaker_identity") == "manual":
+            continue
+        at, until = epoch(line.get("timestamp")), epoch(line.get("end_timestamp"))
+        if at is None or any((end is None or at < end) and
+                             (start is None or at >= start or (until is not None and until > start))
+                             for start, end in gaps):
+            clean = dict(line)
+            for key in ("speaker", "speaker_label", "speaker_id", "voice_id"):
+                clean.pop(key, None)
+            clean.update(speaker_identity="unverified", speaker_confidence="capture-channel-loss")
+            result[i] = clean
+    return result
+
 
 def _date(value):
     date = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
@@ -141,6 +165,6 @@ def canonical_segments(payload):
             for item, segment in kept:
                 if item["speaker"] == label:
                     segment["speaker"], segment["speaker_confidence"] = name, confidence
-        return sorted(segments, key=lambda s: s["timestamp"]) or None
+        return sorted(guard_lost_audio(segments, payload.get("capture_warnings")), key=lambda s: s["timestamp"]) or None
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
         return None

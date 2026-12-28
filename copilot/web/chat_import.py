@@ -4,6 +4,13 @@ import re
 from datetime import datetime, timedelta
 
 
+def chat_segments(messages):
+    """Keep the message ID for citations. Many messages can share one frame timestamp."""
+    return [{"source": "meeting_chat", "segment_id": m.get("id", ""), "speaker": m["sender"],
+             "timestamp": m.get("captured_at", ""), "displayed_at": m.get("displayed_at", ""), "text": m["text"]}
+            for m in messages if m.get("sender") and m.get("text") and not m.get("boundary_unassigned")]
+
+
 def _date(value):
     try:
         parsed = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
