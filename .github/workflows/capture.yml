@@ -12,6 +12,6 @@ jobs:
     # the produced app still has a macOS 15 deployment target.
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: swift build -c release --package-path capture
       - run: swift test --package-path capture
