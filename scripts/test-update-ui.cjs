@@ -49,6 +49,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     assert.equal(await page.locator('#updates-notice').textContent(), 'Version 0.1.10 available');
     assert.equal(await page.locator('#updates-install').textContent(), 'Install');
     assert.equal(await page.locator('#updates-command').isVisible(), false, 'manual command stays in Settings');
+    assert.equal(await page.locator('#updates-command').evaluate(e => getComputedStyle(e).whiteSpace), 'pre-wrap', 'a long command wraps');
+    assert.doesNotMatch(await fs.readFile(path.join(root, 'index.html'), 'utf8'), /\sstyle=/, 'the page policy blocks inline styles');
     await page.locator('#updates-install').click();
     await openMenu();
     await page.locator('#updates-notice').getByText('Version 0.1.10 will be installed after the call').waitFor();
