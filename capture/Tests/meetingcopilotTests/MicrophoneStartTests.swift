@@ -178,7 +178,8 @@ struct MicrophoneStartTests {
                 lock.unlock()
                 return false
             }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { release.signal() }
+            // Its own thread: the shared queue can be starved for seconds by the other tests.
+            Thread.detachNewThread { Thread.sleep(forTimeInterval: 0.05); release.signal() }
             do {
                 try CaptureStart.acquire(lock, timeout: 2)
                 lock.unlock()
