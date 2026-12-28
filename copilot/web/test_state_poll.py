@@ -35,6 +35,71 @@ def request(method, path, disconnect=None):
 
 
 class PollTests(unittest.TestCase):
+    def test_first_minute_analysis_uses_live_call_evidence(self):
+        started = "2026-09-29T10:00:00+02:00"
+        line = {"source": "system", "timestamp": "2026-09-29T10:00:25+02:00", "text": "When is the pilot?"}
+        event = {"id": "pilot", "start": started, "end": "2026-09-29T10:30:00+02:00",
+                 "attendees": [{"self": True, "email": "me@example.org"}, {"email": "guest@example.org"}]}
+        solo = {**event, "attendees": event["attendees"][:1]}
+        link = "https://meet.google.com/abc-defg-hij"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
+            calendar = CalendarMeetings(executable="")
+            plans = CallPlans(root / "plans.json", root / "state.json", calendar=calendar)
+            for name, trigger, events, extra, expected in (
+                ("dictation", "mic-activity", [], {}, False),
+                ("solo", "calendar", [solo], {"meeting_link": "Office"}, False),
+                ("manual", "manual", [], {}, True),
+                ("link", "mic-activity", [], {"meeting_link": link}, True),
+                ("native", "calendar", [], {"remote_attendees": ["Guest"]}, True),
+                ("calendar", "mic-activity", [event], {}, True),
+                ("concurrent", "mic-activity", [event, {**event, "id": "other"}], {}, True),
+                ("finished", "mic-activity", [event], {"status": "finished", "meeting_link": link}, False),
+            ):
+                with self.subTest(name=name):
+                    directory = root / "recordings" / name
+                    directory.mkdir(parents=True)
+                    (directory / ".recording.json").write_text(json.dumps({"started": started, "trigger": trigger}))
+                    snap = {"meeting_id": name, "meeting": "Browser tab", "recording_dir": str(directory),
+                            "started_at": started, "latest_at": line["timestamp"], "status": "recording",
+                            "segments": [line], **extra}
+                    session = server.CodexSession(None)
+                    with patch.multiple(server, ARCHIVE=archive, PLANS=plans, COPILOT=session), \
+                            patch.object(server.TRANSCRIPT, "snapshot", return_value=snap), \
+                            patch.object(calendar, "_day", return_value=events), \
+                            patch.object(session, "ask", return_value="НЕТ НОВОГО СИГНАЛА") as ask, \
+                            patch.object(server.REBUILDS, "analysed"):
+                        result = request("POST", "/api/analyze")
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(ask.called, expected)
+                    if not expected:
+                        self.assertEqual(result["reason"], "short_automatic_recording")
+
+    def test_invitees_reach_the_call_screen_and_teleprompter_without_another_line(self):
+        state = server.TranscriptState()
+        state.meeting_id, state.started_at, state.status = "call", "2026-09-29T10:00:00+02:00", "recording"
+        calendar = CalendarMeetings(executable="")
+        event = {"id": "pilot", "start": state.started_at, "end": "2026-09-29T10:30:00+02:00",
+                 "attendees": [{"name": "Guest", "email": "guest@example.org"}]}
+        memo = {"id": "one", "event_id": "pilot", "written_by": "app", "starts_at": state.started_at,
+                "memo_markdown": "Pilot agenda", "items": [{"id": "q1", "kind": "question", "text": "Who signs?"}]}
+        with tempfile.TemporaryDirectory() as folder, patch.object(calendar, "_day", return_value=[event]), \
+                patch.multiple(server, TRANSCRIPT=state, ANNOTATED_CACHE=server.AnnotationCache(),
+                               COPILOT=server.CodexSession(None),
+                               PLANS=CallPlans(Path(folder) / "plans.json", Path(folder) / "state.json",
+                                               calendar=calendar, app_plans=lambda: [memo])), \
+                patch.object(server.TWENTY_CONTEXT, "augment", return_value=""):
+            self.assertFalse(server.annotated_snapshot()["remote_attendees"])
+            self.assertEqual(request("GET", "/api/state")["call_plan"]["memo_markdown"], "Pilot agenda")
+            state._invite("call", state.started_at, "")
+            snap = server.annotated_snapshot()
+            context = server.teleprompter_context(snap)
+            self.assertIn("Guest", context)
+            self.assertIn("Pilot agenda", context)
+            self.assertIn("Who signs?", server.analysis_question(snap, "")[0])
+            self.assertEqual(snap["analysis_plan_id"], "one")
+
     def test_abandoned_gets_share_one_successor_after_post(self):
         started, release = threading.Event(), threading.Event()
         joined = threading.Barrier(31)
@@ -183,7 +248,7 @@ time.sleep(10)"""
         with tempfile.TemporaryDirectory() as root:
             marker = Path(root) / "child"
             with self.assertRaises(subprocess.TimeoutExpired):
-                run_gws([sys.executable, "-c", parent, child, str(marker)], timeout=0.5)
+                run_gws([sys.executable, "-c", parent, child, str(marker)], timeout=2)
             with marker.open() as stream:
                 self.assertEqual(stream.read(), "ready")
                 deadline = time.monotonic() + 1

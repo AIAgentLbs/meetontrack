@@ -234,6 +234,15 @@ class NotACallTests(unittest.TestCase):
         self.assertEqual(self.titles(self.event("Away", eventType="outOfOffice"),
                                      self.event("Focus", eventType="focusTime")), [])
 
+    def test_all_day_cancelled_and_owner_declined_events_do_not_count(self):
+        declined = {"email": "me@example.com", "self": True, "responseStatus": "declined"}
+        self.assertEqual(self.titles(
+            self.event("All day", start={"date": "2026-11-26"}, end={"date": "2026-11-27"}),
+            self.event("Cancelled", status="cancelled"),
+            self.event("Declined", attendees=[declined, *EVENT["attendees"]]),
+            self.event("Still on", attendees=[{**declined, "self": False}, *EVENT["attendees"]]),
+        ), ["Still on"])
+
     def test_normal_event_stays(self):
         self.assertEqual(self.titles(self.event("Review", eventType="default"), self.event("Sync")), ["Review", "Sync"])
 
@@ -241,7 +250,7 @@ class NotACallTests(unittest.TestCase):
         oauth = FakeOAuth(answer={"items": []})
         CalendarMeetings(oauth=lambda: oauth).for_day(date(2026, 11, 26))
         fields = oauth.calls[0][3]["fields"]
-        for name in ("transparency", "eventType", "conferenceData(entryPoints(uri,entryPointType))"):
+        for name in ("status", "responseStatus", "transparency", "eventType", "conferenceData(entryPoints(uri,entryPointType))"):
             self.assertIn(name, fields)
 
 

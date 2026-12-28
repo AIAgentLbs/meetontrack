@@ -3928,7 +3928,10 @@ async function state() {
       && data.transcript.segments.length > 0
       && data.copilot.messages.length === 0
       && data.copilot.analysis?.state === "idle";
-    const analysisKey = `${data.transcript.meeting_id}:${data.transcript.status}:${data.transcript.latest_at}:${(data.meeting_chat || []).length}:${(data.meeting_chat || []).at(-1)?.id || ""}`;
+    // A link or calendar guests can arrive after a short-recording skip without another line of speech.
+    const analysisKey = [data.transcript.meeting_id, data.transcript.status, data.transcript.latest_at,
+      data.transcript.meeting_link, Boolean(data.transcript.remote_attendees?.length),
+      data.meeting_chat?.length, data.meeting_chat?.at(-1)?.id].join(":");
     const urgentRetryDue = Boolean(data.heard_question) && urgentRetryAt > 0 && Date.now() >= urgentRetryAt;
     // A question offered as heard for the first time asks at once, also when the transcript key did not change
     // (a provisional line turned final with the same start time, B4).
@@ -4049,8 +4052,7 @@ async function analyze(force, urgent = false) {
   elements.help.classList.remove("error");
   try {
     const result = await post("/api/analyze", { force, urgent });
-    // The start of an automatic recording is not analysed: the Call view says so instead of promising an answer,
-    // and a waiting question is asked again after the gap like any skip (B5).
+    // A short automatic recording without call evidence may be dictation (B5).
     analysisSkipped = result.reason === "short_automatic_recording" ? window.appState?.transcript?.meeting_id || "" : null;
     if (urgent && result.skipped && (!result.reason || analysisSkipped !== null)) urgentRetryAt = Date.now() + URGENT_GAP_MS;
   } catch (error) {

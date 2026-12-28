@@ -530,6 +530,70 @@ call_date: 2026-09-29
         return {**self.meeting, "meeting_id": meeting_id, "meeting": title, "remote_attendees": list(attendees),
                 "meeting_link": link, "started_at": f"2026-09-29T{at}:00+02:00"}
 
+    def test_one_external_event_binds_before_speech_despite_window_title(self):
+        internal = {**event("team", "Team", "10:00"),
+                    "attendees": [EXTERNAL[0], {"email": "team@example.org"}]}
+        plans = self.app_plans(APP_PLAN_FOR_EV1, events=[internal, event("ev1", "Pilot review", "10:00")])
+        for at in ("09:55", "10:08"):
+            live = {**self.live(at, at, "Browser tab", ()), "segments": []}
+            result = plans.snapshot(live)
+            self.assertEqual(result["match"], "calendar")
+            self.assertEqual(result["memo_markdown"], APP_PLAN_FOR_EV1["memo_markdown"])
+
+    def test_two_external_events_even_with_only_one_memo_need_a_direct_match(self):
+        plans = self.app_plans(APP_PLAN_FOR_EV1, events=[event("ev1", "Pilot review", "10:00"),
+                                                        event("ev2", "Other call", "10:00")])
+        for title in ("Browser tab", "Zoom"):
+            live = self.live(title, "10:02", title, ())
+            self.assertIsNone(plans.snapshot(live))
+            self.assertEqual(plans.snapshot({**live, "meeting": "Pilot review"})["id"], APP_PLAN_FOR_EV1["id"])
+
+    def test_back_to_back_calls_bind_the_one_that_is_starting(self):
+        before = {**event("ev0", "Earlier call", "09:30"), "end": "2026-09-29T10:00:00+02:00"}
+        plans = self.app_plans(APP_PLAN_FOR_EV1, events=[before, event("ev1", "Pilot review", "10:00")])
+        for title in ("Browser tab", "Zoom"):
+            self.assertEqual(plans.snapshot(self.live(title, "09:58", title, ()))["id"], APP_PLAN_FOR_EV1["id"])
+
+    def test_scheduled_file_needs_an_external_event_for_an_unrelated_window(self):
+        live = self.live("tab", "10:02", "Browser tab", ())
+        self.plan.calendar = calendar_of({"2026-09-29": [event("ev1", "Pilot review", "10:00")]})
+        self.assertEqual(self.plan.snapshot(live)["match"], "time-only")
+        self.assertIsNone(self.plan.snapshot({**live, "meeting_id": "old", "status": "finished"}))
+        self.plan.calendar = calendar_of({})
+        self.assertIsNone(self.plan.snapshot({**live, "meeting_id": "other"}))
+
+    def test_later_link_or_title_corrects_only_an_automatic_time_match(self):
+        other = {**APP_PLAN_FOR_EV1, "id": "other", "event_id": "ev2", "starts_at": "2026-09-29T11:00:00+02:00",
+                 "meeting_link": "https://meet.google.com/abc-defg-hij", "title_aliases": ["Contract follow-up"],
+                 "items": [{"id": "q1", "kind": "question", "text": "Which contract?"}]}
+        plans = self.app_plans(APP_PLAN_FOR_EV1, other)
+        answer = 'PLAN_UPDATE: {"id":"q1","status":"resolved","evidence":"We use PDF scans"}'
+        for field, value in (("meeting_link", other["meeting_link"]), ("meeting", "Contract follow-up")):
+            live = self.live(field, "10:02", "Browser tab", ())
+            self.assertEqual(plans.snapshot(live)["id"], APP_PLAN_FOR_EV1["id"])
+            self.assertEqual(plans.apply_analysis(live, answer), 1)
+            corrected = plans.snapshot({**live, field: value})
+            self.assertEqual((corrected["id"], corrected["match"]), ("other", "confirmed"))
+            self.assertEqual(corrected["items"][0]["status"], "open")
+            with self.assertLogs(level="WARNING"):
+                self.assertEqual(plans.apply_analysis({**live, "analysis_plan_id": APP_PLAN_FOR_EV1["id"]}, answer), 0)
+            self.assertEqual(plans.snapshot(live), corrected)
+
+        invited = {**self.live("invited", "10:02"), "status": "recording"}
+        self.assertEqual(plans.snapshot(invited)["id"], APP_PLAN_FOR_EV1["id"])
+        self.assertEqual(plans.snapshot({**invited, "meeting_link": other["meeting_link"]})["id"], "other")
+
+        live = self.live("manual", "10:02", "Browser tab", ())
+        chosen = plans.manual_status(live, "q1", "clarify")
+        self.assertEqual(plans.snapshot({**live, "meeting_link": other["meeting_link"]}), chosen)
+
+    def test_explicit_binding_is_never_an_automatic_time_match(self):
+        plans = self.app_plans(APP_PLAN_FOR_EV1, {**APP_PLAN_FOR_EV1, "id": "chosen", "event_id": "ev2"})
+        self.state.write_text(json.dumps({"version": 1, "meetings": {
+            "owner": {"plan_id": "chosen", "items": {}, "match": "manual"}}}))
+        live = self.live("owner", "10:02", "Browser tab", ())
+        self.assertEqual(plans.snapshot(live)["id"], "chosen")
+
     def test_bound_app_plan_keeps_its_revision_in_the_data_directory(self):
         plans = self.app_plans(APP_PLAN_FOR_EV1)
         live = self.live("live", "10:02")

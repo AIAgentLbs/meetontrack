@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
 
-from calendar_meetings import CalendarMeetings, CalendarPending, CalendarUnavailable
+from calendar_meetings import CalendarMeetings, CalendarPending, CalendarUnavailable, _call_key, join_link
 from archive import _atomic_json, _json
 from memo_writer import is_external
 from repo_preparations import RepositoryPreparations
@@ -289,49 +289,66 @@ class CallPlans:
         title = _normal(str(transcript.get("meeting") or ""))
         return not title or any(generic in title for generic in ("chrome helper", "meeting", "telemost", "zoom"))
 
-    @staticmethod
-    def _time_fallback(plan: dict, transcript: dict) -> bool:
-        """Show a tentative plan for a generic app title near one scheduled call."""
-        try:
-            expected = datetime.fromisoformat(str(plan["starts_at"]))
-            started = datetime.fromisoformat(str(transcript.get("started_at") or "").replace("Z", "+00:00"))
-            if expected.tzinfo is None or started.tzinfo is None:
-                return False
-            if abs((started - expected).total_seconds()) > 10 * 60:
-                return False
-        except (ValueError, TypeError, KeyError):
-            return False
-        return CallPlans._generic_capture(transcript)
-
     def _known_day(self, day):
         return getattr(self.calendar, "known_day", self.calendar.for_day)(day)
 
-    def _calendar_candidates(self, plans: list[dict], transcript: dict) -> list[dict]:
-        if not plans or not self.calendar or not self._generic_capture(transcript):
-            return []
+    def _fallback_plan(self, plans: list[dict], transcript: dict) -> dict | None:
+        """MEETONTRACK-195: count overlapping external events before looking for their memos."""
+        generic = self._generic_capture(transcript)
+        if not plans or (not generic and transcript.get("status") == "finished"):
+            return None
         try:
             started = datetime.fromisoformat(str(transcript["started_at"]).replace("Z", "+00:00"))
             if started.tzinfo is None:
-                return []
+                return None
         except (KeyError, TypeError, ValueError):
-            return []
-        matches = []
+            return None
+        day = started.astimezone().date()
         try:
-            events = self._known_day(started.astimezone().date())
+            events = self._known_day(day) if self.calendar else []
         except CalendarUnavailable:
-            return []  # the live call keeps its plan by other means; Home reports the failure
+            events = []  # a generic capture can still use a scheduled file
+        nearby = []
         for event in events:
             try:
                 event_start = datetime.fromisoformat(event["start"])
                 event_end = datetime.fromisoformat(event["end"])
+                if event_start - timedelta(minutes=15) <= started <= event_end + timedelta(minutes=20):
+                    nearby.append((event, event_start, event_end))
             except (KeyError, TypeError, ValueError):
                 continue
-            if not event_start - timedelta(minutes=15) <= started <= event_end + timedelta(minutes=20):
-                continue
-            event_plans = [plan for plan in plans if self._event_matches(plan, event, started.astimezone().date())
+        external = [row for row in nearby if is_external(row[0].get("attendees") or [])]
+        # A previous call's grace period must not hide the next call.
+        external = [row for row in external if row[2] >= started] or external
+        # Joining the 10:00 call at 9:58 while the 9:30 one is still in the calendar is not ambiguous.
+        starting = [row for row in external if abs(row[1] - started) <= timedelta(minutes=10)]
+        if len(starting) == 1:
+            external = starting
+        if len(external) > 1:
+            return None
+        if external:
+            link = join_link(transcript.get("meeting_link") or "")
+            event, _, _ = external[0]
+            scheduled = event.get("link")
+            if link and scheduled and _call_key(link) != _call_key(scheduled):
+                return None
+        elif not generic:
+            return None
+        matches = []
+        for event, event_start, _ in external or nearby:
+            event_plans = [plan for plan in plans if self._event_matches(plan, event, day)
                            and (plan.get("event_id") or self._near_scheduled_time(plan, event_start))]
             matches += [plan for plan in self._files_first(event_plans) if plan not in matches]
-        return matches
+        if len(matches) > 1:
+            return None
+        if matches:
+            return self._file_over_app({**matches[0], "_match": "calendar"}, plans, transcript)
+        # A file with just a scheduled time has no event id. Never borrow another event's app memo.
+        tentative = self._files_first([plan for plan in plans if self._distance(plan, transcript) <= 10 * 60
+                                       and (not external or not plan.get("event_id"))])
+        if len(tentative) == 1:
+            return self._file_over_app({**tentative[0], "_match": "time-only"}, plans, transcript)
+        return None
 
     def _file_over_app(self, plan: dict | None, plans: list[dict], transcript: dict) -> dict | None:
         """What a new recording may bind for a candidate plan. A file plan that the agenda shows for an app
@@ -480,32 +497,50 @@ class CallPlans:
         meeting_id = str(transcript.get("meeting_id") or "")
         if not meeting_id:
             return None
-        bound_id = state["meetings"].get(meeting_id, {}).get("plan_id")
+        binding = state["meetings"].get(meeting_id, {})
+        bound_id = binding.get("plan_id")
+        bound = None
         plans = [plan for plan in self._plans(transcript) if self._valid(plan)]
         if bound_id:  # the revision the recording was bound to, so its checklist ids keep their questions
             stored = _json(self._bound_path(meeting_id), None) if self.bound_dir else None
             if isinstance(stored, dict) and stored.get("id") == bound_id and self._valid(stored):
-                return stored
-            return next((plan for plan in plans if plan["id"] == bound_id), None)
+                bound = stored
+            else:
+                bound = next((plan for plan in plans if plan["id"] == bound_id), None)
+            if (binding.get("match") not in {"calendar", "time-only"} or transcript.get("status") == "finished"
+                    or any(item.get("source") == "manual" for item in binding.get("items", {}).values())):
+                return bound
         if transcript.get("explicit_boundary") and transcript.get("physical_meeting_id") != meeting_id:
-            return None
+            return bound
         # One ranked choice: link > title > attendee alias, then the nearest scheduled start.
         ranked: dict[str, tuple[tuple, dict]] = {}
         for plan in plans:
-            if self._matches(plan, transcript) and (offered := self._file_over_app(plan, plans, transcript)):
-                key = (*self._hits(plan, transcript), -self._distance(plan, transcript))
+            if not self._matches(plan, transcript):
+                continue
+            hits = self._hits(plan, transcript)
+            if bound_id and not any(hits[:2]):  # Calendar invitees alone cannot correct a time match.
+                continue
+            try:
+                offered = self._file_over_app(plan, plans, transcript)
+            except CalendarPending:
+                return bound
+            if offered:
+                key = (*hits, -self._distance(plan, transcript))
                 if offered["id"] not in ranked or key > ranked[offered["id"]][0]:
                     ranked[offered["id"]] = (key, offered)
         if ranked:
             best = max(key for key, _ in ranked.values())
             tied = self._files_first([plan for key, plan in ranked.values() if key == best])
             # A file plan wins a tie (the first one, as before); a tie between app memos stays unbound.
-            return tied[0] if len(tied) == 1 or tied[0].get("written_by") != "app" else None
-        calendar_matches = self._calendar_candidates(plans, transcript)  # a generic capture: no title, names or link
-        tentative = self._files_first([plan for plan in plans if self._time_fallback(plan, transcript)])
-        chosen = (calendar_matches[0] if len(calendar_matches) == 1
-                  else tentative[0] if len(tentative) == 1 else None)
-        return self._file_over_app(chosen, plans, transcript)
+            if len(tied) > 1 and tied[0].get("written_by") == "app":
+                return bound
+            if tied[0]["id"] == bound_id:
+                return bound
+            # The call-start calendar lookup can supply attendee aliases before the first poll.
+            if not any(best[:2]) and self.calendar and transcript.get("status") == "recording":
+                return {**tied[0], "_match": "calendar"}
+            return tied[0]
+        return bound if bound_id else self._fallback_plan(plans, transcript)
 
     def _bound_path(self, meeting_id: str) -> Path:
         return self.bound_dir / f"{hashlib.sha256(meeting_id.encode()).hexdigest()[:32]}.json"
@@ -520,17 +555,11 @@ class CallPlans:
                 plan = self._plan_for(transcript, state)
                 if plan is None:
                     return None
-                new_binding = meeting_id not in state["meetings"]
-                if new_binding:
-                    confirmed = self._matches(plan, transcript)
-                    calendar_matches = not confirmed and self._calendar_candidates([plan], transcript)
             except CalendarPending:
                 return None
-            if new_binding:
+            if state["meetings"].get(meeting_id, {}).get("plan_id") != plan["id"]:
                 state["meetings"][meeting_id] = {
-                    "plan_id": plan["id"], "items": {},
-                    "match": "confirmed" if confirmed
-                    else "calendar" if calendar_matches or plan.get("_match") else "time-only",
+                    "plan_id": plan["id"], "items": {}, "match": plan.get("_match", "confirmed"),
                 }
                 if plan.get("written_by") == "app" and self.bound_dir:
                     _atomic_json(self._bound_path(meeting_id), plan)
@@ -614,9 +643,9 @@ class CallPlans:
         """Accept only explicitly quoted evidence from this meeting's captured speech."""
         with self.lock:
             plan = self.snapshot(transcript)
-            if plan is None:
+            if plan is None or transcript.get("analysis_plan_id", plan["id"]) != plan["id"]:
                 for _ in updates(answer, "PLAN_UPDATE"):
-                    logging.warning("Dropped PLAN_UPDATE: no bound plan")
+                    logging.warning("Dropped PLAN_UPDATE: missing or changed plan")
                 return 0
             valid_items = {item["id"]: item for item in plan["items"]}
             speech = _normal(" ".join(

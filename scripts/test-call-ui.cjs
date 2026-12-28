@@ -1075,6 +1075,7 @@ async function fixWave(browser) {
   {
     const page = await callPage(browser, 'heard');
     page.api.responses['/api/analyze'] = { status: 200, json: { ok: true, skipped: true, reason: 'short_automatic_recording' } };
+    Object.assign(page.api.fixture.state.transcript, { meeting_link: '', remote_attendees: [] });
     page.api.fixture.state.copilot.busy = false;
     await refresh(page);
     for (let tries = 0; tries < 50 && !posts(page, '/api/analyze').length; tries++) await page.waitForTimeout(20);
@@ -1083,6 +1084,10 @@ async function fixWave(browser) {
     assert.doesNotMatch(wait, /being prepared/);
     assert.equal(wait, 'The answer comes later: the AI skips the first minutes of an automatic recording.');
     assert.ok(await page.evaluate(() => urgentRetryAt > Date.now()), 'asks again after the gap');
+    page.api.posts.length = 0;
+    page.api.fixture.state.transcript.remote_attendees = ['Anna Petrova'];
+    await refresh(page);
+    await expectPost(page, '/api/analyze', { force: false, urgent: true }); // Same line, calendar lookup finished.
     await page.context().close();
   }
   // B3: a question typed while an analysis runs is queued: it shows as waiting at once and goes out when the

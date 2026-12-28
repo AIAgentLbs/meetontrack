@@ -41,7 +41,7 @@ from skip_recording import SkipRecording
 from analysis_rebuild import WINDOW as ANALYSIS_WINDOW, AnalysisRebuilds, chunk_key, transcript_chunks, transcript_signature
 from canonical_transcript import canonical_segments
 from meeting_boundaries import MeetingBoundaries, BoundaryConflict, BoundaryUnavailable
-from calendar_meetings import CalendarMeetings, CalendarUnavailable
+from calendar_meetings import CalendarMeetings, CalendarUnavailable, _guests, join_link
 from google_context import GoogleContext
 import twenty_crm
 import cloud_sync
@@ -1336,8 +1336,9 @@ class TranscriptState:
                 self._invited.pop(meeting_id, None)  # a later update tries again, with the current sign-in
                 return
             self._invited[meeting_id] = invited
-            if self.meeting_id == meeting_id and not self.remote_attendees:
+            if invited and self.meeting_id == meeting_id and not self.remote_attendees:
                 self.remote_attendees = list(invited)
+                self.revision += 1  # Invalidate the annotated snapshot even if nobody has spoken yet.
 
     def physical_snapshot(self) -> dict:
         with self.lock:
@@ -2794,6 +2795,7 @@ def _archive_plan(detail: dict) -> dict | None:
     """The meeting's call plan, as the /api/archive route reads it."""
     return PLANS.snapshot({
         "meeting_id": detail.get("meeting_id"),
+        "status": detail.get("status", "finished"),
         "meeting": detail.get("title"),
         "started_at": detail.get("started_at"),
         "remote_attendees": detail.get("remote_attendees", []),
@@ -3215,6 +3217,20 @@ def analysis_window(snap: dict) -> tuple[int, int]:
     return max(0, end - ANALYSIS_WINDOW), end
 
 
+def live_call(snap: dict) -> bool:
+    """MEETONTRACK-195: only live analysis can bypass the short automatic recording filter."""
+    if snap.get("status") != "recording":
+        return False
+    # EventKit may put a room or street address in meeting_link.
+    if join_link(snap.get("meeting_link") or "") or any(name.strip() for name in snap.get("remote_attendees") or []):
+        return True
+    try:
+        # Share the call-start lookup. Two calls are enough evidence even when we cannot name the guests.
+        return bool(PLANS.calendar and any(_guests(event) for event in PLANS.calendar.events_at(snap.get("started_at"))))
+    except CalendarUnavailable:
+        return False
+
+
 def analysis_context(snap: dict, transcript: str) -> tuple[str, list[dict]]:
     """Transcript plus the meeting chat, screen text and manual notes, as the analysis reads them."""
     visual = FRAMES.visual_context(snap["meeting_id"])
@@ -3277,6 +3293,7 @@ def analysis_question(snap: dict, context: str) -> tuple[str, str]:
         )
     question += extraction_rules(FACT_CHECKS.claims(snap["meeting_id"]))
     plan = PLANS.snapshot(snap)
+    snap["analysis_plan_id"] = plan["id"] if plan else ""  # Another memo can bind while the AI is answering.
     if plan:
         checklist = "\n".join(
             f"{item['id']} [{item['kind']}, {item['status']}]: {item['text']}"
@@ -4381,11 +4398,11 @@ class Handler(BaseHTTPRequestHandler):
                     ARCHIVE.sync_transcript(raw_snap)  # unannotated: see archive_loop (MEETONTRACK-121)
                 snap = ARCHIVE.annotate_speakers(raw_snap)
                 candidate = ARCHIVE.detail(snap["meeting_id"]) if snap["meeting_id"] else None
-                if candidate and ARCHIVE._short_automatic(candidate) and not payload.get("force", False):
+                force = bool(payload.get("force", False))
+                if candidate and not force and ARCHIVE._short_automatic(candidate) and not live_call(snap):
                     self._json({"ok": True, "skipped": True, "reason": "short_automatic_recording"})
                     return
                 context, chat = analysis_context(snap, self._transcript_text(snap))
-                force = bool(payload.get("force", False))
                 urgent = payload.get("urgent") is True
                 COPILOT.bind_meeting(snap["meeting_id"])
                 segments = snap.get("segments", [])

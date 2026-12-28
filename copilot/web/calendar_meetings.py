@@ -350,12 +350,16 @@ class CalendarMeetings:
             "calendarId": "primary", "timeMin": start.isoformat(),
             "timeMax": end.isoformat(), "singleEvents": True,
             "maxResults": 100,
-            "fields": "items(id,summary,start,end,location,description,hangoutLink,transparency,eventType,"
+            "fields": "items(id,status,summary,start,end,location,description,hangoutLink,transparency,eventType,"
                       "conferenceData(entryPoints(uri,entryPointType)),organizer(email,displayName,self),"
-                      "attendees(email,displayName,self,resource))",
+                      "attendees(email,displayName,self,resource,responseStatus))",
         }
         events: list[dict] = []
         mine = self.known_owner()["emails"]
+
+        def is_owner(person: dict) -> bool:
+            return bool(person.get("self")) or str(person.get("email") or "").strip().lower() in mine
+
         try:
             if oauth is not None:
                 payload = self._read_signed_in(oauth, params, deadline)
@@ -371,7 +375,7 @@ class CalendarMeetings:
             if not isinstance(raw_items, list):
                 raw_items = []
             for raw in raw_items[:100]:
-                if not isinstance(raw, dict):
+                if not isinstance(raw, dict) or raw.get("status") == "cancelled":
                     continue
                 try:
                     event_start = datetime.fromisoformat(raw["start"]["dateTime"])
@@ -379,6 +383,10 @@ class CalendarMeetings:
                 except (KeyError, TypeError, ValueError):
                     continue
                 if event_start.tzinfo is None or event_end.tzinfo is None:
+                    continue
+                people = raw.get("attendees") if isinstance(raw.get("attendees"), list) else []
+                if any(person.get("responseStatus") == "declined" and is_owner(person)
+                       for person in people if isinstance(person, dict)):
                     continue
                 conference = raw.get("conferenceData") if isinstance(raw.get("conferenceData"), dict) else {}
                 points = conference.get("entryPoints") if isinstance(conference.get("entryPoints"), list) else []
@@ -407,10 +415,10 @@ class CalendarMeetings:
                     "attendees": _with_organizer([
                         {"email": str(person.get("email") or "")[:200],
                          "name": str(person.get("displayName") or "")[:200],
-                         "self": bool(person.get("self")) or str(person.get("email") or "").strip().lower() in mine,
+                         "self": is_owner(person),
                          "resource": bool(person.get("resource"))}
-                        for person in (raw.get("attendees") or [])[:50] if isinstance(person, dict)
-                    ] if isinstance(raw.get("attendees"), list) else [], organizer, mine),
+                        for person in people[:50] if isinstance(person, dict)
+                    ], organizer, mine),
                 })
         except (OSError, subprocess.TimeoutExpired, ValueError) as error:
             raise CalendarUnavailable() from error
