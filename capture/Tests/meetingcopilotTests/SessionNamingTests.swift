@@ -22,6 +22,11 @@ struct SessionNamingTests {
         String(name.prefix(15))
     }
 
+    private func mode(_ url: URL) throws -> Int {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        return try #require(attributes[.posixPermissions] as? Int)
+    }
+
     @Test("Title and app both land in the folder name")
     func titleAndApp() throws {
         let root = try makeRoot()
@@ -51,6 +56,51 @@ struct SessionNamingTests {
         let session = try RecordingSession(root: root)
         #expect(session.dir.lastPathComponent.count == 15, "expected a bare timestamp")
         #expect(FileManager.default.fileExists(atPath: session.dir.path))
+        #expect(try mode(session.dir) == 0o700)
+    }
+
+    @Test("Only recording folders become private, never the chosen root, files or symlink targets")
+    func privateSessions() throws {
+        let fm = FileManager.default
+        let scratch = try makeRoot()
+        defer { try? fm.removeItem(at: scratch) }
+        // The temporary path itself may start with the /var symlink.
+        let base = URL(fileURLWithPath: LLMBackend.realPath(scratch.path), isDirectory: true)
+        let root = base.appendingPathComponent("Recordings")
+        let outside = base.appendingPathComponent("Outside")
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root.path)
+        let finished = try RecordingSession(root: root).dir
+        let interrupted = try RecordingSession(root: root).dir
+        #expect(try mode(root) == 0o755)
+        let unrelated = root.appendingPathComponent("Other")
+        let linked = root.appendingPathComponent("Linked marker")
+        for dir in [outside, finished, interrupted, unrelated, linked] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        }
+        let meta = finished.appendingPathComponent("meta.json")
+        let recording = Data(#"{"files":{"mic":"mic.caf"}}"#.utf8)
+        try recording.write(to: meta)
+        try recording.write(to: interrupted.appendingPathComponent(".recording.json"))
+        try recording.write(to: outside.appendingPathComponent("meta.json"))
+        try Data("{}".utf8).write(to: unrelated.appendingPathComponent("meta.json"))
+        try fm.createSymbolicLink(at: root.appendingPathComponent("Link"), withDestinationURL: outside)
+        try fm.createSymbolicLink(at: linked.appendingPathComponent("meta.json"), withDestinationURL: meta)
+        let original = try mode(meta)
+
+        let linkedRoot = outside.appendingPathComponent("Linked root")
+        try fm.createSymbolicLink(at: linkedRoot, withDestinationURL: root)
+        RecordingSession.protectExistingSessions(root: linkedRoot)
+        #expect(try mode(finished) == 0o755)
+        RecordingSession.protectExistingSessions(root: root)
+
+        #expect(try mode(finished) == 0o700)
+        #expect(try mode(interrupted) == 0o700)
+        #expect(try mode(meta) == original)
+        for dir in [root, outside, unrelated, linked] {
+            #expect(try mode(dir) == 0o755)
+        }
     }
 
     /// Slashes would silently create nested directories and colons show up as

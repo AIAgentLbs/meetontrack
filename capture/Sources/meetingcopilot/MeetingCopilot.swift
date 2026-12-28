@@ -107,6 +107,9 @@ struct Run: ParsableCommand {
         // folder instead, which is the only place we have business in.
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         FileManager.default.changeCurrentDirectoryPath(root.path)
+        Task.detached(priority: .background) {
+            RecordingSession.protectExistingSessions(root: root)
+        }
 
         // Start after any handoff or move from the disk image, but before the
         // first setup window can report that it appeared.

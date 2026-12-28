@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import Darwin
 import Foundation
 
 /// A session that is being recorded, as far as the filesystem can tell: the
@@ -109,8 +110,39 @@ final class RecordingSession {
             candidate = root.appendingPathComponent("\(base)-\(n)", isDirectory: true)
             n += 1
         }
-        try FileManager.default.createDirectory(at: candidate, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: candidate, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         dir = candidate
+    }
+
+    /// MEETONTRACK-308: check the recording markers and chmod the same open directory, even if renamed.
+    nonisolated static func protectExistingSessions(root: URL) {
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC
+        let parent = open(root.path, flags)
+        guard parent >= 0 else { return }
+        defer { close(parent) }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return }
+        for name in names {
+            let dir = openat(parent, name, flags)
+            guard dir >= 0 else { continue }
+            defer { close(dir) }
+            var info = stat()
+            guard fstat(dir, &info) == 0, info.st_mode & 0o7777 != 0o700 else { continue }
+            for marker in ["meta.json", manifestFile] {
+                let fd = openat(dir, marker, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+                guard fd >= 0 else { continue }
+                defer { close(fd) }
+                // A user-selected root can contain unrelated meta.json files.
+                guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+                      let data = try? FileHandle(fileDescriptor: fd, closeOnDealloc: false).readToEnd(),
+                      let meta = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let files = meta["files"] as? [String: String],
+                      files["mic"] != nil || files["system"] != nil else { continue }
+                fchmod(dir, 0o700)
+                break
+            }
+        }
     }
 
     /// How the microphone half of a session started.
