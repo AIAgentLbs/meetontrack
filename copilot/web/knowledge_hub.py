@@ -11,6 +11,8 @@ import re
 import subprocess
 from pathlib import Path
 
+from git_safety import untrusted_git
+
 BLOB = re.compile(r"https?://[^\s)>\"]+?/([\w.-]+?)(?:\.git)?/(?:-/)?blob/[^/\s]+/([^\s)>\"?#]+\.md)")
 PLAIN = re.compile(r"(?<![\w/.:-])((?:[\w.-]+/)+[\w.-]+\.md)(?![\w/])")
 DATED = re.compile(r"^\d{4}-\d{2}-\d{2}")  # a dated file (call prep, an earlier outcome) is not the hub
@@ -67,16 +69,23 @@ def write(root: Path, hub: Path, meeting_id: str, day: str, title: str, markdown
     result = {"kb_status": "written", "kb_path": str(outcome.relative_to(root))}
     if not (root / ".git").exists():
         return result
+    base, env = untrusted_git(root)
+    if not base:
+        return result
+    # The system config is this computer's, not the repository's, and holds the keychain login a push needs.
+    env.pop("GIT_CONFIG_NOSYSTEM")
     files = [str(outcome.relative_to(root)), str(hub.relative_to(root))]
 
     def git(*args, timeout=30):
-        return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=timeout)
+        return subprocess.run([*base, *args], capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL, env=env)
     try:
         git("add", "--", *files)
         if git("commit", "-m", f"MeetOnTrack: итоги звонка {day} {title}"[:200], "--", *files).returncode != 0:
             return result
         result["kb_status"] = "committed"
-        clean = git("diff", "--quiet").returncode == 0 and git("diff", "--cached", "--quiet").returncode == 0
+        clean = (git("diff", "--quiet", "--ignore-submodules=all").returncode == 0
+                 and git("diff", "--cached", "--quiet", "--ignore-submodules=all").returncode == 0)
         if not push or not clean or git("rev-parse", "--abbrev-ref", "@{u}").returncode != 0:
             return result  # the person's own unfinished changes, or no upstream: their push, not ours
         if git("push", timeout=60).returncode != 0:

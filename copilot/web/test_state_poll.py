@@ -19,8 +19,8 @@ from call_plan import CallPlans
 from google_context import run_gws
 
 
-def request(method, path, disconnect=None):
-    raw = (f"{method} {path} HTTP/1.0\r\nHost: localhost:8000\r\nContent-Length: 2\r\n\r\n{{}}").encode()
+def response(method, path, disconnect=None, headers=""):
+    raw = (f"{method} {path} HTTP/1.0\r\nHost: localhost:8000\r\n{headers}Content-Length: 2\r\n\r\n{{}}").encode()
     output = io.BytesIO()
 
     def send(data):
@@ -30,11 +30,43 @@ def request(method, path, disconnect=None):
 
     connection = SimpleNamespace(makefile=lambda *args: io.BytesIO(raw), sendall=send)
     server.Handler(connection, ("127.0.0.1", 1), SimpleNamespace(server_port=8000))
+    return output.getvalue()
+
+
+def request(method, path, disconnect=None):
+    raw = response(method, path, disconnect)
     if not disconnect:
-        return json.loads(output.getvalue().split(b"\r\n\r\n")[1])
+        return json.loads(raw.split(b"\r\n\r\n")[1])
 
 
 class PollTests(unittest.TestCase):
+    def test_api_get_allows_native_same_origin_and_top_level_navigation(self):
+        def status(headers, path="/api/health?test=1"):
+            return int(response("GET", path, headers=headers).split()[1])
+
+        for site in ("cross-site", "same-site"):
+            headers = f"Sec-Fetch-Site: {site}\r\n"
+            self.assertEqual(status(headers), 403)
+            self.assertEqual(status(headers + "Sec-Fetch-Mode: no-cors\r\n"), 403)
+            self.assertEqual(status(headers, "/"), 200)
+            navigate = headers + "Sec-Fetch-Mode: navigate\r\n"
+            self.assertEqual(status(navigate), 200)
+            self.assertEqual(status(navigate + "Sec-Fetch-Dest: iframe\r\n"), 403)
+        for headers in ("", "Sec-Fetch-Site: same-origin\r\n", "Sec-Fetch-Site: none\r\n"):
+            self.assertEqual(status(headers), 200)
+
+    def test_report_and_frame_links_open_but_cross_site_embeds_do_not(self):
+        fixture = Path(__file__).with_name("fixture_shared_config.json")
+        with patch.object(server.ARCHIVE, "report_path", return_value=fixture), \
+                patch.object(server.ARCHIVE, "frame_path", return_value=fixture), \
+                patch.object(server.FRAMES, "path_for", return_value=fixture):
+            for path in ("/api/frames/f", "/api/archive/frame/f", "/api/archive/report/m/index.html",
+                         "/api/archive/report/m/meeting-report.pdf"):
+                site = "Sec-Fetch-Site: cross-site\r\n"
+                link = site + "Sec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n"
+                self.assertIn(b" 200 ", response("GET", path, headers=link).splitlines()[0])
+                self.assertIn(b" 403 ", response("GET", path, headers=site).splitlines()[0])
+
     def test_first_minute_analysis_uses_live_call_evidence(self):
         started = "2026-09-29T10:00:00+02:00"
         line = {"source": "system", "timestamp": "2026-09-29T10:00:25+02:00", "text": "When is the pilot?"}

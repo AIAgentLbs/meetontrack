@@ -2975,14 +2975,14 @@ class MeetingArchive:
                 "--account", telegram_account,
                 "--target", telegram_target,
                 "--pdf", str(attachment),
-                "--title", detail["title"],
+                f"--title={detail['title']}",
                 "--date", stamp,
             ]
             note = "" if has_pdf else "PDF создать не удалось; отчет приложен как HTML-файл."
             if problems := capture_problem_lines(detail):
                 note = " ".join([*problems, note or "PDF приложен к сообщению."])
             if note:
-                command.extend(["--note", note])
+                command.append(f"--note={note}")
             for key, flag in (
                 ("drive_folder_url", "--drive-folder-url"),
                 ("drive_html_url", "--drive-html-url"),

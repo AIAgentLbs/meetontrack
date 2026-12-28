@@ -67,6 +67,32 @@ class CallOutcomeTests(unittest.TestCase):
         self.assertEqual(pushed["kb_status"], "pushed")
         self.assertNotIn("ahead", git(self.repo, "status", "-sb"))
 
+    def test_hub_ignores_repository_hooks_and_keeps_the_login_of_this_computer(self):
+        root, hub = knowledge_hub.find_hub(MEMO, self.roots)
+        hook = root / ".git/hooks/pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        for scope in ("GLOBAL", "SYSTEM"):  # macOS and Windows keep the credential helper in the system config
+            (self.base / scope).write_text(f"[user]\nname = t\nemail = t@example.com\n[credential]\nhelper = {scope}\n")
+        with patch.dict("os.environ", {f"GIT_CONFIG_{scope}": str(self.base / scope) for scope in ("GLOBAL", "SYSTEM")}), \
+                patch("knowledge_hub.subprocess.run", wraps=subprocess.run) as run:
+            result = knowledge_hub.write(root, hub, "MEETING-1", "2026-12-08", "Test", "Notes")
+        self.assertEqual(result["kb_status"], "committed")
+        helpers = subprocess.check_output(["git", "-C", str(root), "config", "--get-all", "credential.helper"],
+                                          env=run.call_args.kwargs["env"], text=True)
+        self.assertEqual(helpers.split(), ["SYSTEM", "GLOBAL"])
+
+    def test_unreadable_git_config_leaves_the_files_written_without_staging(self):
+        root, hub = knowledge_hub.find_hub(MEMO, self.roots)
+        (root / ".git/config").write_text("[broken")
+        with patch("knowledge_hub.subprocess.run", wraps=subprocess.run) as run:
+            result = knowledge_hub.write(root, hub, "MEETING-1", "2026-12-08", "Test", "Notes")
+        self.assertEqual(result["kb_status"], "written")
+        self.assertIn("Notes", (root / result["kb_path"]).read_text())
+        self.assertIn("2026-12-08-call.md", hub.read_text())
+        self.assertEqual(run.call_count, 1)
+        self.assertIn("config", run.call_args.args[0])
+
     def test_background_pass_rematches_once_and_writes_the_outcome(self):
         archive = MeetingArchive(self.base / "recordings", self.base / "archive", self.base / "reports", self.base / "config")
         folder = self.base / "reports" / "m-1"

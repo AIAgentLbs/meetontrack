@@ -52,7 +52,7 @@ class CaptureProblemTests(unittest.TestCase):
         (config / "delivery.json").write_text(json.dumps(settings), encoding="utf-8")
         pdf = Path(self.temp.name) / "meeting-report.pdf"
         pdf.write_bytes(b"%PDF-test")
-        detail = {"meeting_id": "meeting-1", "title": "Test call",
+        detail = {"meeting_id": "meeting-1", "title": "--check",
                   "started_at": datetime.now().astimezone().isoformat(),
                   "ended_at": (datetime.now().astimezone() - timedelta(minutes=5)).isoformat(),
                   "status": "finished", "final_transcript": "1:1",
@@ -71,7 +71,8 @@ class CaptureProblemTests(unittest.TestCase):
         mail = next(command for command in commands if "gmail" in command)
         self.assertTrue(mail[mail.index("--body") + 1].startswith("Собеседник не записан"))
         telegram = next(command for command in commands if command[0] == sys.executable)
-        self.assertIn("Собеседник не записан", telegram[telegram.index("--note") + 1])
+        self.assertIn("--title=--check", telegram)
+        self.assertTrue(any(arg.startswith("--note=Собеседник не записан") for arg in telegram))
 
     def test_silent_or_speechless_sessions_are_not_undelivered_reports(self):
         """P1-8 and step 7: a lost grant shows the permission to fix; silence or no speech shows nothing."""

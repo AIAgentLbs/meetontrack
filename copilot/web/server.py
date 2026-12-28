@@ -43,6 +43,7 @@ from canonical_transcript import canonical_segments, guard_lost_audio
 from meeting_boundaries import MeetingBoundaries, BoundaryConflict, BoundaryUnavailable
 from calendar_meetings import CalendarMeetings, CalendarUnavailable, _guests, join_link
 from google_context import GoogleContext
+from git_safety import untrusted_git
 import twenty_crm
 import cloud_sync
 from call_plan import CallPlans, PROTOCOL_LINE, updates, _normal
@@ -305,32 +306,6 @@ def session_rules(path: Path = SESSION_FILE, limit: int = 20000) -> str:
         return path.read_text(encoding="utf-8")[:limit]
     except OSError:
         return "- нет"
-
-
-def untrusted_git(repo) -> tuple[list[str], dict]:
-    """argv prefix and env for git in a repository whose .git/config is not ours (MEETONTRACK-129).
-
-    Its fsmonitor, hooks, external diff and every filter/diff/merge driver command it defines (in
-    .git/config, config.worktree or anything they include) are blanked on the command line, which wins
-    over repository config, and submodules (whose own config is not enumerated) are never entered, so
-    reading status runs none of them. Callers also pass --ignore-submodules=all to status/diff.
-    Same rule in copilot/config/refresh-repos.py and scripts/windows/refresh-repos.py."""
-    env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
-    base = ["git", "-C", str(repo), "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
-            "-c", "diff.external=", "-c", "submodule.recurse=false", "-c", "diff.ignoreSubmodules=all",
-            "-c", "status.submoduleSummary=false"]
-    try:  # reading config runs nothing; --includes follows include.path as git itself would
-        run = subprocess.run([*base, "config", "--show-scope", "--includes", "--name-only", "--get-regexp",
-                              r"^(filter|diff|merge)\..+\.(clean|smudge|process|command|textconv|driver)$"],
-                             capture_output=True, text=True, timeout=5, check=False,
-                             stdin=subprocess.DEVNULL, env=env)
-    except (OSError, subprocess.TimeoutExpired):
-        return [], env  # drivers unknown: run no git there at all
-    if run.returncode not in (0, 1):  # 1 = no driver at all; anything else (old git): drivers unknown
-        return [], env
-    # every scope but the user's own global config (local, worktree, ...) comes from the repository
-    keys = [key for scope, _, key in (line.partition("\t") for line in run.stdout.splitlines()) if scope != "global"]
-    return base + [arg for key in dict.fromkeys(keys) for arg in ("-c", f"{key}=")], env
 
 
 def git_metadata(roots, limit: int = 4000) -> str:
@@ -3800,6 +3775,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.BAD_REQUEST)
             return
         path = urlparse(self.path).path
+        if (path.startswith("/api/") and self.headers.get("Sec-Fetch-Site") in {"cross-site", "same-site"}
+                and (self.headers.get("Sec-Fetch-Mode") != "navigate"
+                     or self.headers.get("Sec-Fetch-Dest", "document") != "document")):
+            self.send_error(HTTPStatus.FORBIDDEN)
+            return
         if path == "/":
             self._static("index.html", "text/html; charset=utf-8")
         elif path == "/styles.css":
