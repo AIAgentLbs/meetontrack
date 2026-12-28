@@ -78,7 +78,7 @@ class LocalContextTests(unittest.TestCase):
         self.assertEqual(self.provider.augment('Acme', '', planner), '')
 
     def test_native_chooser_cancel_does_not_connect(self):
-        with patch('local_context.subprocess.run') as run:
+        with patch('local_context.os.sys.platform', 'darwin'), patch('local_context.subprocess.run') as run:
             run.return_value.returncode = 1
             run.return_value.stdout = ''
             self.assertEqual(self.provider.choose(), '')

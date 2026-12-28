@@ -60,7 +60,7 @@ class PrintPdfTests(unittest.TestCase):
         self.assertTrue(self.print_with(25).read_bytes().startswith(b"%PDF"))
 
     def test_chrome_that_never_writes_a_pdf_still_fails_plainly(self):
-        with self.assertRaisesRegex(archive.ReportPdfError, "Chrome не создал PDF"):
+        with self.assertRaisesRegex(archive.ReportPdfError, "(?i)chrome не создал PDF"):
             self.print_with(10_000)
 
     def test_chrome_profile_is_removed_after_each_print(self):

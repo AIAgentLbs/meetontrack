@@ -18,6 +18,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install pillow numpy
+      - run: sudo apt-get update -q && sudo apt-get install -yq ripgrep  # finds call preparation files
       - run: cd copilot/web && python -m unittest discover -p 'test_*.py'
   python:
     # macOS runners are scarce: branches do not wait for one, main and release tags do.

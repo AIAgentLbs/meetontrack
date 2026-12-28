@@ -1,11 +1,11 @@
 # The Swift recorder, apart from CI: a macOS runner can take an hour to arrive, so only changes
-# in capture/ wait for one. GitHub ignores the paths filter for tags, so every release tag is built.
+# in capture/ or the JSON files its tests share with the server wait for one. GitHub ignores the paths filter for tags, so every release tag is built.
 name: Capture
 on:
   push:
-    paths: ["capture/**", ".github/workflows/capture.yml"]
+    paths: ["capture/**", "copilot/web/*.json", ".github/workflows/capture.yml"]
   pull_request:
-    paths: ["capture/**", ".github/workflows/capture.yml"]
+    paths: ["capture/**", "copilot/web/*.json", ".github/workflows/capture.yml"]
 jobs:
   swift-build:
     # CATapDescription process restoration is provided by the macOS 26 SDK;
