@@ -95,6 +95,7 @@ final class AutoRecordController {
                 lastDecision = localised("auto-record off", "автозапись выключена")
             }
             micActiveSince = nil
+            unavailableMicTicks = 0
         }
     }
 
@@ -107,6 +108,7 @@ final class AutoRecordController {
     private var timer: Timer?
     private var micActiveSince: Date?
     private var micIdleSince: Date?
+    private var unavailableMicTicks = 0
     private var handledEventIDs = Set<String>()
     private var startingEventID: String?
     private var failureShown = false
@@ -193,6 +195,7 @@ final class AutoRecordController {
         let settings = loadSettings()
         guard enabled, settings.enabled else {
             countdown.reset()
+            unavailableMicTicks = 0
             lastDecision = localised("auto-record off", "автозапись выключена")
             return
         }
@@ -210,9 +213,9 @@ final class AutoRecordController {
 
     private func evaluate(_ settings: Config.AutoRecordSettings, mic: MicActivityMonitor.Result) {
         let now = now()
+        unavailableMicTicks = mic.available ? 0 : unavailableMicTicks + 1
         if !mic.available {
-            // No evidence of a hold or a release. Keep skips and manual stops latched.
-            micActiveSince = nil
+            // A missed sample cannot prove a release or interrupt a known hold.
             micIdleSince = nil
         } else if mic.active {
             if micActiveSince == nil { micActiveSince = now }
@@ -242,7 +245,7 @@ final class AutoRecordController {
             let idleFor = micIdleSince.map { now.timeIntervalSince($0) } ?? 0
             if !mic.active && idleFor > settings.stopDelay {
                 standDown = nil
-            } else {
+            } else if mic.available {
                 lastDecision = localised(
                     "paused until the call app lets go of the mic",
                     "пауза, пока приложение звонка не освободит микрофон")
@@ -252,6 +255,8 @@ final class AutoRecordController {
                 if !mic.hasOutput || quietFamilies.isEmpty || quietFamilies != mic.families {
                     micActiveSince = nil
                 }
+            } else if standDown == .untilRelease {
+                return
             }
         }
 
@@ -290,6 +295,7 @@ final class AutoRecordController {
             return
         }
         guard mic.available else {
+            guard unavailableMicTicks >= 3 else { return }
             lastDecision = localised("Can’t check microphone activity. Start recording manually.",
                                      "Не удаётся проверить активность микрофона. Начните запись вручную.")
             return
@@ -381,11 +387,13 @@ final class AutoRecordController {
             if mic.available, !mic.active, micIdleFor > settings.stopDelay, farEndQuietFor > settings.stopDelay {
                 reasons.append("call-ended")
             }
-            lastDecision = mic.active
-                ? localised("meeting in progress", "идёт встреча")
-                : localised(
-                    "quiet for \(Int(min(micIdleFor, farEndQuietFor)))s",
-                    "тихо уже \(Int(min(micIdleFor, farEndQuietFor))) с")
+            if mic.available {
+                lastDecision = mic.active
+                    ? localised("meeting in progress", "идёт встреча")
+                    : localised(
+                        "quiet for \(Int(min(micIdleFor, farEndQuietFor)))s",
+                        "тихо уже \(Int(min(micIdleFor, farEndQuietFor))) с")
+            }
         }
 
         guard let stop = countdown.update(reasons: reasons, now: now, micActive: mic.active) else { return }

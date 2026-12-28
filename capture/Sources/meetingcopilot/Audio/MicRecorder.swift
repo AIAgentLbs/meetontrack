@@ -283,9 +283,9 @@ final class MicRecorder: @unchecked Sendable {
     /// through `follow(callApps:)` when the session's idea of the call
     /// changes.
     func start(writingTo url: URL, callApps: [String] = []) throws {
-        // A timed-out driver can still be inside the system call. Never open a second one over it.
-        guard Self.starting.try() else { throw CancellationError() }
+        try CaptureStart.acquire(Self.starting)
         defer { Self.starting.unlock() }
+        guard !state.withLock({ $0.sealed }) else { throw CancellationError() }
         guard !isRecording else { return }
         startGate.beginStart()
         self.url = url

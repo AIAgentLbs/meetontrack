@@ -160,9 +160,60 @@ struct MicrophoneStartTests {
         #expect(!CaptureStart.waiting(audioWritten: false, driverStarted: false, expired: false))
     }
 
-    @Test("Stop, doctor and permissions answer while a capture worker is blocked")
+    @Test("A busy start lock waits for setup to finish, but only until the deadline")
+    func busyStartLock() async {
+        let acquired = await CaptureStart.blocking {
+            let lock = NSLock()
+            let held = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
+                lock.lock()
+                held.signal()
+                _ = release.wait(timeout: .now() + 5)
+                lock.unlock()
+            }
+            defer { release.signal() }
+            guard held.wait(timeout: .now() + 2) == .success else { return false }
+            if (try? CaptureStart.acquire(lock, timeout: 0.05)) != nil {
+                lock.unlock()
+                return false
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { release.signal() }
+            do {
+                try CaptureStart.acquire(lock, timeout: 2)
+                lock.unlock()
+                return true
+            } catch { return false }
+        }
+        #expect(acquired)
+    }
+
+    @Test("A late tap joins the session and clears the far-end warning")
     @MainActor
-    func stopDuringStart() async throws {
+    func lateSystemStart() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = try RecordingSession(root: root)
+        defer { session.stop() }
+        let release = DispatchSemaphore(value: 0)
+        _ = await session.start(timeout: 0.1, status: { .denied }) { tap in
+            _ = release.wait(timeout: .now() + 5)
+            guard !tap.isSealed else { throw CancellationError() }
+        }
+        #expect(!session.systemRunning)
+        var warnings: [SystemAudioRecorder.FarEndProblem?] = []
+        session.onFarEndProblem = { warnings.append($0) }
+        session.noticeFarEndProblem(now: Date())
+        #expect(warnings == [.neverHeard])
+        release.signal()
+        for _ in 0..<100 where !session.systemRunning { try? await Task.sleep(for: .milliseconds(20)) }
+        #expect(session.systemRunning)
+        #expect(warnings == [.neverHeard, nil])
+    }
+
+    @Test("Stop, doctor and permissions answer before and after the start deadline", arguments: [false, true])
+    @MainActor
+    func stopDuringStart(afterTimeout: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let session = try RecordingSession(root: root)
@@ -172,14 +223,15 @@ struct MicrophoneStartTests {
         defer { release.signal() }
         let returned = Counter()
         let pending = Task { @MainActor in
-            await session.start(timeout: 0.2, status: { .denied }) {
+            await session.start(timeout: 0.2, status: { .denied }) { tap in
                 entered.continuation.yield(())
                 entered.continuation.finish()
                 _ = release.wait(timeout: .now() + 5)
-                returned.bump()
+                if tap.isSealed { returned.bump() }
             }
         }
         for await _ in entered.stream { break }
+        if afterTimeout { _ = await pending.value }
         guard case .warn = DoctorReport.checkLiveRecording(root).status else {
             Issue.record("doctor missed the in-progress manifest")
             return
@@ -210,7 +262,7 @@ struct MicrophoneStartTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let session = try RecordingSession(root: root)
         let url = session.dir.appendingPathComponent("system.caf")
-        let mic = await session.start(timeout: 0.1, status: { .denied }) {
+        let mic = await session.start(timeout: 0.1, status: { .denied }) { _ in
             try Data(count: 4096).write(to: url)
         }
         #expect(mic == .denied)

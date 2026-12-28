@@ -520,6 +520,40 @@ struct NoCallAudioStopTests {
         func bestMatch(for date: Date) -> CalendarWatcher.Meeting? { events.first }
     }
 
+    @Test("A slow mic query preserves the start countdown and only three in a row warn")
+    @MainActor
+    func unavailableMicSample() {
+        var clock = Date()
+        var settings = Config.AutoRecordSettings()
+        settings.startDelay = 10
+        let active = MicActivityMonitor.Result(active: true, names: ["Chrome"], families: ["com.google.Chrome"],
+                                               allHolders: ["Chrome"])
+        var mic = MicActivityMonitor.Result.unavailable
+        let controller = AutoRecordController(settings: settings, calendar: nil, loadSettings: { settings },
+                                              checkMic: { _ in mic }, now: { clock }, skips: { [] })
+        var starts: [RecordingSession.Trigger] = []
+        controller.startRecording = { trigger, _ in starts.append(trigger) }
+        func tick(_ sample: MicActivityMonitor.Result) {
+            mic = sample
+            clock.addTimeInterval(5)
+            controller.tick()
+        }
+        let ready = controller.lastDecision
+        tick(.unavailable)
+        tick(.unavailable)
+        #expect(controller.lastDecision == ready)
+        tick(.unavailable)
+        #expect(controller.lastDecision == localised("Can’t check microphone activity. Start recording manually.",
+                                                      "Не удаётся проверить активность микрофона. Начните запись вручную."))
+        tick(active)
+        let counting = controller.lastDecision
+        tick(.unavailable)
+        #expect(controller.lastDecision == counting)
+        #expect(starts.isEmpty)
+        tick(active)
+        #expect(starts == [.micActivity])
+    }
+
     @Test("A failed start retries the same calendar event or held Chrome mic", arguments: [true, false])
     @MainActor
     func retryFailedStart(calendarOnly: Bool) {
@@ -562,7 +596,7 @@ struct NoCallAudioStopTests {
         #expect(starts.count == 2)
     }
 
-    @Test(arguments: ["output", "calendar", "manual", "max-duration", "skip"])
+    @Test(arguments: ["output", "missed-sample", "calendar", "manual", "max-duration", "skip"])
     @MainActor
     func restartWithHeldMic(_ scenario: String) throws {
         let root = FileManager.default.temporaryDirectory
@@ -573,6 +607,7 @@ struct NoCallAudioStopTests {
         settings.startDelay = 10
         var clock = Date()
         var output = true
+        var available = true
         var session: RecordingSession?
         var starts: [RecordingSession.Trigger] = []
         var skipped: [SkipRecording.Call] = []
@@ -585,8 +620,8 @@ struct NoCallAudioStopTests {
         let controller = AutoRecordController(
             settings: settings, calendar: calendar, loadSettings: { settings },
             checkMic: { _ in
-                .init(active: true, names: ["Chrome"], families: ["com.google.Chrome"],
-                      allHolders: ["Chrome"], hasOutput: output)
+                available ? .init(active: true, names: ["Chrome"], families: ["com.google.Chrome"],
+                                  allHolders: ["Chrome"], hasOutput: output) : .unavailable
             },
             now: { clock }, skips: { skipped }, notifyMicrophoneMissing: {})
         controller.currentSession = { session }
@@ -595,6 +630,14 @@ struct NoCallAudioStopTests {
         controller.tick()
         #expect(starts == [.calendar])
         session = try RecordingSession(root: root, trigger: .calendar)
+        if scenario == "missed-sample" {
+            controller.tick()
+            let recording = controller.lastDecision
+            available = false
+            controller.tick()
+            #expect(controller.lastDecision == recording)
+            available = true
+        }
         if scenario == "manual" {
             controller.noteManualStop()
             session = nil
@@ -617,7 +660,8 @@ struct NoCallAudioStopTests {
         tick(30, sound: true)
         tick(15, sound: true)
         #expect(starts == [.calendar])
-        if scenario != "output" { calendar.events.append(event("second")) }
+        let restartFromMic = scenario == "output" || scenario == "missed-sample"
+        if !restartFromMic { calendar.events.append(event("second")) }
         if scenario == "calendar" {
             tick(15, sound: true)
             #expect(starts == [.calendar, .calendar])
@@ -627,10 +671,12 @@ struct NoCallAudioStopTests {
         tick(5, sound: true)
         tick(5, sound: false)
         tick(5, sound: true)
+        available = scenario != "missed-sample"
         tick(5, sound: true)
+        available = true
         #expect(starts == [.calendar])
         tick(5, sound: true)
-        #expect(starts == (scenario == "output" ? [.calendar, .micActivity] : [.calendar]))
+        #expect(starts == (restartFromMic ? [.calendar, .micActivity] : [.calendar]))
     }
 
     @Test("A solo calendar block at the same hour does not name a recording")

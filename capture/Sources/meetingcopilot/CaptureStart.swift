@@ -14,6 +14,11 @@ enum CaptureStart {
         driverStarted && !audioWritten && !expired
     }
 
+    /// Wait on the capture worker for a concurrent start (e.g. the setup tone).
+    static func acquire(_ lock: NSLock, timeout: TimeInterval = CaptureStart.timeout) throws {
+        guard lock.lock(before: Date(timeIntervalSinceNow: timeout)) else { throw CancellationError() }
+    }
+
     static func bounded<Value: Sendable>(
         timeout: TimeInterval = CaptureStart.timeout,
         late: @escaping @Sendable (Value) -> Void = { _ in },

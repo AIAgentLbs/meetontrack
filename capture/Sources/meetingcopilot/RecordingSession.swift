@@ -147,11 +147,11 @@ final class RecordingSession {
         return await start(
             timeout: CaptureStart.timeout,
             status: { AVCaptureDevice.authorizationStatus(for: .audio) },
-            openTap: { [system] in try system.start(writingTo: url, scope: scope) })
+            openTap: { try $0.start(writingTo: url, scope: scope) })
     }
 
     func start(timeout: TimeInterval, status: @escaping @Sendable () -> AVAuthorizationStatus,
-               openTap: @escaping @Sendable () throws -> Void) async -> MicStart {
+               openTap: @escaping @Sendable (SystemAudioRecorder) throws -> Void) async -> MicStart {
         writeManifest()
         let deadline = ContinuousClock.now + .seconds(timeout)
         async let microphone = startMicrophone(status: status, timeout: timeout)
@@ -167,12 +167,15 @@ final class RecordingSession {
         return result
     }
 
-    private func watchTracks() {
-        if systemRunning {
-            stallWatchdog = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.system.checkStall() }
-            }
+    private func watchSystem() {
+        guard stallWatchdog == nil else { return }
+        stallWatchdog = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.system.checkStall() }
         }
+    }
+
+    private func watchTracks() {
+        if systemRunning { watchSystem() }
         watchdog = Timer.scheduledTimer(
             withTimeInterval: Self.watchdogInterval, repeats: true
         ) { [weak self] _ in
@@ -183,13 +186,23 @@ final class RecordingSession {
         }
     }
 
-    private func startSystem(timeout: TimeInterval, openTap: @escaping @Sendable () throws -> Void) async {
-        let result = await CaptureStart.bounded(timeout: timeout, late: { [system] (result: MicStart) in
-            if result == .started { Thread.detachNewThread { system.stop() } }
-        }) { [halted] in
+    private func startSystem(timeout: TimeInterval,
+                             openTap: @escaping @Sendable (SystemAudioRecorder) throws -> Void) async {
+        let result = await CaptureStart.bounded(timeout: timeout, late: { [weak self, system] (result: MicStart) in
+            guard result == .started else { system.seal(); return }
+            Task { @MainActor in
+                guard let self, !self.stopped else {
+                    Thread.detachNewThread { system.stop() }
+                    return
+                }
+                self.systemRunning = true
+                self.watchSystem()
+                self.reportFarEndProblem(nil)
+            }
+        }) { [halted, system] in
             await CaptureStart.blocking { () -> MicStart in
                 guard !halted.isSet else { return .denied }
-                do { try openTap(); return .started }
+                do { try openTap(system); return .started }
                 catch { return .failed(String(describing: error)) }
             }
         } ?? .timedOut
@@ -197,9 +210,10 @@ final class RecordingSession {
             if result == .started { Thread.detachNewThread { [system] in system.stop() } }
             return
         }
-        systemRunning = result == .started
-        if !systemRunning {
-            system.seal()
+        if result == .started {
+            systemRunning = true
+        } else if !systemRunning {
+            if result != .timedOut { system.seal() }
             FileHandle.standardError.write(Data("system audio: \(Self.describe(result))\n".utf8))
         }
     }
@@ -473,7 +487,7 @@ final class RecordingSession {
     /// The far end has carried nothing audible all session (see
     /// `SystemAudioRecorder.farEndProblem`). Vetoes the no-call-audio stop.
     func farEndProblem(now: Date = Date()) -> SystemAudioRecorder.FarEndProblem? {
-        system.isSealed ? .neverHeard : system.farEndProblem(sessionStartedAt: startedAt, now: now)
+        systemRunning ? system.farEndProblem(sessionStartedAt: startedAt, now: now) : .neverHeard
     }
 
     /// Told when the far end turns out not to be recorded while you talk, and
@@ -499,7 +513,7 @@ final class RecordingSession {
     private func currentCaptureProblems(now: Date) -> [String] {
         Self.captureProblems(
             expectsFarEnd: expectsFarEnd, micHeard: mic.lastSoundAt != nil,
-            farEnd: farEndProblem(now: now), micRecorded: mic.wroteAudio, systemFailed: system.isSealed)
+            farEnd: farEndProblem(now: now), micRecorded: mic.wroteAudio, systemFailed: !systemRunning)
     }
 
     // MARK: - discarding
@@ -778,6 +792,10 @@ final class RecordingSession {
         // Only the far-end problem raises this warning; a missing microphone has its own.
         let problem = currentCaptureProblems(now: now).contains("far_end_not_recorded")
             ? farEndProblem(now: now) : nil
+        reportFarEndProblem(problem)
+    }
+
+    private func reportFarEndProblem(_ problem: SystemAudioRecorder.FarEndProblem?) {
         guard problem != reportedFarEndProblem else { return }
         reportedFarEndProblem = problem
         // This warning replaces the later, vaguer one below.

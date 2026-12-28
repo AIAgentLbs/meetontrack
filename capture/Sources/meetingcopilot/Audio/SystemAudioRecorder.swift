@@ -209,9 +209,9 @@ final class SystemAudioRecorder: @unchecked Sendable {
     /// CAF needs no finalization pass, so a crash mid-meeting loses nothing
     /// already written).
     func start(writingTo url: URL, scope: Scope = .everything) throws {
-        // A timed-out driver can still be inside the system call. Never open a second one over it.
-        guard Self.starting.try() else { throw CancellationError() }
+        try CaptureStart.acquire(Self.starting)
         defer { Self.starting.unlock() }
+        guard !isSealed else { throw CancellationError() }
         guard !isRecording else { return }
 
         let (description, objects) = Self.describe(scope)
