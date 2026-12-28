@@ -13,7 +13,7 @@ Standard: https://git.aiagentlbs.com/aiagentlbs/shipitfold/-/tree/main/standards
 ## 1. Build and test the changed files
 
 The devserver CPU is shared: changed files only, `nice -n 10`. Full suites, the Swift build and the Windows
-package run in CI (`.github/workflows/ci.yml`, `windows-candidate.yml`).
+package run in CI (`.github/workflows/ci.yml`, `capture.yml`, `windows-candidate.yml`).
 
 ```bash
 cd copilot/web
@@ -33,7 +33,7 @@ The browser tests check a running clock and AI timeouts. When the devserver load
 `test_ai_providers` skips 3 tests on Linux (agy sign-in and recorder tasks exist only on macOS and Windows).
 
 Swift (`capture/`) and Windows (`windows/`) do not build on the devserver: push the branch and read the
-`swift-build` / `windows-candidate` job, or build on the Mac (`swift build --package-path capture`).
+`swift-build` job of the Capture workflow / the `windows-candidate` job, or build on the Mac (`swift build --package-path capture`).
 
 ## 2. Start the local server on test data
 

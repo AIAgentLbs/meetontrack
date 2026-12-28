@@ -4,7 +4,7 @@
 name: CI rerun
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, Capture]
     types: [completed]
 permissions:
   actions: write
