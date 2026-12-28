@@ -12,7 +12,6 @@ import unittest
 import os
 import re
 import subprocess
-import sys
 
 import release_updates
 from release_updates import ReleaseUpdates, select_release, installed_release, installer_url, pins_release
@@ -238,7 +237,6 @@ class OneClickUpdateTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def monitor(self, version="0.1.9", platform="macos"):
-        tag = ("windows-" if platform == "windows" else "") + "v0.1.10"
         def fetch_script(url):
             self.fetched.append(url)
             return self.script

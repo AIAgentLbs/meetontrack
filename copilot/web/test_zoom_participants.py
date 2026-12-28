@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import server
 from archive import MeetingArchive
-from zoom_participants import zoom_one_to_one_name, zoom_participant_labels
+from zoom_participants import _single_account, zoom_label_counts, zoom_tiles
 
 
 def chip(text, x=.025, y=.11, width=.10):
@@ -37,17 +37,17 @@ class ZoomParticipantTests(unittest.TestCase):
         observations = TOOLBAR + [chip(OWNER, .04, .51), chip("🔇 " + GUEST, .52, .514),
                                   chip("Share Screen"), chip("Room 12"), chip("Talking: " + OTHER),
                                   chip("Quarterly Goals", .31, .37), chip("Project Overview", .03, .12, .42)]
-        self.assertEqual(zoom_participant_labels(observations), [OWNER, GUEST])
+        self.assertEqual(zoom_tiles(observations)[0], [OWNER, GUEST])
 
     def test_panel_controls_cropped_prefixes_and_roles(self):
         controls = ["Invite", "Mute All", "Unmute All", "Ask All to Unmute", "Rename", "More",
                     "Пригласить", "Выключить звук для всех", "Включить звук для всех",
                     "Попросить всех включить звук", "Переименовать", "Ещё"]
-        self.assertEqual(zoom_participant_labels(TOOLBAR + list(map(chip, controls))), [])
+        self.assertEqual(zoom_tiles(TOOLBAR + list(map(chip, controls)))[0], [])
         for prefix in ("il", "ail", "al", "all"):
-            self.assertEqual(zoom_participant_labels(TOOLBAR + [chip(prefix + " " + GUEST)]), [GUEST])
+            self.assertEqual(zoom_tiles(TOOLBAR + [chip(prefix + " " + GUEST)])[0], [GUEST])
         for suffix in ("(Guest)", " (Host)", "(Co-host)", " (me)", "(Гость)", " (Организатор)", "(Соорганизатор)", " (я)"):
-            self.assertEqual(zoom_participant_labels(TOOLBAR + [chip(GUEST + suffix)]), [GUEST])
+            self.assertEqual(zoom_tiles(TOOLBAR + [chip(GUEST + suffix)])[0], [GUEST])
 
     def test_archived_panel_and_floating_speaker_are_one_guest(self):
         # MEETONTRACK-296: the same voice occurs with a recorder name, an acoustic slot and a tile name.
@@ -80,18 +80,18 @@ class ZoomParticipantTests(unittest.TestCase):
 
     def test_speaker_view_requires_meeting_evidence(self):
         main = [chip(GUEST), chip("Talking: " + OTHER, .5, .76)]
-        self.assertEqual(zoom_participant_labels(main + TOOLBAR), [GUEST])
-        self.assertEqual(zoom_participant_labels(main + [chip("https://app.zoom.us/wc/123/join", .2, .94)]), [GUEST])
-        self.assertEqual(zoom_participant_labels(main + [chip("app.zoom.us/wc/123", .2, .4)]), [])
-        self.assertEqual(zoom_participant_labels(main + [chip("Mute", .2, .6), chip("Chat", .3, .7)]), [])
+        self.assertEqual(zoom_tiles(main + TOOLBAR)[0], [GUEST])
+        self.assertEqual(zoom_tiles(main + [chip("https://app.zoom.us/wc/123/join", .2, .94)])[0], [GUEST])
+        self.assertEqual(zoom_tiles(main + [chip("app.zoom.us/wc/123", .2, .4)])[0], [])
+        self.assertEqual(zoom_tiles(main + [chip("Mute", .2, .6), chip("Chat", .3, .7)])[0], [])
 
     def test_missing_coordinates_do_not_count_as_toolbar_or_chips(self):
-        self.assertEqual(zoom_participant_labels([chip(GUEST), {"text": "Chat"}, {"text": "Mute"}]), [])
-        self.assertEqual(zoom_participant_labels(TOOLBAR + [{"text": GUEST, "y": .1, "width": .1}]), [])
+        self.assertEqual(zoom_tiles([chip(GUEST), {"text": "Chat"}, {"text": "Mute"}])[0], [])
+        self.assertEqual(zoom_tiles(TOOLBAR + [{"text": GUEST, "y": .1, "width": .1}])[0], [])
 
     def test_shared_slide_is_not_a_gallery(self):
         slide = [chip("Product Plan"), chip("Customer Goals", .5, .11)]
-        self.assertEqual(zoom_participant_labels(TOOLBAR + [chip("View Options", .45, .91)] + slide), [])
+        self.assertEqual(zoom_tiles(TOOLBAR + [chip("View Options", .45, .91)] + slide)[0], [])
 
     def test_capture_preserves_platform_and_labels(self):
         helper = self.root / "helper"
@@ -115,10 +115,10 @@ class ZoomParticipantTests(unittest.TestCase):
 
     def test_snap_across_frames_only_and_require_two_distinct_frames(self):
         short = "Lin Mossval"
-        self.assertEqual(zoom_one_to_one_name([frame(short), frame(GUEST)], []), GUEST)
-        self.assertEqual(zoom_one_to_one_name([frame(short, GUEST), frame(GUEST)], []), "")
-        self.assertEqual(zoom_one_to_one_name([frame(GUEST, GUEST)], []), "")
-        self.assertEqual(zoom_one_to_one_name([frame(OWNER)] * 2, [OWNER]), "")
+        self.assertEqual(_single_account(zoom_label_counts([frame(short), frame(GUEST)], [])), GUEST)
+        self.assertEqual(_single_account(zoom_label_counts([frame(short, GUEST), frame(GUEST)], [])), "")
+        self.assertEqual(_single_account(zoom_label_counts([frame(GUEST, GUEST)], [])), "")
+        self.assertEqual(_single_account(zoom_label_counts([frame(OWNER)] * 2, [OWNER])), "")
 
     def annotate(self, frames, *segments):
         self.frames.items = frames

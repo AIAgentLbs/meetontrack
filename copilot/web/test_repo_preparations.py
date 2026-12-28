@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from ai_providers import Reply, Ticket
 from call_plan import CallPlans, _script
 from memo_writer import MemoWriter
-from repo_preparations import LABEL_PROMPT, MAX_DOCUMENT_BYTES, TALK_TRACK, RepositoryPreparations, _section
+from repo_preparations import LABEL_PROMPT, TALK_TRACK, RepositoryPreparations, _section
 
 
 class PreparationDiscovery(unittest.TestCase):

@@ -60,7 +60,7 @@ import mcp_server
 import markdown_export
 from question_quality import register_question, useful_question
 from journal_links import URL_RE, LINK_CATEGORIES, call_link, collapse_links
-from recording_health import default_guard, read_json
+from recording_health import default_guard
 from meet_participants import meet_active_speaker, meet_one_to_one_name, meet_participant_labels
 from teams_participants import teams_one_to_one_name, teams_participant_labels
 from zoom_participants import (SHARING, ZOOM_OCR_SPEAKERS, is_zoom_meeting, shared_screen_speaker, snapped_labels,
@@ -134,7 +134,6 @@ def routed_event(item):
     return BOUNDARIES.route_event(item)
 WINDOW_FINDER = helper_path("zoom-window-finder")
 FRAME_INSPECTOR = helper_path("zoom-frame-inspector")
-ZOOM_WINDOW_FILE = HOME / ".config/meeting-copilot/zoom-window.json"
 FRAME_TRIGGER_FILE = HOME / ".config/meeting-copilot/capture-frame.trigger"
 RECOGNITION_GUARD = default_guard()
 RECORDING_LOCATIONS = RECOGNITION_GUARD.health.locations

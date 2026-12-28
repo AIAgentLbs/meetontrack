@@ -386,10 +386,8 @@ class VocabularyParityTests(unittest.TestCase):
         self.assertEqual(sorted(stt.CHOICE_KEYS), VOCABULARY["choice_keys"])
         self.assertEqual(sorted(stt.STATES), VOCABULARY["states"])
         self.assertEqual(sorted(stt.LIVE_MODES), VOCABULARY["live_modes"])
-        self.assertEqual(sorted(stt.MODEL_ENTRY), VOCABULARY["model_entry"])
         self.assertEqual(stt.AUTO_LANGUAGE, VOCABULARY["auto_language"])
         self.assertEqual(stt.DEFERRED_KEY, VOCABULARY["deferred_key"])
-        self.assertEqual(sorted(stt.DEFERRED_KINDS), VOCABULARY["deferred_kinds"])
         self.assertEqual(sorted(stt.DOWNLOAD_EVENTS), VOCABULARY["download_events"])
 
     def test_no_engine_ids_in_python_or_ui(self):

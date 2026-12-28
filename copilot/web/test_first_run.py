@@ -5,7 +5,7 @@ from pathlib import Path
 
 from unittest.mock import patch
 
-from ai_providers import AIService, Reply
+from ai_providers import AIService
 from first_run import AIReadiness, ai_failure, pick_codex
 
 

@@ -2252,10 +2252,6 @@ class MeetingArchive:
         return found
 
     @classmethod
-    def pdf_browser(cls) -> Path | None:
-        return next(iter(cls.pdf_browsers()), None)
-
-    @classmethod
     def _print_pdf(cls, html_path: Path, pdf_path: Path) -> None:
         """Print with Chrome, else Edge, else Chromium: a browser that fails hands over to the next (MEETONTRACK-123)."""
         browsers = cls.pdf_browsers()

@@ -507,8 +507,7 @@ input:focus-visible + span {
 
 .quiet-button,
 .suggestions button,
-.view-tabs button,
-.journal-filters button {
+.view-tabs button {
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--surface);
@@ -525,8 +524,7 @@ input:focus-visible + span {
 
 .quiet-button:hover,
 .suggestions button:hover,
-.view-tabs button:hover,
-.journal-filters button:hover {
+.view-tabs button:hover {
   border-color: var(--line-strong);
   color: var(--text);
 }
@@ -1024,22 +1022,19 @@ input:focus-visible + span {
 }
 
 .view-tabs,
-.journal-filters,
 .journal-card-header {
   display: flex;
   align-items: center;
 }
 
-.view-tabs,
-.journal-filters {
+.view-tabs {
   gap: 3px;
   padding: 3px;
   border-radius: 9px;
   background: var(--surface-muted);
 }
 
-.view-tabs button,
-.journal-filters button {
+.view-tabs button {
   min-height: 28px;
   padding: 4px 9px;
   border-color: transparent;
@@ -1048,8 +1043,7 @@ input:focus-visible + span {
   font-size: 12px;
 }
 
-.view-tabs button.active,
-.journal-filters button.active {
+.view-tabs button.active {
   border-color: var(--line);
   background: var(--surface-strong);
   color: var(--text);
@@ -1976,7 +1970,6 @@ textarea::placeholder {
 .context-folders input { display: block; width: 100%; box-sizing: border-box; margin: 8px 0; padding: 10px; }
 .context-folders button { min-height: 44px; }
 .startup-example { padding: 12px 0; }
-.analysis-status:empty { display: none; }
 
 /* Fact check: the fourth Call overview column (rows below reuse the board frame). */
 .fact-notice { margin: 12px 0 0; color: var(--muted); font-size: 12px; line-height: 1.4; }

@@ -116,10 +116,6 @@ def is_zoom_meeting(observations: list[dict]) -> bool:
     return len(controls) >= 2
 
 
-def zoom_participant_labels(observations: list[dict]) -> list[str]:
-    return zoom_tiles(observations)[0]
-
-
 def zoom_tiles(observations: list[dict]) -> tuple[list[str], str]:
     if not is_zoom_meeting(observations):
         return [], ""
@@ -167,10 +163,6 @@ def zoom_label_counts(frames: list[dict], owner_names=()) -> Counter:
     for row in rows:
         counts.update({canonical[name] for name in row if name not in mine and canonical[name] not in mine})
     return counts
-
-
-def zoom_one_to_one_name(frames: list[dict], owner_names: list[str]) -> str:
-    return _single_account(zoom_label_counts(frames, owner_names))
 
 
 def _single_account(counts: Counter) -> str:

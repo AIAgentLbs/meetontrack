@@ -1,5 +1,4 @@
 """MEETONTRACK-135: Telegram through the user's own bot: connect from a pasted token, deliver the report."""
-import json
 import tempfile
 import unittest
 from datetime import datetime

@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
-const { states, open, SEAMS, goStale } = require('./home-fixtures.cjs');
+const { states, open, goStale } = require('./home-fixtures.cjs');
 
 const shots = fs.mkdtempSync(path.join(os.tmpdir(), 'home-ui-'));
 const scriptErrors = page => page.errors.filter(error => /(shell|home)\.js/.test(error));
@@ -621,7 +621,7 @@ const checks = {
     });
     assert.equal(calendarBox, true, 'the Calendar checkbox is on screen in Settings');
   },
-  async calendar_off_with_plans(page, lang) {
+  async calendar_off_with_plans(page) {
     // One calendar block, then the plans without an event under their own heading.
     assert.deepEqual(await page.locator('#home .col > *').evaluateAll(nodes => nodes.map(node => node.className)), ['empty', 'day', 'row']);
     assert.match(await page.locator('#home h2.day').innerText(), /^(Подготовка без события в календаре|Preparation without a calendar event)$/);

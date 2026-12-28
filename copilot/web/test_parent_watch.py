@@ -6,7 +6,6 @@ import tempfile
 import time
 from pathlib import Path
 import signal
-import threading
 import unittest
 from unittest.mock import MagicMock, patch
 

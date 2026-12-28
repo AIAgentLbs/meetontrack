@@ -39,9 +39,9 @@ class BrowserLookupTests(unittest.TestCase):
         chrome, edge = folder / "chrome.exe", folder / "msedge.exe"
         edge.write_bytes(b"")
         with patch.object(MeetingArchive, "_pdf_browser_candidates", return_value=[chrome, edge]):
-            self.assertEqual(MeetingArchive.pdf_browser(), edge)
+            self.assertEqual(MeetingArchive.pdf_browsers(), [edge])
             chrome.write_bytes(b"")
-            self.assertEqual(MeetingArchive.pdf_browser(), chrome)
+            self.assertEqual(MeetingArchive.pdf_browsers(), [chrome, edge])
 
     def test_no_browser_is_a_plain_report_error(self):
         with patch.object(MeetingArchive, "_pdf_browser_candidates", return_value=[]):
@@ -243,8 +243,9 @@ class RealBrowserReportTests(unittest.TestCase):
 
     def test_the_fixture_meeting_gets_a_valid_pdf(self):
         expected = os.environ.get("MEETONTRACK_EXPECT_BROWSER", "")
-        browser = MeetingArchive.pdf_browser()
-        self.assertIsNotNone(browser, "No Chrome or Edge found")
+        browsers = MeetingArchive.pdf_browsers()
+        self.assertTrue(browsers, "No Chrome or Edge found")
+        browser = browsers[0]
         if expected:
             self.assertEqual(browser.stem.lower(), expected.lower(), str(browser))
         case = base.FinalTranscriptAfterNextCallTests("test_dropout_in_the_last_minute_is_explained_not_flagged")
