@@ -21,10 +21,11 @@ Runs your program once per recorded meeting, after the transcript and summary ar
 After a call, MeetOnTrack writes the call's outcome next to the client's hub file in your own
 knowledge base (`copilot/web/knowledge_hub.py`).
 
-- Which hub: only one the call's memo or calendar event names, as a path ending in `.md`
+- Which hub: only one that your own memo file or a calendar event you organize names, as a path ending in `.md`
   (`clients/acme/PROFILE.md`) or a GitLab or GitHub blob link to it. The file must exist inside a
   repository or folder you connected in MeetOnTrack. No named hub, or names in two different client
-  folders: nothing is written. Dated files (`2026-12-10-...md`) are never taken for the hub; when a
+  folders: nothing is written. Other people's invites, and memos the app writes from them, are not read for this.
+  A report on hold is not written until you release it. Dated files (`2026-12-10-...md`) are never taken for the hub; when a
   folder has several candidates, `PROFILE.md` wins.
 - What is written: one file next to the hub, `<YYYY-MM-DD>-call.md` (a second call that day gets a
   short suffix), and one link line under a `## Звонки` heading in the hub. A call written again

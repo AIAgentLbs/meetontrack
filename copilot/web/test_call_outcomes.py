@@ -115,6 +115,33 @@ class CallOutcomeTests(unittest.TestCase):
             self.assertEqual(archive.sync_call_outcomes(self.roots), 1)
         self.assertEqual(json.loads((folder / "report.json").read_text())["kb_status"], "pushed")
 
+    def test_only_the_person_names_the_hub_and_hold_stops_the_write(self):
+        """MEETONTRACK-306: an invite from someone else, or an app memo quoting it, never picks the repository."""
+        archive = MeetingArchive(self.base / "recordings", self.base / "archive", self.base / "reports", self.base / "config")
+        folder = self.base / "reports" / "m-3"
+        folder.mkdir(parents=True)
+        detail = {"meeting_id": "m-3", "title": "Олег", "started_at": datetime.now(timezone.utc).isoformat(),
+                  "journal": [], "transcript": []}
+        theirs = {"description": MEMO, "organizer": {"email": "mallory@example.com", "self": False}}
+        mine = {"description": MEMO, "organizer": {"email": "me@example.com", "self": True}}
+
+        def status(events=(), plan=None):
+            (folder / "report.json").write_text(json.dumps({"mail_status": "sent"}))
+            archive.call_events = lambda d: list(events)
+            archive.memo_plan = lambda d: plan or {}
+            with patch.object(archive, "report_detail", return_value=detail), \
+                    patch.object(archive, "_ready_for_delivery", return_value=True), \
+                    patch("knowledge_hub.write", return_value={"kb_status": "pushed"}):
+                archive.sync_call_outcomes(self.roots)
+            return json.loads((folder / "report.json").read_text()).get("kb_status")
+        self.assertEqual(status([theirs]), "no_hub")
+        self.assertEqual(status([{"description": MEMO}]), "no_hub", "an unknown organizer is not the person")
+        self.assertEqual(status(plan={"id": "app-1", "memo_markdown": MEMO}), "no_hub")
+        self.assertEqual(status([theirs, mine]), "pushed")
+        self.assertEqual(status(plan={"id": "clients-oleg", "memo_markdown": MEMO}), "pushed")
+        archive.after.hold("m-3")
+        self.assertIsNone(status([mine]), "held: nothing is written, and it is looked at again later")
+
     def test_old_call_that_never_delivers_is_settled_once(self):
         """MEETONTRACK-290: it was rebuilt every minute, forever, holding a core with no call at all."""
         archive = MeetingArchive(self.base / "recordings", self.base / "archive", self.base / "reports", self.base / "config")

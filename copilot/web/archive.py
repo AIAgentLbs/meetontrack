@@ -3075,8 +3075,10 @@ class MeetingArchive:
             _atomic_json(path, report)
         return {"twenty_status": "skipped"}
 
-    def _call_context(self, detail: dict) -> tuple[list[dict], str]:
-        """The call's calendar events (and the internal notes beside it) and the text of those and its memo."""
+    def _call_context(self, detail: dict, *, own: bool = False) -> tuple[list[dict], str]:
+        """The call's calendar events (and the internal notes beside it) and the text of those and its memo.
+        own: only what the person wrote: events they organize and their memo files, never an invite's text
+        (a memo the app wrote quotes it)."""
         def read(source, default):
             try:
                 return source(detail) or default
@@ -3084,6 +3086,9 @@ class MeetingArchive:
                 return default
         events = read(self.call_events, [])
         plan = read(self.memo_plan, {})
+        if own:
+            events = [event for event in events if (event.get("organizer") or {}).get("self")]
+            plan = {} if str(plan.get("id") or "").startswith("app-") else plan
         text = "\n".join([*(str(event.get("description") or "") for event in events),
                           *(str(plan.get(key) or "") for key in ("memo_markdown", "intro", "title"))])
         return events, text
@@ -3128,6 +3133,10 @@ class MeetingArchive:
             if not (rematch or outcome):
                 continue
             identity = path.parent.name
+            ready_at = _date(str(meta.get("ready_at") or ""))
+            ready_epoch = ready_at.timestamp() if ready_at else None
+            if not self.after.gate(identity, ready_epoch)["open"]:
+                continue  # held or still being edited: the next pass looks again
             gate = self.report_gate(identity)
             if not gate.acquire(blocking=False):
                 continue
@@ -3141,6 +3150,10 @@ class MeetingArchive:
                     if not (outcome and old):
                         continue
                     rematch = False
+                found = (knowledge_hub.find_hub(self._call_context(detail, own=True)[1], roots)
+                         if outcome and not old else None)
+                if (rematch or found) and self.after.begin_send(identity, ready_epoch) is None:
+                    continue  # Hold came while the report was read
                 changes: dict = {}
                 if rematch:
                     pdf = self.report_path(identity, "meeting-report.pdf")
@@ -3151,8 +3164,6 @@ class MeetingArchive:
                 if outcome and old:
                     changes["kb_status"] = "too_old"  # a call from before this feature: not written back now
                 elif outcome:
-                    _, text = self._call_context(detail)
-                    found = knowledge_hub.find_hub(text, roots)
                     if found:
                         title = re.sub(r"\s+", " ", str(detail.get("title") or ""))[:80]
                         changes.update(knowledge_hub.write(found[0], found[1], identity, started.strftime("%Y-%m-%d"),
@@ -3168,6 +3179,7 @@ class MeetingArchive:
             except Exception as exc:  # one call must not stop the others
                 print(f"call outcome sync failed: {type(exc).__name__}", flush=True)
             finally:
+                self.after.end_send(identity)
                 gate.release()
         return done
 
