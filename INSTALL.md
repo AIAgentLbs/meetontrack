@@ -55,8 +55,8 @@ enabled. Finish the call and close Capture before reinstalling.
 
 ## Optional AI and context
 
-AI answers use an AI tool you already have: Codex, Claude Code or a local
-Ollama. In Getting started, choose the tool, model, effort and speed once;
+AI answers use an AI you already have: Codex, Claude Code, Antigravity, a local
+Ollama, or a provider reached with your own API key. In Getting started, choose the tool, model, effort and speed once;
 every AI task uses that choice. The options are read from the installed tool
 and your plan, and nothing is preselected. Check AI runs a short test for each
 task with that choice. A task the chosen model cannot do is shown unavailable
@@ -64,8 +64,8 @@ with the reason, and the other tasks keep working: screenshots are analysed
 only when the model accepts images. Relevant
 conversation and connected-source excerpts are sent to the chosen AI service. Capture
 and local transcription work independently of the AI account.
-Git repository search works only with Codex or Claude Code; Ollama cannot read
-repositories. Antigravity runs with its own strict settings (no files, no
+Git repository search works only with Codex or Claude Code; Ollama and API-key
+providers cannot read repositories. Antigravity runs with its own strict settings (no files, no
 commands), so it cannot read repositories or screenshots either. The Mac
 recorder can use it for meeting summaries and speaker names; the Windows
 recorder cannot yet.
@@ -104,11 +104,13 @@ preserved backup. See [updates](docs/UPDATES.md).
 
 ## Local files and support
 
-Mac settings: `~/.config/meeting-copilot`. Recordings, reports and the service
-log (`server.log`): `~/.local/share/meeting-copilot`. Python and the web
+Mac settings: `~/.config/meeting-copilot`. Recordings: `~/Recordings`, unless you
+chose another folder. Transcript snapshots, reports and the service log
+(`server.log`): `~/.local/share/meeting-copilot`. Python and the web
 assistant are inside the app. Updating from 0.1.20 or earlier removes the old
 background service and its separate Python/web copies; recordings, archive,
-models and settings are kept. The installer never modifies connected repositories.
+models and settings are kept. The installer never modifies connected repositories. The app writes to one only for
+the [knowledge hub](docs/INTEGRATIONS.md#knowledge-hub-call-outcome-in-your-notes).
 
 Windows application versions: `%LOCALAPPDATA%/MeetingCopilot/versions`.
 User settings and recordings are outside that application version directory.

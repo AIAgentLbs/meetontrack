@@ -1,18 +1,28 @@
 # Privacy
 
-Meeting Copilot is local-first. The UI listens on the loopback interface only.
-Product-usage statistics are not collected or sent. There is no telemetry
-switch, installation tracking identifier, event queue or usage-reporting sender.
-Audio files, repository manifests and generated reports stay on the Mac unless
-the user explicitly configures external delivery. AI features use the AI tool
-(Codex, Claude Code or a local Ollama) and model the user chose once in
+MeetOnTrack keeps your data on your computer unless a feature below sends it out.
+The UI listens on the loopback interface only. Product-usage statistics are not
+collected or sent. There is no telemetry switch, installation tracking
+identifier, event queue or usage-reporting sender. The app contacts GitHub to
+check for a new version; you can turn those checks off.
+
+Local transcription keeps audio on the computer. If you choose a cloud speech
+provider, call audio is sent to it.
+
+AI features use the AI tool or API provider and the model you chose once in
 Getting started; every AI task uses that one choice, and nothing is sent to an
-AI tool before a choice is made. Transcript text, OCR excerpts and
-connected-source excerpts may be sent to the chosen tool for chat and automatic
-analysis, and a screenshot is sent to it for screenshot relevance only when the
-chosen model accepts images. A local Ollama model keeps that data
-on the computer; Codex and Claude Code send it to their cloud service under
-the user's own account.
+AI before a choice is made. Transcript text, meeting titles, participants, OCR
+excerpts and connected-source excerpts may be sent to it for chat and automatic
+analysis, and screenshots only when the chosen model accepts images. A model
+running in Ollama on this computer keeps that data here; other choices send it
+to their cloud service under your own account or API key. A fact check can
+search the web for a statement from the call and open the pages it cites.
+
+Reports leave the computer only through the delivery you turn on: email, Google
+Drive, Telegram, CRM or MeetOnTrack Cloud. See
+[report delivery](docs/DELIVERY.md). Cloud sync is off by default. Once on, it
+uploads the report, title, transcript, screenshots and any kept audio of calls
+that end after you enable it.
 
 For live English translation, macOS detects the transcript language locally.
 Only transcript text detected as neither Russian nor English is sent to the
@@ -33,9 +43,11 @@ is synced by Dropbox, Google Drive, iCloud or Obsidian Sync, those services then
 receive the meeting text under their own terms. MeetOnTrack never deletes these
 files; removing a meeting from MeetOnTrack does not remove its copy.
 
-Repository access is read-only by product design. Meeting Copilot records paths,
-current branches, HEAD revisions and working-tree status; it does not change or
-synchronize repositories.
+Repository search is read-only. MeetOnTrack records paths, current branches,
+HEAD revisions and working-tree status. The one feature that writes to a
+repository is the [knowledge hub](docs/INTEGRATIONS.md#knowledge-hub-call-outcome-in-your-notes):
+when your own memo or calendar event names a client's file, the call outcome is
+written next to it, committed and, unless you turn that off, pushed.
 
 Before sharing logs or bug reports, remove transcripts, screenshots, participant
 details, repository paths and configuration files. Never publish files from
