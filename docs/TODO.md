@@ -39,8 +39,9 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
 - [ ] MEETONTRACK-205 (merged, Ready to deploy, P1): the memo on Home opens in its own dialog; setup warnings take at most a third of the window.
 - [ ] MEETONTRACK-292 (ships no release, in Review, P2): CI reruns itself up to four times when no macOS runner is free; the preferences browser test waits for the language save.
 - [ ] MEETONTRACK-300 (P2): a failed Drive upload leaves no reason in the report or the log; keep the last error per channel.
-- [ ] MEETONTRACK-281 (P1): few screenshots when the slides stay unchanged, partial files left behind.
-- [ ] MEETONTRACK-285 (P1): leftover screenshots on disk; speaker names taken from slide text.
+- [ ] MEETONTRACK-281 (merged, Ready to deploy, P1): partial pictures are cleaned up, a confirmed call window keeps its picture when the AI check runs out of time, dropped pictures are counted by reason. Check on a real Mac call.
+- [ ] MEETONTRACK-285 (merged, Ready to deploy, P1): a picture of another browser tab is dropped before the AI sees it; a speaker needs a participant tile or a name known from this call. Check on a real Mac call.
+- [ ] MEETONTRACK-302 (In Progress, P1): call preparation files are found only with ripgrep, which no installer provides.
 - [ ] MEETONTRACK-286 (P2): false English phrases on the microphone track of a Russian call.
 - [ ] [MEETONTRACK-161](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-161/) (shipped in v0.1.34 on 2026-11-22, in Review): Home screen: today's and tomorrow's calendar meetings, each with 2-3 lines of its memo and sources; honest empty states (calendar not connected, no meetings, memo not ready).
   Design: [call flow redesign](superpowers/specs/2026-11-20-call-flow-redesign-design.md). Accepted at 30/40 or more on the Impeccable critique.
