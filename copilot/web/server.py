@@ -48,7 +48,7 @@ import cloud_sync
 from call_plan import CallPlans, PROTOCOL_LINE, updates, _normal
 from live_translation import LiveTranslation, helper_path
 from teleprompter import Teleprompter
-from frame_relevance import frame_relevance
+from frame_relevance import browser_window, call_window, find_window, frame_relevance, inspect_frame, window_key
 from chat_import import parse_chat_export, normalize_chat_times
 from interface_preferences import interface_preferences, save_preferences, fill_owner_name
 from delivery_retry import DeliveryRetry
@@ -63,10 +63,10 @@ from journal_links import URL_RE, LINK_CATEGORIES, call_link, collapse_links
 from recording_health import default_guard, read_json
 from meet_participants import meet_active_speaker, meet_one_to_one_name, meet_participant_labels
 from teams_participants import teams_one_to_one_name, teams_participant_labels
-from zoom_participants import (ZOOM_OCR_SPEAKERS, is_zoom_meeting, snapped_labels, zoom_name,
-                               zoom_participant_labels, zoom_segments)
+from zoom_participants import (SHARING, ZOOM_OCR_SPEAKERS, is_zoom_meeting, shared_screen_speaker, snapped_labels,
+                               zoom_name, zoom_participant_labels, zoom_segments)
 from first_run import AIReadiness
-from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, SignIns
+from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, SignIns, _file_lock
 import contact_cards
 import memo_check
 from fact_check import FactChecks, extraction_rules, fetch_text, parse_claims, strip_claims, verify as verify_fact, with_speakers
@@ -1542,8 +1542,11 @@ def snap_zoom_speakers(frames: list[dict]) -> list[dict]:
     speakers = {}
     for frame in frames:
         meeting = str(frame.get("meeting_id", ""))
-        labels = {line.strip() for line in str(frame.get("visual_text", "")).splitlines()
-                  if 2 <= len(line.strip()) <= 42}
+        # MEETONTRACK-285: only legacy frames lack tile labels. Never complete a name from a slide.
+        lines = frame.get("participant_labels")
+        if lines is None:
+            lines = str(frame.get("visual_text", "")).splitlines()
+        labels = {line.strip() for line in lines if 2 <= len(line.strip()) <= 42}
         speaker = str(frame.get("speaker") or "").strip()
         if speaker:
             labels.add(speaker)
@@ -1574,23 +1577,29 @@ def image_libraries_problem() -> str:
 class MeetingFrames:
     """Private Zoom-window frames plus conservative visual speaker attribution."""
 
+    _timestamp = "%Y-%m-%dT%H-%M-%S%z"
+    # MEETONTRACK-281: allow for finder, shot, inspection, AI and child shutdown under load.
+    _stale_seconds = 180
+
     def __init__(self, index_path: Path) -> None:
         self.index_path = index_path
         self.lock = threading.Lock()
         self.capture_lock = threading.Lock()
         self.stop = threading.Event()
         self.items: list[dict] = []
-        self.index_mtime_ns = 0
+        self._index_version = (0, 0, 0)
         self.last_attempt_at = ""
         self.last_success_at = ""
         self.last_error = ""
         self.last_discard_reason = ""
+        self.discard_counts: dict[str, Counter] = {}
+        self._recording: Path | None = None
+        self._next_cleanup = 0.0
+        self._referenced: set[Path] = set()
         self._poll_cache = ((), [])
         self._archive_cache: tuple[tuple, list[dict]] = ((), [])
         try:
-            payload = json.loads(index_path.read_text(encoding="utf-8"))
-            if isinstance(payload.get("items"), list):
-                self.items = payload["items"]
+            self._reload()
             changed = False
             for item in self.items:
                 urls = [safe_url(str(url)) for url in item.get("urls", [])]
@@ -1612,23 +1621,33 @@ class MeetingFrames:
                     changed = True
             if changed:
                 self._persist()
-            else:
-                self.index_mtime_ns = index_path.stat().st_mtime_ns
         except (FileNotFoundError, OSError, ValueError, TypeError):
             pass
 
+    @property
+    def index_mtime_ns(self):
+        return self._index_version[-1]
+
+    def _version(self):
+        stat = self.index_path.stat()
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    def _read_index(self) -> list[dict]:
+        payload = json.loads(self.index_path.read_text(encoding="utf-8"))
+        items = payload.get("items") if isinstance(payload, dict) else None
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            raise ValueError(self.index_path.name)
+        return items
+
     def _reload(self) -> None:
         try:
-            mtime = self.index_path.stat().st_mtime_ns
-            if mtime <= self.index_mtime_ns:
+            version = self._version()
+            if version == self._index_version:
                 return
-            payload = json.loads(self.index_path.read_text(encoding="utf-8"))
-            items = payload.get("items", [])
-            if not isinstance(items, list):
-                return
+            items = self._read_index()
             with self.lock:
-                self.items = items
-                self.index_mtime_ns = mtime
+                if version == self._version():
+                    self.items, self._index_version = items, version
         except (FileNotFoundError, OSError, ValueError, TypeError):
             return
 
@@ -1672,13 +1691,14 @@ class MeetingFrames:
             for item in reversed(frames[-120:])
         ]
 
-    def status_snapshot(self) -> dict[str, str]:
+    def status_snapshot(self) -> dict:
         with self.lock:
             return {
                 "last_attempt_at": self.last_attempt_at,
                 "last_success_at": self.last_success_at,
                 "last_error": self.last_error,
                 "last_discard_reason": self.last_discard_reason,
+                "discard_counts": {key: dict(counts) for key, counts in self.discard_counts.items()},
             }
 
     def visual_context(self, meeting_id: str, max_chars: int = 6000) -> str:
@@ -1806,86 +1826,199 @@ class MeetingFrames:
         except Exception:
             return "", ""
 
-    def _persist(self) -> None:
-        payload = json.dumps({"version": 1, "items": self.items}, ensure_ascii=False, indent=2) + "\n"
+    def _people_from_frame(self, path: Path, window: dict, observations: list[dict], transcript=None):
+        if any(ZOOM_CHAT_HEADER_RE.match(row["text"]) or row["text"].casefold() == "meeting chat" for row in observations):
+            observations = [row for row in observations if float(row.get("x", 0)) < .8]
+        is_meet = window_key(window)[2].casefold().startswith("meet -") or any(
+            float(row.get("y", 0)) >= .85 and "meet.google.com" in row["text"].casefold() for row in observations)
+        known = lambda name: shared_screen_speaker(name, transcript.get("remote_attendees") or [],
+                                                   self._poll_frames(transcript.get("meeting_id", ""))) if transcript else ""
+        if any(SHARING.search(row["text"]) or (float(row.get("y", 1)) >= .8 and
+               re.search(r"is presenting$|представляет экран|показывает экран", row["text"], re.I)) for row in observations):
+            name, evidence = ((meet_active_speaker(path, observations), "meet-active-tile") if is_meet
+                              else self._speaker_from_frame(path, observations))
+            name = known(name) if evidence in {"visual-active-speaker", "meet-active-tile"} else ""
+            return (name, evidence, [], "meet" if is_meet else "zoom") if name else ("", "", [], "")
+        labels = teams_participant_labels(observations)
+        if labels:
+            return "", "", labels, "teams"
+        if is_meet:
+            labels = meet_participant_labels(observations)
+            speaker = meet_active_speaker(path, observations) if labels else ""
+            return speaker, "meet-active-tile" if speaker else "", labels, "meet"
+        if is_zoom_meeting(observations):
+            labels = zoom_participant_labels(observations)
+            if labels:
+                name, evidence = self._speaker_from_frame(path, observations)
+                if zoom_name(name) in labels:
+                    return zoom_name(name), evidence, labels, "zoom"
+            return "", "", labels, "zoom"
+        name, evidence = self._speaker_from_frame(path, observations)
+        if evidence == "zoom-floating-speaker":
+            if not (browser_window(window) and window.get("layer", 0) > 0
+                    and window.get("width", 0) <= 900 and window.get("height", 0) <= 700):
+                name = ""
+        else:
+            name = known(name)  # Zoom hides its toolbar while people talk; the tile stays highlighted.
+        return (name, evidence, [], "zoom") if name else ("", "", [], "")
+
+    def _persist(self, item=None) -> None:
         private_dir(self.index_path.parent)
-        temporary = self.index_path.with_suffix(".tmp")
-        temporary.write_text(payload, encoding="utf-8")
-        temporary.chmod(0o600)
-        temporary.replace(self.index_path)
-        self.index_mtime_ns = self.index_path.stat().st_mtime_ns
+        # A standalone capture and the server can both have an older copy of the index.
+        with _file_lock(self.index_path.with_name(self.index_path.name + ".lock")):
+            items = self.items
+            if self.index_path.exists() and self._version() != self._index_version:
+                items = self._read_index()
+            if item is not None:
+                items = [*items, item]
+            _atomic_json(self.index_path, {"version": 1, "items": items})
+            self.items = items
+            try:
+                self._index_version = self._version()
+            except OSError:
+                self._index_version = (0, 0, 0)  # The atomic replace already committed the picture.
+
+    def _cleanup(self, directory: Path) -> None:
+        """A killed process never runs finally. Only reap stale captures in this recording."""
+        folder = directory / "screenshots"
+        cutoff = time.time() - self._stale_seconds
+        try:
+            if directory.is_symlink() or folder.is_symlink() or not folder.is_dir():
+                return
+            # The cache can rule out work on ordinary captures. Deletion still requires a fresh read.
+            index = self._version()
+            cached = self.items if index == self._index_version else []
+            known = {item["path"] for item in cached if isinstance(item.get("path"), str)}
+            candidates = {}
+            for path in folder.glob("*.jpg"):
+                if str(path) in known or path in self._referenced:
+                    continue
+                stamp = path.stem.removeprefix(".")
+                try:
+                    if datetime.strptime(stamp, self._timestamp).strftime(self._timestamp) != stamp:
+                        continue
+                except ValueError:
+                    continue
+                if not path.is_symlink() and path.is_file() and path.stat().st_mtime < cutoff:
+                    candidates[path.name] = path
+            if not candidates:
+                return
+            # Never infer absence from the in-memory cache or an incomplete index.
+            for frame in self._read_index():
+                if not isinstance(frame.get("path"), str) or not frame["path"]:
+                    return
+                candidates.pop(Path(frame["path"]).name, None)
+            if not candidates:
+                return
+            records = [MEMOS_FILE, JOURNAL_FILE, MEETING_CHAT_FILE, *directory.iterdir(), *folder.iterdir(),
+                       *BOUND_MEMOS_DIR.glob("*.json"), *ARCHIVE_ROOT.glob("*/*.json"), *REPORTS_ROOT.glob("*/*")]
+            for record in records:
+                if record.suffix.lower() not in {".json", ".html", ".md", ".txt"} or not record.is_file():
+                    continue
+                content = record.read_bytes().replace(b"%2B", b"+").replace(b"%2b", b"+")
+                for name in list(candidates):
+                    if name.encode() in content:
+                        self._referenced.add(candidates.pop(name))
+                if not candidates:
+                    return
+            if self._version() != index or folder.is_symlink() or directory.is_symlink():
+                return
+            for path in candidates.values():
+                if not path.is_symlink() and path.stat().st_mtime < cutoff:
+                    path.unlink()
+        except (OSError, ValueError):
+            return  # Missing/broken index or unreadable records: leave the pictures alone.
+
+    def finish_recording(self) -> None:
+        if self._recording is not None:
+            self._cleanup(self._recording)
+            self._recording = None
+
+    def _discard(self, meeting_id, reason, captured_at, error=""):
+        with self.lock:
+            counts = self.discard_counts.setdefault(meeting_id, Counter())
+            counts[reason] += 1
+            self.last_discard_reason = reason
+            self.last_error = error
+        print(f"frame discarded · {reason} · {counts[reason]}", flush=True)
+        return {"discarded": True, "reason": reason, "captured_at": captured_at}
 
     def capture(self, transcript: dict) -> dict:
         if not self.capture_lock.acquire(blocking=False):
             raise RuntimeError("Снимок уже выполняется")
         attempted_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        meeting_id = transcript.get("meeting_id", "")
+        stage = "recording"
         path = None
         retained = False
         with self.lock:
             self.last_attempt_at = attempted_at
         try:
+            directory = self._active_recording_dir()
+            if directory and (self._recording != directory or time.monotonic() >= self._next_cleanup):
+                self._recording = directory
+                self._cleanup(directory)
+                self._next_cleanup = time.monotonic() + self._stale_seconds
             ticket = AI.resolve("frame_relevance")
             if ticket.state != "ready":
                 raise AIChoiceError(ticket.state, ticket.reason)
-            directory = self._active_recording_dir()
             if directory is None:
                 raise RuntimeError("Нет активной локальной записи")
+            stage = "window-finder"
             if not WINDOW_FINDER.is_file() or not FRAME_INSPECTOR.is_file():
                 raise RuntimeError("Компонент снимков не установлен")
-            finder = subprocess.run(
-                [str(WINDOW_FINDER)], text=True, capture_output=True, timeout=5, check=False
-            )
-            if finder.returncode == 0:
-                window = json.loads(finder.stdout)
-            else:
+            window = find_window(WINDOW_FINDER)
+            if not window:
                 # A cached CGWindow id is not stable: macOS can reuse it for an
                 # unrelated window after Zoom/Chrome closes. Capturing such an
                 # id both leaks the wrong screen and used to be misreported as
                 # a Screen Recording permission failure.
                 raise RuntimeError("Видимое окно Zoom/Meet не найдено")
+            stage = "screencapture"
             frame_id = str(uuid.uuid4())
-            captured_at = datetime.now().astimezone().isoformat(timespec="seconds")
+            now = datetime.now().astimezone()
+            captured_at = now.isoformat(timespec="seconds")
             frames_dir = directory / "screenshots"
+            if directory.is_symlink() or frames_dir.is_symlink():
+                return self._discard(meeting_id, "unsafe-folder", captured_at)
             private_dir(frames_dir)
-            filename = datetime.now().astimezone().strftime("%Y-%m-%dT%H-%M-%S%z") + ".jpg"
-            path = frames_dir / filename
+            filename = now.strftime(self._timestamp) + ".jpg"
+            final = frames_dir / filename
+            partial = frames_dir / ("." + filename)
+            try:
+                partial.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                return self._discard(meeting_id, "filename-in-use", captured_at)
+            path = partial
             shot = subprocess.run(
                 ["/usr/sbin/screencapture", "-x", "-t", "jpg", "-l", str(window["id"]), str(path)],
                 text=True, capture_output=True, timeout=12, check=False,
             )
             if shot.returncode != 0 or not path.is_file() or path.stat().st_size < 10000:
-                path.unlink(missing_ok=True)
                 raise RuntimeError(
                     "Не удалось снять окно Zoom/Meet; проверь Screen Recording для Python"
                 )
             path.chmod(0o600)
-            inspected = subprocess.run(
-                [str(FRAME_INSPECTOR), str(path)], text=True, capture_output=True,
-                timeout=20, check=False,
-            )
-            observations = json.loads(inspected.stdout) if inspected.returncode == 0 else []
-            speaker, confidence = self._speaker_from_frame(path, observations)
+            if browser_window(window):
+                stage = "window-finder"
+                if window_key(find_window(WINDOW_FINDER)) != window_key(window):
+                    return self._discard(meeting_id, "window-changed", captured_at)
+            stage = "inspector"
+            observations = inspect_frame(FRAME_INSPECTOR, path, window)
+            if observations is None:
+                return self._discard(meeting_id, "inspector-failed", captured_at)
+            confirmed = call_window(window, transcript, observations)
+            if confirmed is False:
+                return self._discard(meeting_id, "other-tab", captured_at)
             image_problem = image_libraries_problem()
             visual_lines = sanitised_visual_lines(observations)
             visual_text = "\n".join(visual_lines)
-            is_meet = "meet.google.com" in visual_text.casefold() or str(window.get("title", "")).casefold().startswith("meet -")
-            participant_labels = teams_participant_labels(observations)
-            platform = "teams" if participant_labels else ""
-            if not platform and is_meet:
-                platform = "meet"
-                participant_labels = meet_participant_labels(observations)
-            elif not platform and is_zoom_meeting(observations):
-                platform = "zoom"
-                participant_labels = zoom_participant_labels(observations)
-            if participant_labels and platform == "meet":
-                meet_speaker = meet_active_speaker(path, observations)
-                if meet_speaker:
-                    speaker, confidence = meet_speaker, "meet-active-tile"
+            speaker, confidence, participant_labels, platform = self._people_from_frame(path, window, observations, transcript)
             chat_messages = parse_zoom_chat(observations, captured_at)
             observed_urls = extract_observed_urls(observations)
             item = {
                 "id": frame_id,
-                "meeting_id": transcript.get("meeting_id", ""),
+                "meeting_id": meeting_id,
                 "meeting": transcript.get("meeting", ""),
                 "captured_at": captured_at,
                 "speaker": speaker,
@@ -1893,7 +2026,7 @@ class MeetingFrames:
                 "participant_labels": participant_labels,
                 "participant_platform": platform,
                 "window_title": str(window.get("title", "Zoom")),
-                "path": str(path),
+                "path": str(final),
                 "visual_text": visual_text,
                 "urls": observed_urls,
                 "services": [
@@ -1905,32 +2038,38 @@ class MeetingFrames:
             }
             # Chat is valuable even if the surrounding screenshot is rejected.
             MEETING_CHAT.add_many(chat_messages, item["meeting_id"], item["meeting"], frame_id)
+            stage = "relevance"
             with self.lock:
                 previous = next((frame for frame in reversed(self.items)
                                  if frame.get("meeting_id") == item["meeting_id"]), None)
             keep, reason = frame_relevance(path, item, transcript, previous,
                                            lambda prompt: AI.run("frame_relevance", prompt, ticket=ticket, image=path, timeout=45).text)
-            if not keep:
-                with self.lock:
-                    self.last_discard_reason = reason
-                    self.last_error = image_problem
-                return {"discarded": True, "reason": reason, "captured_at": captured_at}
+            if keep is False or (keep is None and not confirmed):
+                return self._discard(meeting_id, reason, captured_at, image_problem)
+            if keep is None:
+                item["unchecked"] = True
             item["relevance"] = reason
+            stage = "index"
+            if final.exists() or final.is_symlink():
+                return self._discard(meeting_id, "filename-in-use", captured_at)
+            path = path.rename(final)
             with self.lock:
-                self.items.append(item)
+                self._persist(item)
+                retained = True
                 self.last_success_at = captured_at
                 self.last_error = image_problem
-                self._persist()
-                retained = True
             return item
         except Exception as exc:
-            with self.lock:
-                self.last_error = str(exc)
+            kind = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "failed"
+            reason = "ai-choice" if isinstance(exc, AIChoiceError) else f"{stage}-{kind}"
+            self._discard(meeting_id, reason, attempted_at, str(exc))
             raise
         finally:
-            if path is not None and not retained:
-                path.unlink(missing_ok=True)
-            self.capture_lock.release()
+            try:
+                if path is not None and not retained:
+                    path.unlink(missing_ok=True)
+            finally:
+                self.capture_lock.release()
 
     def annotate(self, transcript: dict) -> dict:
         # Annotation must not mutate the raw, unchanged export held by TranscriptState.
@@ -2218,6 +2357,8 @@ class MeetingFrames:
                     self.capture(transcript)
                 except Exception:
                     pass
+            else:
+                self.finish_recording()
             self.stop.wait(15)
 
 

@@ -1,8 +1,98 @@
 """Screen relevance gate; rejected images never enter the frame index."""
 import json
+import re
 import subprocess
 
 from ai_providers import AIChoiceError
+from journal_links import URL_RE, _parts, call_link
+from meeting_titles import default_app
+
+
+def find_window(finder):
+    result = subprocess.run([str(finder)], text=True, capture_output=True, timeout=5, check=False)
+    return json.loads(result.stdout) if result.returncode == 0 else {}
+
+
+def browser_window(window):
+    return bool(re.search(r"\b(?:chrome|chromium|safari|firefox|edge|brave|opera|vivaldi|arc|browser)\b",
+                          window.get("owner", ""), re.I))
+
+
+def window_key(window):
+    title = window.get("title", "").replace("🔊", "").strip()
+    return window.get("id"), window.get("owner", ""), re.sub(r"^\(\d+\)\s*", "", title)
+
+
+def inspect_frame(inspector, path, window):
+    """Without OCR only a native call can safely continue to the relevance check."""
+    native = not browser_window(window) and call_window(window, {}) is True
+    try:
+        result = subprocess.run([str(inspector), str(path)], text=True, capture_output=True, timeout=20, check=False)
+        if not result.returncode:
+            rows = json.loads(result.stdout)
+            if isinstance(rows, list) and all(isinstance(row, dict) and isinstance(row.get("text"), str) for row in rows):
+                return rows
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        if not native:
+            raise
+    return [] if native else None
+
+
+def _room(host, path):
+    if host == "meet.google.com":
+        code = re.fullmatch(r"/([a-z]{3}-[a-z]{4}-[a-z]{3})", path)
+        return "Google Meet", code[1] if code else ""
+    if re.search(r"(?:^|\.)zoom\.(?:us|com)$", host):
+        number = re.match(r"/(?:wc/(?:join/)?|[jw]/)(\d+)(?:/|$)", path)
+        return "Zoom", number[1] if number else ""
+    if host in {"teams.microsoft.com", "teams.live.com"}:
+        return "Microsoft Teams", ""
+    return host, ""
+
+
+def call_window(window, transcript, observations=()):
+    """Only a visible non-call address proves another tab. Conflicting call evidence needs AI:
+    a presenter who shares a browser puts a second address bar on the screen."""
+    _, owner, title = window_key(window)
+    title = re.sub(r"\s+[-–—]\s+(?:google chrome|microsoft edge|mozilla firefox|brave)$", "", title.casefold())
+    browser = browser_window(window)
+    app = default_app(title)
+    calls = set()
+    if browser and app == "Google Meet" and title != "google meet":
+        calls.add((app, re.split(r"[-–—]", title, maxsplit=1)[1].strip()))
+    elif (browser or owner.casefold() in {"zoom", "zoom.us", "zoom workplace"}) and (
+            (app == "Zoom" and title not in {"zoom", "zoom.us"}) or title == "zoom web client"):
+        calls.add(("Zoom", ""))
+    elif owner.casefold().startswith("microsoft teams") and re.fullmatch(r"meeting(?: with .+)? \| microsoft teams", title):
+        calls.add(("Microsoft Teams", ""))
+
+    confirmed = bool(calls)
+    other = False
+    if browser:
+        for row in observations:
+            address = str(row.get("text") or "").strip().casefold()
+            if float(row.get("y", 0)) < .85 or not URL_RE.fullmatch(address):
+                continue
+            parts = _parts(address)
+            if not parts:
+                continue
+            if not call_link(*parts):
+                other = True
+                continue
+            app, room = _room(*parts)
+            calls.add((app, room))
+            confirmed = confirmed or bool(room)
+
+    if other:
+        return None if calls else False
+    if not confirmed:
+        return None
+    calendar = _parts(str(transcript.get("meeting_link") or "").casefold())
+    if calendar and call_link(*calendar):
+        calls.add(_room(*calendar))
+    if len({app for app, _ in calls}) > 1 or len({room for _, room in calls if room}) > 1:
+        return None
+    return True
 
 
 def frame_relevance(path, item, transcript, previous, run):
@@ -32,11 +122,15 @@ def frame_relevance(path, item, transcript, previous, run):
         answer = run(prompt).strip()
         decision = json.loads(answer[answer.find("{"):answer.rfind("}") + 1])
         if type(decision.get("keep")) is not bool:
-            return False, "invalid-relevance-result"
-        return decision["keep"], str(decision.get("reason", ""))[:160]
+            return None, "invalid-relevance-result"
+        if not decision["keep"]:
+            return False, "model-discard"  # Free-form model text may quote a private tab.
+        return True, str(decision.get("reason", ""))[:160]
     except AIChoiceError:
         raise  # no usable AI choice is not a verdict on the screenshot
     except RuntimeError:
-        return False, "relevance-check-failed"
-    except (subprocess.TimeoutExpired, OSError, ValueError, IndexError, TypeError, AttributeError):
-        return False, "relevance-check-unavailable"
+        return None, "relevance-check-failed"
+    except (subprocess.TimeoutExpired, TimeoutError):
+        return None, "relevance-timeout"
+    except (OSError, ValueError, IndexError, TypeError, AttributeError):
+        return None, "relevance-check-unavailable"

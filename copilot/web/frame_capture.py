@@ -31,6 +31,7 @@ def main() -> None:
     # again.
     while running:
         if MeetingFrames._active_recording_dir() is None:
+            frames.finish_recording()
             next_capture = 0.0
             time.sleep(1)
             continue
@@ -43,14 +44,11 @@ def main() -> None:
             transcript.refresh()
             try:
                 item = frames.capture(transcript.snapshot())
-                if item.get("discarded"):
-                    print(f"frame discarded · {item['reason']}", flush=True)
-                    next_capture = time.monotonic() + 15
-                    continue
-                speaker = item.get("speaker") or "speaker unknown"
-                print(f"frame {item['captured_at']} · {speaker}", flush=True)
-            except Exception as exc:
-                print(f"frame skipped · {exc}", flush=True)
+                if not item.get("discarded"):
+                    speaker = item.get("speaker") or "speaker unknown"
+                    print(f"frame {item['captured_at']} · {speaker}", flush=True)
+            except Exception:
+                pass  # MeetingFrames logs the stage without window text.
             next_capture = time.monotonic() + 15
         time.sleep(1)
 

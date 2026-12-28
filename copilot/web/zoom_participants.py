@@ -5,6 +5,8 @@ from collections import Counter
 from difflib import SequenceMatcher
 from functools import lru_cache
 
+from twenty_crm import same_person_name
+
 
 ZOOM_CONTROL_LABELS = {
     "unmute", "mute", "video", "start video", "stop video", "participants", "chat",
@@ -65,6 +67,23 @@ def snap_zoom_label(label: str, rows: tuple[frozenset[str], ...]) -> str:
     together = set().union(*(row for row in rows if label in row))
     matches = {other for other in set().union(*rows) - together if _label_fragment_of(label, other)}
     return matches.pop() if len(matches) == 1 else ""
+
+
+def shared_screen_speaker(label, attendees, frames):
+    """A highlighted strip can overlap slide text. Require independent evidence from this call."""
+    label = zoom_name(label)
+    if not label:
+        return ""
+    known = set(attendees)
+    for frame in frames:
+        known.update(frame.get("participant_labels") or [])
+    known = {zoom_name(person) for person in known if isinstance(person, str)} - {""}
+    if label in known:
+        return label
+    matches = {person for person in known if same_person_name(label, person)}
+    if matches:
+        return matches.pop() if len(matches) == 1 else ""
+    return snap_zoom_label(label, (frozenset(known),))
 
 
 @lru_cache(maxsize=512)
