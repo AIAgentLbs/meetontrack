@@ -143,6 +143,10 @@ public sealed class CliArgumentsTests
         var arguments = CliArguments.Codex("gpt-5", "out.txt", ["github", "files"]);
         Assert.Equal(
             ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral",
+             "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "multi_agent",
+             "--disable", "apps", "--disable", "enable_mcp_apps", "--disable", "skill_search",
+             "--disable", "skill_mcp_dependency_install", "--disable", "tool_suggest",
+             "-c", "web_search=\"disabled\"", "-c", "project_doc_max_bytes=0", "-c", "skills.include_instructions=false",
              "-c", "mcp_servers.github.enabled=false", "-c", "mcp_servers.files.enabled=false",
              "--model", "gpt-5", "--output-last-message", "out.txt", "-"],
             arguments);
@@ -152,6 +156,7 @@ public sealed class CliArgumentsTests
     public void Codex_skips_the_config_when_servers_cannot_be_named()
     {
         Assert.Contains("--ignore-user-config", CliArguments.Codex("gpt-5", "o", null));
+        Assert.Contains("apps", CliArguments.Codex("gpt-5", "o", null));
         Assert.Contains("--ignore-user-config", CliArguments.Codex("gpt-5", "o", ["has.dot"]));
     }
 

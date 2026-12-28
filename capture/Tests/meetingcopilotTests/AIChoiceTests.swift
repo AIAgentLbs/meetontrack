@@ -234,7 +234,7 @@ struct AIChoiceTests {
                 + workdir + #""="read",""# + root + #""="read"}"#,
             "exec", "--ignore-user-config", "--skip-git-repo-check", "--ephemeral",
             "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "multi_agent",
-            "--disable", "enable_mcp_apps", "--disable", "skill_search",
+            "--disable", "apps", "--disable", "enable_mcp_apps", "--disable", "skill_search",
             "--disable", "skill_mcp_dependency_install", "--disable", "tool_suggest",
             "-c", #"web_search="disabled""#, "-c", "project_doc_max_bytes=0",
             "-c", "skills.include_instructions=false",

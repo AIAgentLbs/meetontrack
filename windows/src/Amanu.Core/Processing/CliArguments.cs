@@ -49,7 +49,14 @@ public static partial class CliArguments
     /// </param>
     public static IReadOnlyList<string> Codex(string? model, string outputFile, IReadOnlyList<string>? mcpServers)
     {
-        var arguments = new List<string> { "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral" };
+        var arguments = new List<string>
+        {
+            "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral",
+            "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "multi_agent",
+            "--disable", "apps", "--disable", "enable_mcp_apps", "--disable", "skill_search",
+            "--disable", "skill_mcp_dependency_install", "--disable", "tool_suggest",
+            "-c", "web_search=\"disabled\"", "-c", "project_doc_max_bytes=0", "-c", "skills.include_instructions=false",
+        };
         if (mcpServers is not null && mcpServers.All(IsBareTomlKey))
         {
             foreach (var server in mcpServers) arguments.AddRange(["-c", $"mcp_servers.{server}.enabled=false"]);

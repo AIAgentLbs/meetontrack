@@ -32,6 +32,7 @@ FAKE_CODEX = r'''
 import json, sys
 if sys.argv[1:] == ["--version"]:
     print("codex-cli 9.9.9"); sys.exit(0)
+assert ("--disable", "apps") in zip(sys.argv, sys.argv[1:])
 pages = {None: ([{"id": "fixture-a", "displayName": "Fixture A", "hidden": False, "inputModalities": ["text", "image"],
                   "supportedReasoningEfforts": [{"reasoningEffort": "e1"}, {"reasoningEffort": "e2"}],
                   "defaultReasoningEffort": "e1", "serviceTiers": [{"id": "tier-x", "name": "Quick"}]},
@@ -224,17 +225,19 @@ class CodexCallTests(unittest.TestCase):
         self.assertIn('default_permissions="meetontrack"', args)
         self.assertLess(args.index('default_permissions="meetontrack"'), args.index("exec"))
 
-    def test_isolation_on_first_and_resumed_turns_without_roots(self):
+    def test_isolation_on_first_and_resumed_turns_with_and_without_roots(self):
         choice = {"provider": "codex", "model": "fixture-a", "effort": "e1", "speed": "standard"}
-        for options in ({"keep_session": True}, {"resume": "t0", "keep_session": True}):
-            _, args = codex_call(choice, **options)
-            tail = args[args.index("exec"):]
-            for flag in ai_providers.CODEX_ISOLATION:
-                self.assertIn(flag, tail, options)
-            self.assertIn('web_search="disabled"', tail)
-            self.assertIn("project_doc_max_bytes=0", tail)
-        _, args = codex_call(choice, roots=["/repos/one"], resume="t0")
-        self.assertNotIn("shell_tool", args)  # reading repositories needs its tools, inside the profile
+        common = ["multi_agent", "apps", "enable_mcp_apps", "skill_search", "skill_mcp_dependency_install", "tool_suggest"]
+        for roots in ([], ["/repos/one"]):
+            for resume in ("", "t0"):
+                with self.subTest(roots=roots, resume=resume):
+                    _, args = codex_call(choice, keep_session=True, roots=roots, resume=resume)
+                    tail = args[args.index("exec"):]
+                    disabled = [name for flag, name in zip(tail, tail[1:]) if flag == "--disable"]
+                    self.assertEqual(disabled, ([] if roots else ["shell_tool", "unified_exec"]) + common)
+                    self.assertIn('web_search="disabled"', tail)
+                    self.assertIn("project_doc_max_bytes=0", tail)
+                    self.assertIn("skills.include_instructions=false", tail)
 
 
 class ClaudeTests(unittest.TestCase):
@@ -1348,7 +1351,9 @@ class LiveSessionTests(unittest.TestCase):
             lines = [json.loads(line) for line in (Path(tmp) / "codex.py.log").read_text().splitlines()]
             starts = [line for line in lines if isinstance(line, list)]
             self.assertEqual(len(starts), 2)  # one to read the config, the live one with its MCP servers off
-            self.assertIn("shell_tool", starts[1])
+            for args in starts:
+                self.assertIn(("--disable", "apps"), zip(args, args[1:]))
+                self.assertIn("shell_tool", args)
             self.assertEqual(starts[1][-1], "app-server")
             self.assertIn("mcp_servers.crm-tool.enabled=false", starts[1])
             sent = [line for line in lines if isinstance(line, dict)]

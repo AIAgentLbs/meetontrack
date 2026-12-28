@@ -57,12 +57,12 @@ LEGACY_BACKENDS = {"claude-cli": "claude", "codex-cli": "codex", "ollama": "olla
 Reply = namedtuple("Reply", "text model session")
 Ticket = namedtuple("Ticket", "purpose state reason choice key executable")
 Result = namedtuple("Result", "returncode stdout stderr")
-# Codex features that can act outside the prompt; off unless a call reads repositories.
-CODEX_ISOLATION = ["--disable", "shell_tool", "--disable", "unified_exec", "--disable", "multi_agent",
-                   "--disable", "enable_mcp_apps", "--disable", "skill_search",
-                   "--disable", "skill_mcp_dependency_install", "--disable", "tool_suggest",
-                   "-c", 'web_search="disabled"', "-c", "project_doc_max_bytes=0",
-                   "-c", "skills.include_instructions=false"]
+# MEETONTRACK-307: only repository reads need the shell. Codex rejects unknown --disable names.
+CODEX_REPO_ISOLATION = ["--disable", "multi_agent", "--disable", "apps", "--disable", "enable_mcp_apps",
+                        "--disable", "skill_search", "--disable", "skill_mcp_dependency_install",
+                        "--disable", "tool_suggest", "-c", 'web_search="disabled"',
+                        "-c", "project_doc_max_bytes=0", "-c", "skills.include_instructions=false"]
+CODEX_ISOLATION = ["--disable", "shell_tool", "--disable", "unified_exec"] + CODEX_REPO_ISOLATION
 
 
 class AIChoiceError(RuntimeError):
@@ -371,7 +371,7 @@ class CodexAdapter:
 
     def discover(self, env=None):
         def body(binary):
-            session = _Lines([binary, "app-server"], env=env)
+            session = _Lines([binary, *CODEX_ISOLATION, "app-server"], env=env)
             try:
                 ids = itertools.count(1)
 
@@ -449,9 +449,9 @@ class CodexAdapter:
         argv += self._windows_sandbox(env)
         argv += ["exec", "resume"] if resume else ["exec"]
         argv += ["--ignore-user-config", "--skip-git-repo-check"]
-        isolation = [part.replace('"disabled"', '"live"') if web and part.startswith("web_search=") else part
-                     for part in CODEX_ISOLATION]  # web search only for a call that asks for it
-        argv += [] if roots else isolation  # every turn, first or resumed
+        isolation = CODEX_REPO_ISOLATION if roots else CODEX_ISOLATION
+        argv += [part.replace('"disabled"', '"live"') if web and part.startswith("web_search=") else part
+                 for part in isolation]
         if resume:
             argv += ["--json", resume, "-"]
         else:
