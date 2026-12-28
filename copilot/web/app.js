@@ -1726,13 +1726,20 @@ function renderDeliveryHealth(health = {}) {
     explanation.append(textNode("summary", "", t("delivery.explain")));
     for (const issue of channel.issues || []) {
       // Undelivered reports already have their own "send again" row above.
-      if (reasons.has(issue.reason) || ["retry_expired", "outcome_unknown", "report_missing"].includes(issue.reason)) continue;
-      reasons.add(issue.reason);
+      const choice = issue.reason === "needs_choice";
+      const key = choice ? `${issue.reason}:${issue.meeting_id}` : issue.reason;
+      if (reasons.has(key) || ["retry_expired", "outcome_unknown", "report_missing"].includes(issue.reason)) continue;
+      reasons.add(key);
       const reason = textNode("p", "delivery-reason", t(`delivery.reason.${issue.reason}`));
       const auth = issue.reason === "auth_required";
       const open = textNode("button", "quiet-button delivery-issue-link", t(auth ? "delivery.open_settings" : "delivery.open_report"));
+      if (choice) open.append(` · ${deliveryShortName(issue)}`);
       open.type = "button";
-      open.addEventListener("click", () => auth ? openDeliverySettings() : void loadArchiveMeeting(issue.meeting_id));
+      open.addEventListener("click", () => {
+        if (auth) openDeliverySettings();
+        else if (choice) void openMeetingReport(issue.meeting_id);
+        else void loadArchiveMeeting(issue.meeting_id);
+      });
       reason.append(open);
       explanation.append(reason);
     }
@@ -4627,6 +4634,10 @@ async function openFromLink(search = location.search) {
   if (!meetingId) return;
   if (location.search) history.replaceState(null, "", location.pathname);  // A reload must not open it again.
   if (params.get("reason") === "auth_required") return openDeliverySettings();
+  return openMeetingReport(meetingId);
+}
+
+async function openMeetingReport(meetingId) {
   // The report comes forward; closing only hides Settings, its unsaved fields stay as they are.
   if (!document.querySelector("#settings-panel").hidden) document.querySelector("#settings-close").click();
   selectedArchiveMeeting = meetingId;

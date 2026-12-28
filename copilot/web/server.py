@@ -1375,7 +1375,11 @@ class TranscriptState:
             }
 
     def snapshots(self) -> list[dict]:
-        return BOUNDARIES.project(self.physical_snapshot())
+        physical = self.physical_snapshot()
+        if physical["status"] == "finished" and ARCHIVE.silence_handled(physical["meeting_id"]):
+            # The last live export otherwise keeps After promising a report, even when Trash failed.
+            physical = TranscriptState().physical_snapshot()
+        return BOUNDARIES.project(physical)
 
     def snapshot(self) -> dict:
         return self.snapshots()[-1]

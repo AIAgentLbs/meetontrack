@@ -45,6 +45,7 @@ struct RetranscriptionTests {
     func failedTrackPreservesAudio() async throws {
         let dir = try Self.rawSession()
         defer { try? FileManager.default.removeItem(at: dir) }
+        SessionState.update(dir, with: ["meeting_id": "fixture"])
         await #expect(throws: (any Error).self) {
             try await TranscriptionCoordinator(engine: FailingTrackEngine(), onStop: { nil }).transcribeNow(dir)
         }
@@ -52,7 +53,7 @@ struct RetranscriptionTests {
         #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent("system.caf").path))
     }
 
-    @Test("An empty result preserves audio for a manual retry")
+    @Test("An empty result from an older recording preserves audio for a manual retry")
     func emptyResultPreservesAudio() async throws {
         let dir = try Self.rawSession()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -63,6 +64,26 @@ struct RetranscriptionTests {
         let files = try FileManager.default.contentsOfDirectory(atPath: dir.path)
         #expect(files.contains { $0.hasSuffix(".caf") || $0 == "audio.m4a" })
     }
+
+    @Test("Two successful empty passes mark only this new recording and preserve both tracks",
+          .enabled(if: LocalVQEAssets.areAvailable, "LocalVQE library or model missing. Build LocalVQE to run this test."))
+    func emptyTracksAwaitArchiveDecision() async throws {
+        let dir = try Self.rawSession()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        SessionState.update(dir, with: ["meeting_id": "fixture"])
+        try await TranscriptionCoordinator(engine: FailingTrackEngine(empty: true), onStop: { nil }).transcribeNow(dir)
+        let result = try #require(PostProcessor.readTranscript(dir))
+        #expect(result.empty_tracks_for == "fixture")
+        #expect(result.segments.isEmpty)
+        let item = try #require(SessionInventory.item(for: dir, policy: Self.bothSteps))
+        #expect(item.speakers == .off)
+        #expect(item.summary == .off)
+        #expect(SessionState.value(dir, SessionState.Key.transcriptionFailed) == nil)
+        for name in ["mic.caf", "system.caf"] {
+            #expect(try AVAudioFile(forReading: dir.appendingPathComponent(name)).length > 0)
+        }
+    }
+
     /// An engine that recognizes nothing and remembers what it was given. What
     /// it was given is the point: one mono file per speaker means the channels
     /// were pulled out of the archive rather than the stereo file being read

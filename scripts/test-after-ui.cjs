@@ -725,6 +725,11 @@ async function needsChoice(browser) {
   page.api.fixture.after.send.channels[2].status = 'needs_choice';
   await page.waitForFunction(() => document.querySelector('#after-send ul.chan')?.innerText.includes('CRM: choose the record'),
     null, { timeout: 5000 });
+  await page.route('**/api/archive/report-m1', route => route.fulfill({ json: { ok: true, meeting: {
+    meeting_id: 'report-m1', title: 'Pilot', started_at: new Date().toISOString(), report: { html: true, twenty_status: 'needs_choice' },
+  } } }));
+  await page.locator('#after-send ul.chan button').click();
+  await page.locator('#archive-detail .twenty-controls input:focus').waitFor({ timeout: 5000 });
   await page.context().close();
 }
 

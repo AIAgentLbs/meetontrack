@@ -350,12 +350,18 @@ function afterLane(lane) {
 function afterSendBlock(after, send) {
   const nodes = [textNode("p", "after-headline", send.headline)];
   // The channel lines of the state, or, in any other state, the CRM line that waits for a record (Task 4 carry).
-  const lines = send.channels.length ? send.channels : (after?.send?.channels || []).filter(row => row.status === "needs_choice")
-    .map(row => t("after.ch.needs_choice", { channel: t(`after.channel.${row.channel}`) }));
-  if (lines.length) {
+  const channels = after?.send?.channels || [];
+  const rows = send.channels.length ? channels : channels.filter(row => row.status === "needs_choice");
+  if (rows.length) {
     const list = document.createElement("ul");
     list.className = "chan";
-    list.append(...lines.map(line => textNode("li", "", line)));
+    rows.forEach((row, index) => {
+      const choice = row.status === "needs_choice";
+      const item = textNode("li", "", choice ? "" : send.channels[index]);
+      if (choice) item.append(afterButton(t("after.ch.needs_choice", { channel: t(`after.channel.${row.channel}`) }),
+        "ql", "choice", () => void openMeetingReport(after.meeting_id)));
+      list.append(item);
+    });
     nodes.push(list);
   }
   nodes.push(...send.rules.map(rule => textNode("p", "after-rule", rule)));

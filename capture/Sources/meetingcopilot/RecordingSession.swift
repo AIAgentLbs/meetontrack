@@ -293,7 +293,7 @@ final class RecordingSession {
     nonisolated static let headerOnlyBytes: Int64 = 4096
 
     /// Stop both tracks, write meta.json, and drop the in-progress manifest.
-    func stop(reason: String = "manual") {
+    func stop(reason: String = "manual", meetingID: String? = nil) {
         stallWatchdog?.invalidate()
         stallWatchdog = nil
         watchdog?.invalidate()
@@ -334,6 +334,8 @@ final class RecordingSession {
                 return "all"
             }(),
         ]
+        // Only a new, clean stop can bind the recording to its archive entry (MEETONTRACK-202).
+        if let meetingID { meta["meeting_id"] = meetingID }
         if let title { meta["title"] = title }
         meta.merge(context.metaFields) { current, _ in current }
         if pausedFor > 0 { meta["paused_seconds"] = Int(pausedFor) }

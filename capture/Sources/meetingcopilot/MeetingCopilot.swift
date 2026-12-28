@@ -1009,7 +1009,7 @@ final class AppController {
         }
         guard let session else { return }
         session.installLiveAudioSinks(mic: nil, system: nil)
-        session.stop(reason: reason)
+        session.stop(reason: reason, meetingID: liveSessionID)
         let duration = Date().timeIntervalSince(session.startedAt)
         FileHandle.standardError.write(Data(
             "○ stopped (\(reason)) · \(Self.format(duration)) · \(session.dir.path)\n".utf8

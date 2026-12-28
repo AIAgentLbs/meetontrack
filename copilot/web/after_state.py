@@ -169,6 +169,10 @@ class AfterState:
         with self.lock:
             self._blocked[identity] = ready_at
 
+    def cancel(self, identity: str) -> None:
+        with self.lock:
+            self._blocked.pop(identity, None)
+
     def due(self) -> set[str]:
         with self.lock:
             waiting = dict(self._blocked)

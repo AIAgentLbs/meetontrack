@@ -94,6 +94,7 @@ enum PostProcessor {
             appendSessionLog("post-processing skipped — can't read transcript.json", to: dir)
             return Work()
         }
+        guard !transcript.segments.isEmpty else { return Work() }
 
         let meta = SessionState.read(dir) ?? [:]
         let calendar = meta["calendar"] as? [String: Any]

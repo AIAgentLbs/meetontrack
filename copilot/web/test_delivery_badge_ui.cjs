@@ -29,6 +29,8 @@ const auth = { ...healthy, state: 'action_required',
     if (req.url === '/api/state') return json(res, state());
     if (req.url === '/api/delivery') return json(res, { ok: true, delivery });
     if (req.url.startsWith('/api/archive?') || req.url === '/api/archive') return json(res, { ok: true, meetings: [], delivery });
+    if (req.url === '/api/archive/m3') return json(res, { ok: true, meeting: { ...weekly, meeting_id: 'm3',
+      title: 'Second call', report: { html: true, twenty_status: 'needs_choice' } } });
     if (req.url === '/api/delivery/job') {
       jobPolls += 1;
       if (jobReport === null) { heldPoll = res; return; }  // answered by the test, after its clock moves
@@ -137,9 +139,18 @@ const auth = { ...healthy, state: 'action_required',
     assert.doesNotMatch(await page.evaluate(() => document.body.innerText), /локальный архив/);
 
     language = 'en';
+    await reload({ ...healthy, channels: { ...healthy.channels, twenty: channel('action_required', {
+      action_required: 2, issues: [{ ...weekly, reason: 'needs_choice' },
+        { meeting_id: 'm3', title: 'Second call', reason: 'needs_choice' }] }) } });
+    await page.locator('#archive-button').click();
+    const choices = page.locator('[data-channel="twenty"] .delivery-issue-link');
+    await choices.filter({ hasText: 'Second call' }).click({ timeout: 6000 });
+    assert.equal(await choices.count(), 2);
+    await page.locator('#archive-detail .twenty-controls input:focus').waitFor({ timeout: 6000 });
+
     await reload(undelivered(weekly));
     await pillIs('Review failed delivery');
     assert.deepEqual(errors, [], 'UI must run without JavaScript errors');
-    console.log('PASS: closed failure silent, plural count, auth to settings, named report + one resend, English');
+    console.log('PASS: closed failure silent, plural count, auth to settings, named report + one resend, each CRM choice opens its card, English');
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

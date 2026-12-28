@@ -90,6 +90,24 @@ def _went(report: dict) -> bool:
                for key in ("mail_status", "telegram_status", "twenty_status", "drive_status"))
 
 
+def _empty_final(folder: Path, meeting_id: str) -> bool:
+    """Only the recorder's explicit, successful two-track result, never an empty live export."""
+    final = _json(folder / "transcript.json", None)
+    return bool(isinstance(final, dict) and final.get("engine") and final.get("segments") == []
+                and meeting_id and final.get("empty_tracks_for") == meeting_id)
+
+
+def _trash_recording(folder: Path) -> None:
+    # Foundation chooses the volume's Trash. Pass the path as data, never as script source.
+    script = """function run(args) {
+        ObjC.import('Foundation');
+        const url = $.NSURL.fileURLWithPath(args[0]);
+        if (!$.NSFileManager.defaultManager.trashItemAtURLResultingItemURLError(url, null, null)) throw Error();
+    }"""
+    subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", script, str(folder)],
+                   check=True, timeout=30, capture_output=True)
+
+
 def _atomic_json(path: Path, payload: Any) -> None:
     private_dir(path.parent)
     temporary = path.with_suffix(path.suffix + ".tmp")
@@ -157,6 +175,12 @@ def _keep_translations(previous: list[dict], segments: list[dict]) -> None:
 
 def _lines(segments: list[dict]) -> list[tuple]:
     return [(item.get("source"), item.get("timestamp"), item.get("text")) for item in segments]
+
+
+def _has_words(meeting: dict) -> bool:
+    """The idle delivery scan has only a cached header, never the transcript."""
+    return meeting.get("has_words", False) or any(
+        str(item.get("text") or "").strip() for item in meeting.get("transcript") or meeting.get("segments") or [])
 
 
 def _fmt_seconds(seconds: int | float | None) -> str:
@@ -325,6 +349,11 @@ class MeetingArchive:
     def fact_checks(self) -> list[dict]:
         return list(self._index_items("fact-checks.json"))
 
+    def silence_handled(self, meeting_id: str) -> bool:
+        folder = self.archive_root / _safe(meeting_id)
+        return ((folder / "trashed.json").is_file()
+                or self._meeting_header(folder / "meeting.json").get("trash_state") == "kept")
+
     def sync_transcript(self, transcript: dict) -> None:
         meeting_id = str(transcript.get("meeting_id") or "").strip()
         if not meeting_id:
@@ -344,7 +373,8 @@ class MeetingArchive:
         attendees = [a for a in transcript.get("remote_attendees") or [] if isinstance(a, str)][:50]
         if attendees:
             clean["remote_attendees"] = attendees
-        for field in ("physical_meeting_id", "physical_started_at", "logical_interval", "audio_range", "explicit_boundary", "ended_at"):
+        for field in ("physical_meeting_id", "physical_started_at", "logical_interval", "audio_range", "explicit_boundary",
+                      "ended_at", "inferred_stop"):
             if field in transcript:
                 clean[field] = transcript[field]
         target = self.archive_root / _safe(meeting_id) / "meeting.json"
@@ -352,6 +382,10 @@ class MeetingArchive:
         # meeting.json is the original used by every downstream consumer.
         with self.speaker_edits.lock:
             previous = _json(target, {})
+            if not previous and self.silence_handled(meeting_id):
+                return  # The last live export can outlive its recording, even across a restart.
+            if previous.get("trash_state") and not transcript.get("final_transcript"):
+                clean["trash_state"] = previous["trash_state"]
             # Remember the trigger while the temporary recording still exists.
             # Native discards short automatic sessions before finishing its live
             # export; the remaining transcript must not re-create a meeting.
@@ -661,6 +695,12 @@ class MeetingArchive:
                 header = self._meeting_header(path)
                 if header.get("status") == "finished":
                     directory = header["recording_dir"]
+                    if (header.get("trash_state") == "moving" and directory and Path(directory).parent.is_dir()
+                            and not Path(directory).exists()):
+                        # The server may have stopped after the move, before retiring the archive entry.
+                        with self.speaker_edits.lock:
+                            path.rename(path.with_name("trashed.json"))
+                        continue
                     version = directory and self._recorder_version(directory, header["attendee_version"])
                     if not version or version == header["final_transcript"]:
                         if header["final_transcript"]:
@@ -671,6 +711,8 @@ class MeetingArchive:
                     continue
                 if self.import_final_transcript(snapshot) or snapshot.get("final_transcript"):
                     imported.append((path, _date(snapshot.get("updated_at"))))
+                elif sys.platform == "darwin" and snapshot.get("recording_dir") and snapshot.get("trash_state") != "kept":
+                    self._remove_silent(path)
             except Exception as exc:  # One broken meeting must not stop the others.
                 print(f"meeting history import failed: {type(exc).__name__}", flush=True)
         # Reports of earlier calls go now; needs_report holds only one the live capture may continue.
@@ -699,6 +741,91 @@ class MeetingArchive:
             except Exception as exc:
                 print(f"meeting history report failed for {meeting_id}: {type(exc).__name__}: {exc}", flush=True)
 
+    def _silent_safe_to_remove(self, path: Path, snapshot: dict, folder: Path) -> bool:
+        """MEETONTRACK-202. Require positive evidence from this clean stop and this final pass."""
+        identity = path.parent.name
+        roots = self.recording_locations.roots() if self.recording_locations else [self.recordings_root.resolve()]
+        if (path.is_symlink() or path.parent.is_symlink() or snapshot.get("meeting_id") != identity or _safe(identity) != identity
+                or snapshot.get("status") != "finished" or snapshot.get("inferred_stop") or snapshot.get("explicit_boundary")
+                or snapshot.get("final_transcript") or snapshot.get("segments") != []
+                or snapshot.get("capture_warnings") != [] or snapshot.get("trash_state") not in (None, "moving")
+                or folder.parent not in roots or folder.resolve() != folder
+                or any((folder / name).exists() for name in (".recording.json", ".transcribing.json"))
+                or any((folder / name).is_symlink() for name in ("meta.json", "transcript.json"))
+                or not _empty_final(folder, identity)):
+            return False
+        meta = _json(folder / "meta.json", None)
+        if (not isinstance(meta, dict) or meta.get("meeting_id") != identity
+                or meta.get("transcription_input") != "per-track"):
+            return False
+        started, ended = _date(meta.get("started")), _date(meta.get("ended"))
+        if (not started or not ended or not started.tzinfo or not ended.tzinfo
+                or started != _date(snapshot.get("started_at")) or not started <= ended <= datetime.now().astimezone()
+                or any(key in meta for key in ("transcription_failed", "transcription_deferred", "mic_start",
+                                               "far_end_cause", "no_audio_captured", "recovered"))
+                or any(meta.get(key) for key in ("capture_problems", "capture_warnings", "stalled_tracks",
+                                                 "system_recoveries", "mic_restarts"))
+                or meta.get("files") != {"mic": "mic.caf", "system": "system.caf"}):
+            return False
+        for name in meta["files"].values():
+            track = folder / name
+            if track.is_symlink() or not track.is_file() or not track.stat().st_size:
+                return False
+        # A filtered or unreadable journal must never hide a note.
+        for journal in (self.config_root / "journal.json", self.config_root / "journal-recovered.json"):
+            if not journal.exists():
+                continue
+            data = _json(journal, None)
+            if not isinstance(data, dict) or not isinstance(data.get("items"), list) or any(
+                    not isinstance(item, dict) or item.get("meeting_id") == identity for item in data["items"]):
+                return False
+        reports = self.reports_root / identity
+        if (reports.is_symlink() or (reports / "after.json").exists() or (reports / "cloud.json").exists()
+                or (path.parent / "library.json").exists()):
+            return False
+        for name in ("report.json", "delivery-receipts.json"):
+            record = reports / name
+            if not record.exists():
+                continue
+            report = _json(record, None)
+            if (not isinstance(report, dict)
+                    or any(report.get(key) for key in ("gmail_message_id", "telegram_message_id", "twenty_note_id",
+                                                       "drive_folder", "drive_folder_url", "drive_pdf_url", "drive_html_url",
+                                                       "last_delivery_request", "last_delivery_result", "state_repaired_at"))
+                    or any(report.get(key) not in (None, "pending", "not_configured", "waiting_for_end",
+                                                  "needs_choice", "skipped", "failed", "auth_required")
+                           for key in ("mail_status", "telegram_status", "drive_status", "twenty_status"))):
+                return False
+        return not any(other != path and self._meeting_header(other).get("recording_dir") == str(folder)
+                       for other in self._meeting_paths())
+
+    def _remove_silent(self, path: Path) -> None:
+        identity = path.parent.name
+        with self.report_gate(identity), self.lock, self.speaker_edits.lock:
+            snapshot = _json(path, {})
+            folder = Path(snapshot.get("recording_dir") or "")
+            if not self._silent_safe_to_remove(path, snapshot, folder):
+                return
+            # All four delivery queues, CRM rematching and failure notices scan this report folder.
+            reports = self.reports_root / identity
+            if reports.exists():
+                cancelled = path.parent / "cancelled-report"
+                if cancelled.exists():  # New jobs appeared after an interrupted cancellation.
+                    cancelled = path.parent / f"cancelled-report-{time.time_ns()}"
+                reports.rename(cancelled)
+                self.delivery_monitor.refresh(self.delivery_settings.read())
+            self.after.cancel(identity)
+            # A crash while moving resumes only if the original still exists and passes every check again.
+            _atomic_json(path, {**snapshot, "trash_state": "moving"})
+            try:
+                _trash_recording(folder)
+            except (OSError, subprocess.SubprocessError) as error:
+                print(f"recording Trash unavailable: {type(error).__name__}", flush=True)
+            if folder.exists():
+                _atomic_json(path, {**snapshot, "trash_state": "kept"})
+            elif folder.parent.is_dir():
+                path.rename(path.with_name("trashed.json"))
+
     def _finish_stopped(self, path: Path, snapshot):
         """A meeting the recorder has stopped is finished, whatever its last live export said.
 
@@ -719,7 +846,7 @@ class MeetingArchive:
             return snapshot
         print(f"meeting {snapshot.get('meeting_id')} was left {snapshot.get('status')!r} after its recording ended: finished",
               flush=True)
-        self.sync_transcript({**snapshot, "status": "finished", "ended_at": ended,
+        self.sync_transcript({**snapshot, "status": "finished", "ended_at": ended, "inferred_stop": True,
                               "updated_at": max(str(snapshot.get("updated_at") or ""), str(ended))})
         return _json(path, {})
 
@@ -882,6 +1009,8 @@ class MeetingArchive:
                 interval = snapshot.get("logical_interval") or {}
                 header.update(explicit_boundary=True, interval_start=interval.get("start"), interval_end=interval.get("end"))
             header["final_transcript"] = str(snapshot.get("final_transcript") or "")
+            header["has_words"] = _has_words(snapshot)
+            header["trash_state"] = snapshot.get("trash_state")
             header["attendee_version"] = self._attendee_version(snapshot)
             header["closed_interval"] = bool(snapshot.get("explicit_boundary")
                                              and (snapshot.get("logical_interval") or {}).get("end"))
@@ -945,6 +1074,8 @@ class MeetingArchive:
     def detail(self, meeting_id: str) -> dict | None:
         meeting_id = _safe(meeting_id)
         snapshot = _json(self.archive_root / meeting_id / "meeting.json", {})
+        if not snapshot and self.silence_handled(meeting_id):
+            return None
         participant_context = _json(
             self.archive_root / meeting_id / "participants.json", {}
         )
@@ -1012,8 +1143,9 @@ class MeetingArchive:
                       "final_transcript", "speaker_review", "remote_attendees"):
             if field in snapshot:
                 result[field] = snapshot[field]
-        result["final_wait"] = self._final_wait(snapshot, result["ended_at"], report_meta, (recording or {}).get("meta"),
-                                                _json(self.archive_root / meeting_id / FINAL_RETRIES, {}))
+        result["final_wait"] = self._final_wait(
+            result if snapshot else {}, result["ended_at"], report_meta, (recording or {}).get("meta"),
+            _json(self.archive_root / meeting_id / FINAL_RETRIES, {}))
         annotated = self.annotate_speakers({**result, "segments": segments})
         annotated["fact_checks"] = with_speakers(annotated["fact_checks"], annotated["segments"])  # corrections reach rows
         # Names spelled as the meeting knows them (MEETONTRACK-218); each line keeps original_text.
@@ -1041,6 +1173,11 @@ class MeetingArchive:
         if waited > self.delivery_retry_days * 86400 and (
                 finished < self._final_wait_from() or (report or {}).get("delivery_started_at")):
             return None
+        if snapshot.get("recording_discarded"):
+            # There is no input for a retry. Only live words can be awaiting a final transcript.
+            if not _has_words(snapshot) or _went(report or {}):
+                return None
+            return {"state": "missing", "reason": "final_transcript"}
         meta = recording_meta if isinstance(recording_meta, dict) else {}
         failure = str(meta.get("transcription_failed") or "")
         # No speech, or nothing captured for a reason nobody can fix: not an
@@ -1050,6 +1187,9 @@ class MeetingArchive:
         if failure.startswith("no_audio_captured"):
             permission = self._capture_permission(meta)
             return {"state": "missing", "reason": "capture_permission", "permission": permission} if permission else None
+        if (not failure and meta.get("meeting_id") and snapshot.get("recording_dir")
+                and _empty_final(Path(snapshot["recording_dir"]), meta["meeting_id"])):
+            return None
         if waited < FINAL_WAIT_ATTENTION_SECONDS:
             return {"state": "waiting", "reason": "final_transcript"}
         # The Windows recorder has no `process` command yet: nothing retries there.
@@ -1957,9 +2097,10 @@ class MeetingArchive:
             recording = self._meeting_recording(snapshot, identity)
             capture = self._capture_fields(snapshot, recording)
             report = _json(self.reports_root / identity / "report.json", {})
+            snapshot.update(capture, meeting_id=identity, report=report)
             wait = self._final_wait(snapshot, capture["ended_at"], report, (recording or {}).get("meta"),
                                     _json(path.parent / FINAL_RETRIES, {}))
-            if not wait or wait["state"] != "missing" or self._short_automatic({**snapshot, **capture}):
+            if not wait or wait["state"] != "missing" or self._short_automatic(snapshot):
                 continue
             health["undelivered"].append({"meeting_id": path.parent.name, "channels": [], "uncertain": False,
                                           "final_wait": wait, **self._delivery_label(path.parent.name)})
@@ -2303,16 +2444,29 @@ class MeetingArchive:
     def _short_automatic(self, detail: dict) -> bool:
         """A provisional/short auto capture is not a meeting or deliverable.
 
-        Keep manual/unknown-origin recordings, and evaluate merged reports on
-        their whole duration rather than discarding short reconnect fragments.
+        The recorder can discard the folder before we learn its trigger.
+        Evaluate merged reports on their whole duration.
         This hides records without deleting any historical source data.
         """
         if detail.get("explicit_boundary"):
             return False
+        if detail.get("recording_discarded") and len(detail.get("source_meeting_ids") or []) <= 1:
+            directory = detail.get("recording_dir")
+            if not directory or not Path(directory).parent.is_dir():
+                return False  # The recording disk may be disconnected.
+            if detail.get("status") == "finished" and not _has_words(detail):
+                identity = detail["meeting_id"]
+                recovered = (item for item in self._index_items("journal-recovered.json")
+                             if item.get("meeting_id") == identity)
+                if detail.get("report") or any(item.get("category") == "NOTE" or item.get("source") == "user_note"
+                                               for item in [*detail["journal"], *recovered]):
+                    return False
+                reports = self.reports_root / _safe(identity)
+                return not any((reports / name).exists() for name in (
+                    "report.json", "index.html", STANDALONE_REPORT, "meeting-report.pdf",
+                    "delivery-receipts.json", "after.json", "cloud.json"))
         if detail.get("recording_trigger") not in {"mic-activity", "calendar"}:
             return False
-        if detail.get("recording_discarded") and len(detail.get("source_meeting_ids") or []) <= 1:
-            return True
         settings = _json(self.config_root / "config.json", {}).get("auto_record") or {}
         if not isinstance(settings, dict):
             settings = {}

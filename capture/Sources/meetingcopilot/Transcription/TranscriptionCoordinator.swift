@@ -212,9 +212,10 @@ actor TranscriptionCoordinator {
         do {
             let background = Self.recordingLive.withLock { $0 }
             if background { log(dir, "a call is recording: transcribing at background priority") }
-            try await Task(priority: background ? .background : .utility) {
+            let hasSpeech = try await Task(priority: background ? .background : .utility) {
                 try await self.transcribe(dir, override: override)
             }.value
+            guard hasSpeech else { return }
         } catch let error where engineIsCloud() && Self.looksLikeNetworkTrouble(error) {
             // No network is a wait, not a failure: the session keeps its
             // attempts and goes when the network is back. Another engine is
@@ -359,7 +360,7 @@ actor TranscriptionCoordinator {
         }
     }
 
-    private func transcribe(_ dir: URL, override: STTChoice? = nil) async throws {
+    private func transcribe(_ dir: URL, override: STTChoice? = nil) async throws -> Bool {
         // The one place both routes into transcription meet: the app draining
         // its queue and `meetingcopilot process` given a folder by hand. Claiming here,
         // before an engine is prepared and long before anything is uploaded,
@@ -370,9 +371,10 @@ actor TranscriptionCoordinator {
         defer { SessionClaim.release(dir) }
 
         var meta = try SessionMeta.read(from: dir)
+        let originals = meta.tracks.map { dir.appendingPathComponent($0.file) }
         let (engine, choice) = try await preparedEngine(override: override)
         // Before any audio goes to the engine: zeros are a capture failure.
-        if Self.capturedNothing(meta.tracks.map { dir.appendingPathComponent($0.file) }) {
+        if Self.capturedNothing(originals) {
             throw NoAudioCaptured()
         }
 
@@ -412,11 +414,18 @@ actor TranscriptionCoordinator {
         }
 
         var merged: [Transcript.Segment]
+        var emptyTracksFor: String?
         var echoFilterRan = false
         var echoesDropped = 0
         switch engine.input {
         case .perTrack:
             merged = try await transcribePerTrack(audioDirectory, meta: meta, engine: engine)
+            // MEETONTRACK-202: both calls succeeded with zero segments before filtering.
+            if merged.isEmpty, let id = SessionState.value(dir, "meeting_id") as? String, !id.isEmpty,
+               originals.map(\.lastPathComponent) == ["mic.caf", "system.caf"],
+               originals.allSatisfy({ AudioLevel.fileStaysBelow(AudioLevel.audibleFloor, url: $0) == false }) {
+                emptyTracksFor = id
+            }
             merged.sort { $0.start_ms < $1.start_ms }
             // Speakers are labelled by channel: the microphone is "me", call
             // audio is "them" (owner decision 2026-10-21). Hook: a finer
@@ -455,7 +464,9 @@ actor TranscriptionCoordinator {
             merged.sort { $0.start_ms < $1.start_ms }
         }
 
-        guard merged.contains(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+        guard emptyTracksFor != nil || merged.contains(where: {
+            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) else {
             throw EmptyTranscript()
         }
 
@@ -464,8 +475,10 @@ actor TranscriptionCoordinator {
             model: await engine.modelUsed(),
             language: choice?.language,
             created_at: ISO8601DateFormatter().string(from: Date()),
-            segments: merged
+            segments: merged,
+            empty_tracks_for: emptyTracksFor
         )
+        try Task.checkCancellation()
         try transcript.write(to: dir)
         SessionState.update(dir, with: [
             SessionState.Key.transcriptionDeferred: nil,
@@ -477,6 +490,8 @@ actor TranscriptionCoordinator {
             ],
         ])
         log(dir, "done — \(merged.count) segments")
+        // Keep both originals until the archive checks notes, capture warnings and sends.
+        guard emptyTracksFor == nil else { return false }
 
         // The audio was recorded uncompressed so it would survive a crash, and
         // that only had to hold until the transcript existed. It does now, so
@@ -489,6 +504,7 @@ actor TranscriptionCoordinator {
         // the gigabyte wait for a model it isn't going to be shown to would be
         // paying twice for nothing.
         TrackCompressor.settle(sessionDir: dir)
+        return true
     }
 
     /// One pass over aligned stereo. AssemblyAI's one-based channel labels
@@ -791,6 +807,7 @@ struct Transcript: Codable {
     /// The speaker separation model, when one was used.
     let created_at: String
     let segments: [Segment]
+    var empty_tracks_for: String? = nil
 
     /// Render transcript.md, then write transcript.json as the completion
     /// marker. Both writes are atomic (temp file + rename), and writing the

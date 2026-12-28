@@ -169,14 +169,14 @@ enum SessionInventory {
                 dir: dir,
                 artifact: exists(SpeakerNames.file),
                 statusKey: SessionState.Key.speakersStatus,
-                enabled: policy.names,
+                enabled: policy.names && transcript?.empty_tracks_for == nil,
                 blocked: transcriptStep != .done
             ),
             summary: step(
                 dir: dir,
                 artifact: exists("summary.md"),
                 statusKey: SessionState.Key.summaryStatus,
-                enabled: policy.summary,
+                enabled: policy.summary && transcript?.empty_tracks_for == nil,
                 blocked: transcriptStep != .done
             ),
             namedSpeakers: counts,
