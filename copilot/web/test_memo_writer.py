@@ -75,7 +75,7 @@ class DetectionTests(unittest.TestCase):
         with patch("calendar_meetings.run_gws", return_value=done) as run:
             events = CalendarMeetings("/fake/gws").for_day(date(2026, 9, 29))
         self.assertIn("items(id,", json.loads(run.call_args.args[0][-1])["fields"])
-        self.assertIn("resource)", json.loads(run.call_args.args[0][-1])["fields"])
+        self.assertIn("self,resource", json.loads(run.call_args.args[0][-1])["fields"])
         self.assertEqual([e["id"] for e in events], ["ev1", "", "x" * 1024])
         self.assertEqual([a["resource"] for a in events[0]["attendees"]], [False, True])
 
