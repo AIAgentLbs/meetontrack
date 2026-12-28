@@ -34,6 +34,7 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
 - [ ] MEETONTRACK-296 (released in 0.1.53, in Review, P0): Zoom 1:1 report lists the two people; Review after the 2026-12-25 report is rebuilt on the owner's Mac.
 - [ ] MEETONTRACK-297 (released in 0.1.54, in Review, P1): Past calls covers the After view instead of opening under it.
 - [ ] MEETONTRACK-298 (released in 0.1.54, in Review, P1): default Zoom/Meet/Teams/Telemost titles become "Zoom: names - owner"; they no longer give a CRM memory key.
+- [ ] MEETONTRACK-203 (merged, Ready to deploy, P0): a two-minute countdown with Keep recording before every automatic stop; on a real Mac still check the panel over a full-screen call and two calls in a row.
 - [ ] MEETONTRACK-292 (ships no release, in Review, P2): CI reruns itself up to four times when no macOS runner is free; the preferences browser test waits for the language save.
 - [ ] MEETONTRACK-300 (P2): a failed Drive upload leaves no reason in the report or the log; keep the last error per channel.
 - [ ] MEETONTRACK-281 (P1): few screenshots when the slides stay unchanged, partial files left behind.
