@@ -152,19 +152,21 @@ enum RecordRequest {
             // even though this observer is delivered on main.
             let object = note.object as? String
             MainActor.assumeIsolated {
-                guard let (requestID, action, session) = decode(object) else { return }
-                guard accepts(session: session, live: live()) else {
-                    center.postNotificationName(refused, object: requestID, deliverImmediately: true)
-                    return
-                }
-                // Answer before acting. Starting a recording takes a moment —
-                // the tap, the file, the engine — and a caller that waits for
-                // the work to finish before hearing anything concludes that
-                // nobody is home and says so, having just been obeyed.
-                center.postNotificationName(
-                    acknowledged, object: requestID, deliverImmediately: true)
-                act(action)
+                handle(object, live: live(), reply: { id, answer in
+                    center.postNotificationName(
+                        answer == .done ? acknowledged : refused, object: id, deliverImmediately: true)
+                }, act: act)
             }
         }
+    }
+
+    /// Keep the acknowledgement ahead of any work, including a slow start.
+    @MainActor
+    static func handle(_ object: String?, live: String?, reply: @MainActor (String, Answer) -> Void,
+                       act: @MainActor (Action) -> Void) {
+        guard let (id, action, session) = decode(object) else { return }
+        guard accepts(session: session, live: live) else { reply(id, .refused); return }
+        reply(id, .done)
+        act(action)
     }
 }

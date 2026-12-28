@@ -30,7 +30,7 @@ final class CalendarWatcher {
         let looksLikeCall: Bool
     }
 
-    private let store = EKEventStore()
+    private lazy var store = EKEventStore()
     private let provider: String
     private(set) var authorized = false
 
@@ -40,23 +40,8 @@ final class CalendarWatcher {
 
     /// Ask once, at startup, and only when the calendar trigger is enabled.
     /// Denial is not an error: the mic trigger carries on alone.
-    func requestAccess() async {
-        switch EKEventStore.authorizationStatus(for: .event) {
-        case .fullAccess:
-            authorized = true
-        case .notDetermined:
-            authorized = (try? await store.requestFullAccessToEvents()) ?? false
-            if !authorized {
-                FileHandle.standardError.write(Data(
-                    "calendar access denied — auto-record falls back to mic activity only\n".utf8
-                ))
-            }
-        default:
-            authorized = false
-            FileHandle.standardError.write(Data(
-                "calendar access not granted — sessions will be named by time\n".utf8
-            ))
-        }
+    func requestAccess(allowPrompt: Bool) async {
+        authorized = await SetupPermissions.requestCalendar(allowPrompt: allowPrompt) == .granted
         if authorized && selectedCalendars().isEmpty {
             FileHandle.standardError.write(Data(
                 "no \(provider) calendar source found — calendar context disabled\n".utf8

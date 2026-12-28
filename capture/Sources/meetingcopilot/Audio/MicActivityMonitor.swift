@@ -96,6 +96,21 @@ enum MicActivityMonitor {
         /// when explaining "why isn't it recording" without a debugger.
         var allHolders: [String]
         var hasOutput = false
+        var available = true
+        static let unavailable = Result(active: false, names: [], families: [], allHolders: [], available: false)
+    }
+
+    // A stuck HAL query must not block Stop or pile up a new worker on every tick.
+    private static let sampling = NSLock()
+
+    static func sample(_ settings: Config.AutoRecordSettings) async -> Result {
+        await CaptureStart.bounded(timeout: 1) {
+            await CaptureStart.blocking {
+                guard sampling.try() else { return Result.unavailable }
+                defer { sampling.unlock() }
+                return check(callApps: settings.callApps, ignoring: settings.ignoreApps)
+            }
+        } ?? .unavailable
     }
 
     /// - Parameters:
@@ -109,7 +124,7 @@ enum MicActivityMonitor {
             // No per-process view: we cannot separate our own capture from
             // anyone else's, and a monitor that mistakes itself for a meeting
             // is worse than no monitor. Auto-record simply stays off.
-            return Result(active: false, names: [], families: [], allHolders: [])
+            return .unavailable
         }
 
         return evaluate(processes: processes, callApps: callApps, ignoring: ignoring)

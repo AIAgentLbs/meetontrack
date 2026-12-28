@@ -79,10 +79,11 @@ enum SetupState {
         guard Runtime.isBundled, let info = Bundle.main.infoDictionary else { return nil }
         let version = info["CFBundleShortVersionString"] as? String ?? "?"
         let build = info["CFBundleVersion"] as? String ?? "?"
-        let written = Bundle.main.executableURL
-            .flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path)[.modificationDate] as? Date }
-            .map { ISO8601DateFormatter().string(from: $0) } ?? "?"
-        return "\(version) (\(build)) \(written)"
+        // An installer can preserve the timestamp while replacing a signed executable.
+        let attributes = Bundle.main.executableURL.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path) }
+        let written = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let file = (attributes?[.systemFileNumber] as? NSNumber)?.stringValue ?? "?"
+        return "\(version) (\(build)) \(written) \(file)"
     }
 
     /// The install whose grants were last checked at launch.

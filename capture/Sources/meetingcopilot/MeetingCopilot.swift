@@ -134,7 +134,6 @@ struct Run: ParsableCommand {
                 throw ExitCode(1)
             }
         }
-        if startupAction == .setup { SetupState.reset() }
 
         // Settled before the first window is built, and never again: every
         // label, menu item and banner reads it as it is created, so a language
@@ -147,7 +146,7 @@ struct Run: ParsableCommand {
         // menu bar is not a dependable place for the only control surface of a
         // recorder — when it fills up macOS parks the status item off-screen
         // and it stays clickable but invisible. The Dock can't be crowded out.
-        let controller = AppController(root: root)
+        let controller = AppController(root: root, repairPermissions: startupAction == .setup)
 
         // NSApp holds its delegate weakly, and a Dock icon is useless if
         // clicking it does nothing.
@@ -501,11 +500,12 @@ final class AppController {
     }
     /// The meeting_id this recording publishes in the live file: the session `record --session` names.
     private var liveSessionID: String?
+    private var manualStart: Task<Void, Never>?
     /// Whether a meeting is being recorded. The session itself stays private —
     /// four things need this one fact about it (the settings form, the setup
     /// form, the update gate, and the quit alert) and none of them need the
     /// session.
-    var isRecording: Bool { session != nil }
+    var isRecording: Bool { session != nil || manualStart != nil }
     /// How long the current recording has been running, or nil when there is
     /// none. Both facts in one answer, because whoever is about to be
     /// interrupted needs the number and not just the yes.
@@ -541,7 +541,7 @@ final class AppController {
     private var speechCheckedAt = Date.distantPast
     private var speechReady = false
 
-    init(root: URL) {
+    init(root: URL, repairPermissions: Bool) {
         self.root = root
         // Models are downloaded only by `stt-download`, on the person's
         // request in Getting started; FluidAudio must never fetch one as a
@@ -651,6 +651,7 @@ final class AppController {
         } else {
             startAutomaticFeatures(requestCalendarAccess: true)
             recheckAfterInstall()
+            if repairPermissions { showSetup() }
         }
     }
 
@@ -719,11 +720,9 @@ final class AppController {
         let shouldStart = autoRecord.enabled
         var start: (() -> Void)?
         if shouldStart { start = { [weak self] in self?.autoRecord.start() } }
-        var askCalendar: (@MainActor () async -> Void)?
-        if requestCalendarAccess {
-            askCalendar = { [weak self] in await self?.calendar?.requestAccess() }
+        Self.beginWatching(startAutoRecord: start) { [weak self] in
+            await self?.calendar?.requestAccess(allowPrompt: requestCalendarAccess)
         }
-        Self.beginWatching(startAutoRecord: start, requestCalendarAccess: askCalendar)
         menuBar.updateAutoRecord(enabled: autoRecord.enabled, decision: nil)
         window.updateAutoRecord(enabled: autoRecord.enabled, decision: nil)
     }
@@ -734,17 +733,14 @@ final class AppController {
     /// (MEETONTRACK-189 P1-5).
     private func recheckAfterInstall() {
         guard let build = SetupState.currentBuild, SetupState.checkedBuild() != build else { return }
+        SetupState.forgetSystemAudioHeard()
         Task { @MainActor [weak self] in
             // A tone during a call would be heard by everyone on it, and be
             // recorded; the next launch checks instead.
-            guard let self, self.session == nil else { return }
-            let microphone = SetupPermissions.microphone()
+            guard let self, !self.isRecording else { return }
+            let microphone = await CaptureStart.blocking { SetupPermissions.microphone() }
+            guard !self.isRecording else { return }
             let systemAudio = await SetupPermissions.testSystemAudio()
-            if systemAudio == .heard {
-                SetupState.rememberSystemAudioHeard()
-            } else {
-                SetupState.forgetSystemAudioHeard()
-            }
             SetupState.rememberCheckedBuild(build)
             let failing = SetupState.afterInstallFailures(microphone: microphone, systemAudio: systemAudio)
             guard !failing.isEmpty else { return }
@@ -793,8 +789,8 @@ final class AppController {
     /// wanted, and scripts should be able to say it twice.
     private func perform(_ action: RecordRequest.Action) {
         switch action {
-        case .start where session == nil: toggle()
-        case .stop where session != nil: toggle()
+        case .start where !isRecording: toggle()
+        case .stop where isRecording: toggle()
         case .toggle: toggle()
         case .pause, .resume, .relisten:
             guard let session else { return }
@@ -820,9 +816,16 @@ final class AppController {
     }
 
     private func toggle() {
-        if session == nil {
+        if !isRecording {
             autoRecord.noteManualStart()
-            startSession(trigger: .manual, context: currentContext())
+            manualStart = Task {
+                let mic = await MicActivityMonitor.sample(Config.autoRecord())
+                guard !Task.isCancelled else { return }
+                manualStart = nil
+                let context = MeetingContext(meeting: calendar?.bestMatch(for: Date()),
+                                             app: mic.names.first, appFamilies: mic.families)
+                startSession(trigger: .manual, context: context)
+            }
         } else {
             autoRecord.noteManualStop()
             stopSession(reason: "manual")
@@ -856,59 +859,64 @@ final class AppController {
         }
     }
 
-    /// What we can tell about a meeting being started by hand: whichever call
-    /// app is already holding the microphone, plus the calendar's view of now.
-    private func currentContext() -> MeetingContext {
-        let settings = Config.autoRecord()
-        let mic = MicActivityMonitor.check(
-            callApps: settings.callApps, ignoring: settings.ignoreApps
-        )
-        return MeetingContext(
-            meeting: calendar?.bestMatch(for: Date()),
-            app: mic.names.first,
-            appFamilies: mic.families
-        )
+    private func startSession(trigger: RecordingSession.Trigger, context: MeetingContext) {
+        guard !isRecording else {
+            if trigger != .manual { autoRecord.noteStartFailure() }
+            return
+        }
+        let newSession: RecordingSession
+        do {
+            newSession = try RecordingSession(root: root, context: context, trigger: trigger)
+        } catch {
+            startFailed(trigger, detail: error.localizedDescription)
+            return
+        }
+        // Reserve the session before yielding so Stop can cancel it and a second Start is inert.
+        session = newSession
+        Task {
+            guard session === newSession else { return }
+            let microphone = await newSession.start()
+            guard session === newSession else { return }
+            if !newSession.systemRunning || !newSession.hasAudio { SetupState.forgetSystemAudioHeard() }
+            guard newSession.hasAudio else {
+                stopSession(reason: "start-failed")
+                startFailed(trigger, detail: CaptureStart.noAudio)
+                return
+            }
+            recordingStarted(newSession, microphone: microphone)
+        }
     }
 
-    private func startSession(trigger: RecordingSession.Trigger, context: MeetingContext) {
-        guard session == nil else { return }
-        var created: RecordingSession?
-        do {
-            let newSession = try RecordingSession(root: root, context: context, trigger: trigger)
-            created = newSession
-            try newSession.start()
-            session = newSession
-            FileHandle.standardError.write(Data(
-                "● recording (\(trigger.rawValue)) → \(newSession.dir.path)\n".utf8
-            ))
-            if trigger != .manual {
-                notifyUser(
-                    title: localised(
-                        "MeetOnTrack — recording started",
-                        "MeetOnTrack — запись началась"),
-                    body: context.folderSuffix ?? newSession.dir.lastPathComponent,
-                    opening: newSession.dir
-                )
-            }
-        } catch {
-            FileHandle.standardError.write(Data("recording start failed: \(error)\n".utf8))
-            // A start that recorded nothing leaves no folder behind (P3-7).
-            if let created { RecordingSession.removeIfNothingRecorded(created.dir) }
-            window.showStartFailure(error.localizedDescription)
-            window.bringToFront()
+    private func startFailed(_ trigger: RecordingSession.Trigger, detail: String) {
+        FileHandle.standardError.write(Data("recording start failed: \(detail)\n".utf8))
+        if trigger != .manual, !autoRecord.noteStartFailure() { return }
+        window.showStartFailure(detail)
+        window.bringToFront()
+        notifyUser(
+            title: localised("MeetOnTrack — recording failed", "MeetOnTrack — не удалось начать запись"),
+            body: detail)
+    }
+
+    private func recordingStarted(_ newSession: RecordingSession, microphone: RecordingSession.MicStart) {
+        let context = newSession.context
+        let trigger = newSession.trigger
+        FileHandle.standardError.write(Data(
+            "● recording (\(trigger.rawValue)) → \(newSession.dir.path)\n".utf8
+        ))
+        if trigger != .manual {
             notifyUser(
                 title: localised(
-                    "MeetOnTrack — recording failed",
-                    "MeetOnTrack — не удалось начать запись"),
-                body: "\(error)")
-            return
+                    "MeetOnTrack — recording started",
+                    "MeetOnTrack — запись началась"),
+                body: context.folderSuffix ?? newSession.dir.lastPathComponent,
+                opening: newSession.dir
+            )
         }
 
         recordingActivity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .idleSystemSleepDisabled],
             reason: "meetingcopilot is recording a meeting")
 
-        guard let newSession = session else { return }
         let liveEnabled = Config.liveTranscriptionEnabled()
         let liveExportContext = LiveTranscriptExporter.Context(
             meetingID: UUID().uuidString,
@@ -943,7 +951,8 @@ final class AppController {
             )
         }
 
-        present(.recording, elapsed: "0:00")
+        present(newSession.isPaused ? .paused : .recording,
+                elapsed: Self.format(Date().timeIntervalSince(newSession.startedAt)))
 
         // The far end never heard while you talk: a live capture warning (Call
         // and Home show it), and one banner that opens the System Audio pane
@@ -976,12 +985,11 @@ final class AppController {
             }
         }
 
-        // The microphone starts off the main thread behind a watchdog: a
-        // CoreAudio call that hangs must never freeze the menu, the ticker and
-        // Stop again (MEETONTRACK-189 P0-4, 2026.11.23-1235).
+        if !newSession.systemRunning { newSession.noticeFarEndProblem(now: Date()) }
+        if trigger != .manual { autoRecord.noteMicrophoneStart(microphone) }
+        guard microphone != .started, !newSession.microphoneRunning else { return }
         Task { [weak self, liveTranscription] in
-            let result = await newSession.startMicrophone()
-            guard result != .started else { return }
+            let result = microphone
             FileHandle.standardError.write(Data(
                 "mic: \(RecordingSession.describe(result)) — recording the far end only\n".utf8))
             // After the live state is reset for this session, or the reset
@@ -991,10 +999,10 @@ final class AppController {
             // it, and a start adopted late has already recovered.
             guard let self, self.session === newSession, !newSession.microphoneRunning else { return }
             await liveTranscription.noteCaptureWarning(reason: "microphone-not-started")
+            guard self.session === newSession, !newSession.microphoneRunning else { return }
             self.setCaptureAttention("microphone", localised(
                 "Your microphone is not being recorded", "Ваш микрофон не записывается"))
             if result == .denied {
-                // Automatic starts already said so (AutoRecordController.begin).
                 if trigger == .manual { Notifications.microphoneMissing() }
             } else {
                 Notifications.microphoneFailed()
@@ -1003,13 +1011,15 @@ final class AppController {
     }
 
     private func stopSession(reason: String = "manual", countdownElapsed: TimeInterval = 0) {
+        manualStart?.cancel()
+        manualStart = nil
         if let recordingActivity {
             ProcessInfo.processInfo.endActivity(recordingActivity)
             self.recordingActivity = nil
         }
         guard let session else { return }
         session.installLiveAudioSinks(mic: nil, system: nil)
-        session.stop(reason: reason, meetingID: liveSessionID)
+        let saved = session.stop(reason: reason, meetingID: liveSessionID)
         let duration = Date().timeIntervalSince(session.startedAt)
         FileHandle.standardError.write(Data(
             "○ stopped (\(reason)) · \(Self.format(duration)) · \(session.dir.path)\n".utf8
@@ -1021,6 +1031,7 @@ final class AppController {
         present(.idle, elapsed: nil)
         // If Sparkle was told to wait for this recording, it has waited.
         updates.recordingDidFinish()
+        guard saved else { return }
 
         // A mic that opened for a few seconds was never a meeting. Throwing
         // these away is what keeps the recordings folder worth opening — but
@@ -1174,7 +1185,7 @@ final class AppController {
         menuBar.updateAutoRecord(enabled: autoRecord.enabled, decision: decision)
         window.updateAutoRecord(enabled: autoRecord.enabled, decision: decision)
         resumeAfterConfigChange()
-        guard let session else { return }
+        guard let session, session.hasAudio else { return }
         present(
             session.isPaused ? .paused : .recording,
             elapsed: Self.format(Date().timeIntervalSince(session.startedAt))

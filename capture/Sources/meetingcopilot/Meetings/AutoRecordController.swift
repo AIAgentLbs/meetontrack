@@ -100,15 +100,16 @@ final class AutoRecordController {
 
     private let calendar: (any AutoRecordCalendar)?
     private let loadSettings: () -> Config.AutoRecordSettings
-    private let checkMic: (Config.AutoRecordSettings) -> MicActivityMonitor.Result
+    private let checkMic: ((Config.AutoRecordSettings) -> MicActivityMonitor.Result)?
     private let now: () -> Date
     private let skips: () -> [SkipRecording.Call]?
-    private let microphone: @MainActor () -> SetupPermissions.State
     private let notifyMicrophoneMissing: @MainActor () -> Void
     private var timer: Timer?
     private var micActiveSince: Date?
     private var micIdleSince: Date?
     private var handledEventIDs = Set<String>()
+    private var startingEventID: String?
+    private var failureShown = false
     private enum StandDown { case untilRelease, afterQuiet }
     private var standDown: StandDown?
     private var quietFamilies: [String] = []
@@ -134,12 +135,9 @@ final class AutoRecordController {
         settings: Config.AutoRecordSettings,
         calendar: (any AutoRecordCalendar)?,
         loadSettings: @escaping () -> Config.AutoRecordSettings = Config.autoRecord,
-        checkMic: @escaping (Config.AutoRecordSettings) -> MicActivityMonitor.Result = {
-            MicActivityMonitor.check(callApps: $0.callApps, ignoring: $0.ignoreApps)
-        },
+        checkMic: ((Config.AutoRecordSettings) -> MicActivityMonitor.Result)? = nil,
         now: @escaping () -> Date = Date.init,
         skips: @escaping () -> [SkipRecording.Call]? = { SkipRecording.calls() },
-        microphone: @escaping @MainActor () -> SetupPermissions.State = SetupPermissions.microphone,
         notifyMicrophoneMissing: @escaping @MainActor () -> Void = Notifications.microphoneMissing
     ) {
         self.enabled = settings.enabled
@@ -148,7 +146,6 @@ final class AutoRecordController {
         self.checkMic = checkMic
         self.now = now
         self.skips = skips
-        self.microphone = microphone
         self.notifyMicrophoneMissing = notifyMicrophoneMissing
     }
 
@@ -200,15 +197,30 @@ final class AutoRecordController {
             return
         }
 
-        let now = now()
-        let mic = checkMic(settings)
+        if let checkMic {
+            evaluate(settings, mic: checkMic(settings))
+        } else {
+            Task {
+                let mic = await MicActivityMonitor.sample(settings)
+                guard enabled, timer != nil else { return }
+                evaluate(settings, mic: mic)
+            }
+        }
+    }
 
-        if mic.active {
+    private func evaluate(_ settings: Config.AutoRecordSettings, mic: MicActivityMonitor.Result) {
+        let now = now()
+        if !mic.available {
+            // No evidence of a hold or a release. Keep skips and manual stops latched.
+            micActiveSince = nil
+            micIdleSince = nil
+        } else if mic.active {
             if micActiveSince == nil { micActiveSince = now }
             micIdleSince = nil
         } else {
             micActiveSince = nil
             if micIdleSince == nil { micIdleSince = now }
+            if startingEventID == nil { failureShown = false }
         }
 
         if let session = currentSession?() {
@@ -263,13 +275,11 @@ final class AutoRecordController {
             lastCalendarCheck = now
             let started = calendar.justStarted(now: now, window: Self.calendarWindow)
             if let event = started.first(where: { !handledEventIDs.contains($0.id) }) {
-                handledEventIDs.insert(event.id)
                 lastDecision =
                     localised("started from calendar: ", "начала по календарю: ") + event.title
                 // The call app usually grabs the mic a moment after the event
                 // starts, so it may be nil here — the calendar carries the name.
-                begin(.calendar, MeetingContext(
-                    meeting: event, app: mic.names.first, appFamilies: mic.families))
+                begin(.calendar, event: event, mic: mic)
                 return
             }
         }
@@ -277,6 +287,11 @@ final class AutoRecordController {
         if standDown == .afterQuiet && micActiveSince == nil { return }
         guard settings.micActivity else {
             lastDecision = localised("ready, watching the calendar", "готов, слежу за календарём")
+            return
+        }
+        guard mic.available else {
+            lastDecision = localised("Can’t check microphone activity. Start recording manually.",
+                                     "Не удаётся проверить активность микрофона. Начните запись вручную.")
             return
         }
         guard let since = micActiveSince else {
@@ -295,22 +310,35 @@ final class AutoRecordController {
                 "\(mic.names.joined(separator: ", ")) держит микрофон \(Int(held)) с")
             return
         }
-        let event = calendar?.bestMatch(for: now)
-        if let event { handledEventIDs.insert(event.id) }
         lastDecision = localised(
             "started from mic activity (\(mic.names.first ?? "call app"))",
             "начала по микрофону (\(mic.names.first ?? "приложение звонка"))")
-        begin(.micActivity, MeetingContext(
-            meeting: event, app: mic.names.first, appFamilies: mic.families))
+        begin(.micActivity, event: calendar?.bestMatch(for: now), mic: mic)
     }
 
-    /// An automatic start. Without microphone access only the far end is
-    /// recorded, which is still worth keeping, so it starts anyway and the
-    /// person is told; "not asked yet" is left to the system prompt.
-    private func begin(_ trigger: RecordingSession.Trigger, _ context: MeetingContext) {
+    private func begin(_ trigger: RecordingSession.Trigger, event: CalendarWatcher.Meeting?,
+                       mic: MicActivityMonitor.Result) {
         standDown = nil
-        if microphone() == .denied { notifyMicrophoneMissing() }
-        startRecording?(trigger, context)
+        if startingEventID != event?.id { failureShown = false }
+        startingEventID = nil
+        if let event, handledEventIDs.insert(event.id).inserted { startingEventID = event.id }
+        startRecording?(trigger, MeetingContext(meeting: event, app: mic.names.first, appFamilies: mic.families))
+    }
+
+    /// The prompt itself can be refused, so report its outcome, not the preflight.
+    func noteMicrophoneStart(_ result: RecordingSession.MicStart) {
+        failureShown = false
+        if result == .denied { notifyMicrophoneMissing() }
+    }
+
+    /// Only a real recording consumes an event. A failed start isn't a manual Stop.
+    @discardableResult
+    func noteStartFailure() -> Bool {
+        if let startingEventID { handledEventIDs.remove(startingEventID) }
+        micActiveSince = nil
+        lastDecision = localised("Recording did not start", "Запись не началась")
+        defer { failureShown = true }
+        return !failureShown
     }
 
     // MARK: - stop
@@ -347,10 +375,10 @@ final class AutoRecordController {
                 reasons.append(reason)
             }
             if let end, now > end.addingTimeInterval(120),
-               !mic.active, farEndQuietFor > Self.calendarEndQuiet {
+               mic.available, !mic.active, farEndQuietFor > Self.calendarEndQuiet {
                 reasons.append("calendar-event-ended")
             }
-            if !mic.active, micIdleFor > settings.stopDelay, farEndQuietFor > settings.stopDelay {
+            if mic.available, !mic.active, micIdleFor > settings.stopDelay, farEndQuietFor > settings.stopDelay {
                 reasons.append("call-ended")
             }
             lastDecision = mic.active

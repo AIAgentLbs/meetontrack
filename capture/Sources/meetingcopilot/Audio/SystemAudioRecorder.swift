@@ -8,7 +8,8 @@ import os.lock
 /// chosen processes' output to stereo and hands us buffers through a private
 /// aggregate device. First use triggers the one-time "System Audio Recording"
 /// TCC prompt and lights the purple recording indicator while active.
-final class SystemAudioRecorder {
+// One worker owns setup until handoff. Only locked state and the live relay cross that boundary.
+final class SystemAudioRecorder: @unchecked Sendable {
     /// Whose output lands on the far-end track.
     enum Scope: Equatable {
         /// Everything the Mac plays. Safe and indiscriminate: notification
@@ -63,6 +64,7 @@ final class SystemAudioRecorder {
     /// session (MEETONTRACK-209); `refresh` no longer narrows it back.
     private(set) var widenedToEverything = false
     private let liveAudio = LiveAudioBufferRelay()
+    private static let starting = NSLock()
     private(set) var isRecording = false
     private var outputDevice: AudioObjectID?
     private var lastRecoveryAt: Date?
@@ -89,6 +91,8 @@ final class SystemAudioRecorder {
         var lastBufferAt: Date?
         var lastAudibleAt: Date?
         var muted = false
+        var sealed = false
+        var wroteAudio = false
     }
     private let state = OSAllocatedUnfairLock(initialState: LockedState())
 
@@ -181,9 +185,20 @@ final class SystemAudioRecorder {
         set { state.withLock { $0.muted = newValue } }
     }
 
+    var isSealed: Bool { state.withLock { $0.sealed } }
+    var wroteAudio: Bool { state.withLock { $0.wroteAudio } }
+
+    /// Stop can race start. Only the worker may tear down a half-built tap.
+    func seal() {
+        state.withLock {
+            $0.sealed = true
+            $0.file = nil
+        }
+    }
+
     private var file: AVAudioFile? {
         get { state.withLock { $0.file } }
-        set { state.withLock { $0.file = newValue } }
+        set { state.withLock { if !$0.sealed { $0.file = newValue } } }
     }
 
     /// Wall-clock time of the first captured buffer — the track's true start,
@@ -194,21 +209,28 @@ final class SystemAudioRecorder {
     /// CAF needs no finalization pass, so a crash mid-meeting loses nothing
     /// already written).
     func start(writingTo url: URL, scope: Scope = .everything) throws {
+        // A timed-out driver can still be inside the system call. Never open a second one over it.
+        guard Self.starting.try() else { throw CancellationError() }
+        defer { Self.starting.unlock() }
         guard !isRecording else { return }
 
         let (description, objects) = Self.describe(scope)
         self.scope = objects.isEmpty ? .everything : scope
         tappedObjects = objects
 
+        guard !isSealed else { throw CancellationError() }
         var newTapID = AudioObjectID(kAudioObjectUnknown)
         let status = AudioHardwareCreateProcessTap(description, &newTapID)
         guard status == noErr else { throw RecorderError.tapCreationFailed(status) }
         tapID = newTapID
 
         do {
+            guard !isSealed else { throw CancellationError() }
             try createAggregateDevice(tapUUID: description.uuid)
             let format = try tapStreamFormat()
+            guard !isSealed else { throw CancellationError() }
             file = try makeFile(url: url, format: format)
+            guard file != nil else { throw CancellationError() }
             try installIOProc(format: format)
         } catch {
             cleanup()
@@ -564,10 +586,12 @@ final class SystemAudioRecorder {
                     return input.buffer
                 }
                 if let error { throw error }
+                guard converted.frameLength > 0 else { return }
                 try file.write(from: converted)
             } else {
                 try file.write(from: outgoing)
             }
+            state.withLock { $0.wroteAudio = true }
             liveAudio.forward(outgoing)
         } catch {
             FileHandle.standardError.write(Data("system track write failed: \(error)\n".utf8))

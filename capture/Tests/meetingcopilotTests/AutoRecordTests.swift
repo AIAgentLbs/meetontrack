@@ -84,7 +84,7 @@ struct AutoStopCountdownTests {
         let controller = AutoRecordController(
             settings: settings, calendar: nil, loadSettings: { settings },
             checkMic: { _ in .init(active: active, names: [], families: [], allHolders: []) },
-            now: { clock }, skips: { [] }, microphone: { .granted })
+            now: { clock }, skips: { [] })
         controller.currentSession = { session }
         controller.stopRecording = { reason, _ in stops.append(reason); session = nil }
         controller.onCountdownChange = { prompt = $0 }
@@ -150,7 +150,7 @@ struct AutoStopCountdownTests {
         let controller = AutoRecordController(
             settings: settings, calendar: nil, loadSettings: { settings },
             checkMic: { _ in .init(active: active, names: [], families: [], allHolders: []) },
-            now: { clock }, skips: { [] }, microphone: { .granted })
+            now: { clock }, skips: { [] })
         controller.currentSession = { session }
         controller.stopRecording = { stopped = $0; waited = $1; session = nil }
         controller.startRecording = { _, _ in starts += 1 }
@@ -520,6 +520,48 @@ struct NoCallAudioStopTests {
         func bestMatch(for date: Date) -> CalendarWatcher.Meeting? { events.first }
     }
 
+    @Test("A failed start retries the same calendar event or held Chrome mic", arguments: [true, false])
+    @MainActor
+    func retryFailedStart(calendarOnly: Bool) {
+        var clock = Date()
+        var settings = Config.AutoRecordSettings()
+        settings.calendar = calendarOnly
+        settings.micActivity = !calendarOnly
+        settings.startDelay = 5
+        let calendar = CalendarStub()
+        calendar.events = [.init(id: "A", title: "Call", start: clock, end: clock.addingTimeInterval(600),
+                                 attendees: [], remoteAttendees: [], link: nil, looksLikeCall: true)]
+        var mic = MicActivityMonitor.Result(active: true, names: ["Chrome"], families: ["com.google.Chrome"],
+                                            allHolders: ["Chrome"])
+        let controller = AutoRecordController(settings: settings, calendar: calendar, loadSettings: { settings },
+                                              checkMic: { _ in mic }, now: { clock }, skips: { [] })
+        var starts: [RecordingSession.Trigger] = []
+        controller.startRecording = { trigger, _ in starts.append(trigger) }
+        controller.tick()
+        clock.addTimeInterval(5)
+        controller.tick()
+        let expected: RecordingSession.Trigger = calendarOnly ? .calendar : .micActivity
+        #expect(starts == [expected])
+        controller.noteStartFailure()
+        clock.addTimeInterval(5)
+        controller.tick()
+        #expect(starts == [expected])
+        clock.addTimeInterval(25)
+        controller.tick()
+        #expect(starts == [expected, expected])
+        controller.noteManualStop()
+        mic = .unavailable
+        clock.addTimeInterval(60)
+        controller.tick()
+        clock.addTimeInterval(60)
+        controller.tick()
+        mic = .init(active: true, names: ["Chrome"], families: ["com.google.Chrome"], allHolders: ["Chrome"])
+        controller.tick()
+        clock.addTimeInterval(10)
+        controller.tick()
+        #expect(starts.count == 2)
+    }
+
     @Test(arguments: ["output", "calendar", "manual", "max-duration", "skip"])
     @MainActor
     func restartWithHeldMic(_ scenario: String) throws {
@@ -650,7 +692,7 @@ struct NoCallAudioStopTests {
     @Test("An automatic start without microphone access notifies once and still records")
     @MainActor
     func testDeniedMicrophoneNotifiesOnAutoStart() {
-        for state in [SetupPermissions.State.denied, .granted] {
+        for state in [RecordingSession.MicStart.denied, .started] {
             var clock = Date(timeIntervalSince1970: 1_800_000_000)
             var starts = 0
             var notices = 0
@@ -664,13 +706,13 @@ struct NoCallAudioStopTests {
                 },
                 now: { clock },
                 skips: { [] },
-                microphone: { state },
                 notifyMicrophoneMissing: { notices += 1 })
             controller.startRecording = { _, _ in starts += 1 }
 
             controller.tick()
             clock.addTimeInterval(settings.startDelay + 5)
             controller.tick()
+            controller.noteMicrophoneStart(state)
 
             #expect(starts == 1)
             #expect(notices == (state == .denied ? 1 : 0))

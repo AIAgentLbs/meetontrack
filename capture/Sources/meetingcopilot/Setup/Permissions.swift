@@ -10,7 +10,7 @@ import Foundation
 /// process that asked for it, so a wizard run from a shell teaches the system
 /// that *Terminal* may record — and meetingcopilot, started by launchd, then records a
 /// full-length silent file with nothing to show for it (.issues/rca-002).
-/// Everything here is called from the setup window, in the daemon.
+/// Setup and recording share the same requests in the running app.
 @MainActor
 enum SetupPermissions {
     /// What we can say about one permission. `unknown` is not laziness: for
@@ -23,9 +23,26 @@ enum SetupPermissions {
         case unknown
     }
 
+    /// Share a pending prompt with setup and reuse its answer if TCC still says notDetermined.
+    @MainActor
+    final class Prompt {
+        private var request: Task<Bool, Never>?
+        var requested: Bool { request != nil }
+
+        func ask(_ prompt: @escaping @Sendable () async -> Bool) async -> Bool {
+            if let request { return await request.value }
+            let task = Task.detached { await prompt() }
+            request = task
+            return await task.value
+        }
+    }
+
+    private static let micPrompt = Prompt()
+    private static let calendarPrompt = Prompt()
+
     // MARK: - microphone
 
-    static func microphone() -> State {
+    nonisolated static func microphone() -> State {
         ThisTurn.answer("microphone") {
             switch AVCaptureDevice.authorizationStatus(for: .audio) {
             case .authorized: return State.granted
@@ -39,16 +56,16 @@ enum SetupPermissions {
     /// the answer. On a decided permission it returns what was decided without
     /// prompting — macOS wouldn't prompt again anyway.
     static func requestMicrophone() async -> State {
-        guard microphone() == .notAsked else { return microphone() }
-        _ = await AVCaptureDevice.requestAccess(for: .audio)
+        let state = await CaptureStart.blocking { microphone() }
+        guard state == .notAsked else { return state }
+        let granted = await micPrompt.ask { await AVCaptureDevice.requestAccess(for: .audio) }
         ThisTurn.forget()
-        let answer = microphone()
-        return answer
+        return granted ? .granted : .denied
     }
 
     // MARK: - calendar
 
-    static func calendar() -> State {
+    nonisolated static func calendar() -> State {
         ThisTurn.answer("calendar") {
             switch EKEventStore.authorizationStatus(for: .event) {
             case .fullAccess: return State.granted
@@ -66,11 +83,15 @@ enum SetupPermissions {
     /// "allowed", and the same process goes on reporting `notDetermined` until
     /// it is launched again. The request's own answer is the only fresh one
     /// there is, which is what `CalendarWatcher` has always relied on.
-    static func requestCalendar() async -> State {
-        guard calendar() == .notAsked else { return calendar() }
-        let store = EKEventStore()
-        let granted = (try? await store.requestFullAccessToEvents()) ?? false
-        return granted ? .granted : calendar()
+    static func requestCalendar(allowPrompt: Bool = true) async -> State {
+        let state = await CaptureStart.blocking { calendar() }
+        guard state == .notAsked else { return state }
+        guard allowPrompt || calendarPrompt.requested else { return state }
+        let granted = await calendarPrompt.ask {
+            let store = EKEventStore()
+            return (try? await store.requestFullAccessToEvents()) ?? false
+        }
+        return granted ? .granted : .denied
     }
 
     // MARK: - launch at login
@@ -148,29 +169,30 @@ enum SetupPermissions {
     /// same button both asks and verifies.
     static func testSystemAudio() async -> SystemAudioResult {
         let recorder = SystemAudioRecorder()
-        let scratch = FileManager.default.temporaryDirectory
-            .appendingPathComponent("meetingcopilot-tap-test-\(UUID().uuidString).caf")
-        defer { try? FileManager.default.removeItem(at: scratch) }
-
-        do {
-            // Everything, not the call apps: the thing making a noise in a
-            // moment is meetingcopilot itself.
-            try recorder.start(writingTo: scratch, scope: .everything)
-        } catch {
-            return .refused("\(error)")
+        let result: SystemAudioResult? = await CaptureStart.bounded {
+            await CaptureStart.blocking {
+                let scratch = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("meetingcopilot-tap-test-\(UUID().uuidString).caf")
+                defer { try? FileManager.default.removeItem(at: scratch) }
+                do {
+                    try recorder.start(writingTo: scratch, scope: .everything)
+                } catch is CancellationError { return .refused(CaptureStart.noAudio) }
+                catch { return .refused(String(describing: error)) }
+                if !recorder.isSealed { playTone(for: recorder) }
+                recorder.stop()
+                return recorder.lastSoundAt == nil ? .silent : .heard
+            }
         }
-
-        await playTone()
-        recorder.stop()
-
-        let result: SystemAudioResult = recorder.lastSoundAt == nil ? .silent : .heard
-        return result
+        if result == nil { recorder.seal() }
+        if result == .heard { SetupState.rememberSystemAudioHeard() }
+        else { SetupState.forgetSystemAudioHeard() }
+        return result ?? .refused(CaptureStart.noAudio)
     }
 
     /// A short, quiet tone through the default output. Quiet because someone
     /// is sitting in front of the machine, short because the tap only needs
     /// one buffer above the noise floor to prove itself.
-    private static func playTone(seconds: Double = 0.9, frequency: Double = 440) async {
+    nonisolated private static func playTone(for recorder: SystemAudioRecorder, seconds: Double = 0.9, frequency: Double = 440) {
         let engine = AVAudioEngine()
         let player = AVAudioPlayerNode()
         let output = engine.outputNode.inputFormat(forBus: 0)
@@ -202,16 +224,11 @@ enum SetupPermissions {
         do { try engine.start() } catch { return }
         defer { engine.stop() }
 
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            player.scheduleBuffer(buffer, at: nil, options: []) {
-                continuation.resume()
-            }
-            player.play()
-        }
-        // The tap's buffers arrive a little behind the audio that produced
-        // them; stopping the recorder the instant playback ends can lose the
-        // very thing we played.
-        try? await Task.sleep(for: .milliseconds(400))
+        guard !recorder.isSealed else { return }
+        player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
+        player.play()
+        // Include the tap's delivery lag without relying on a playback completion callback.
+        Thread.sleep(forTimeInterval: seconds + 0.4)
     }
 
     // MARK: - System Settings

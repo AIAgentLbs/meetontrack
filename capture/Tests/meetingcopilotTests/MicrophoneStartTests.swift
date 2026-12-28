@@ -114,4 +114,108 @@ struct MicrophoneStartTests {
         #expect(RecordingSession.captureProblems(
             expectsFarEnd: true, micHeard: false, farEnd: nil, micRecorded: false) == ["mic_not_recorded"])
     }
+
+    @Test("Only tracks that wrote audio reach transcription")
+    func oneTrack() {
+        #expect(RecordingSession.recordedFiles(mic: true, system: false) == ["mic": "mic.caf"])
+        #expect(RecordingSession.recordedFiles(mic: false, system: true) == ["system": "system.caf"])
+        #expect(RecordingSession.recordedFiles(mic: true, system: true).count == 2)
+        #expect(RecordingSession.recordedFiles(mic: false, system: false).isEmpty)
+        #expect(RecordingSession.captureProblems(
+            expectsFarEnd: true, micHeard: false, farEnd: nil, systemFailed: true) == ["far_end_not_recorded"])
+    }
+
+    @Test("An unanswered microphone prompt is inside the deadline")
+    func unansweredPrompt() async {
+        let calls = Counter()
+        let result = await RecordingSession.startMicrophone(
+            status: .notDetermined,
+            requestAccess: { try? await Task.sleep(for: .seconds(2)); return false },
+            timeout: 0.1, start: { calls.bump() }, late: { _ in })
+        #expect(result == .timedOut)
+        #expect(calls.count == 0)
+    }
+
+    @Test("Setup, auto and manual starts share one prompt per grant, including a refusal")
+    @MainActor
+    func onePromptPerGrant() async {
+        let mic = SetupPermissions.Prompt()
+        let calendar = SetupPermissions.Prompt()
+        let calls = Counter()
+        async let first = mic.ask { calls.bump(); return false }
+        async let second = mic.ask { calls.bump(); return false }
+        let answers = await [first, second]
+        #expect(answers == [false, false])
+        let retry = await mic.ask { calls.bump(); return true }
+        let other = await calendar.ask { calls.bump(); return true }
+        #expect(!retry && other)
+        #expect(calls.count == 2)
+    }
+
+    @Test("A started driver with no written buffers gets only the remainder of the deadline")
+    func headerIsNotATrack() {
+        #expect(CaptureStart.waiting(audioWritten: false, driverStarted: true, expired: false))
+        #expect(!CaptureStart.waiting(audioWritten: false, driverStarted: true, expired: true))
+        #expect(!CaptureStart.waiting(audioWritten: true, driverStarted: true, expired: false))
+        #expect(!CaptureStart.waiting(audioWritten: false, driverStarted: false, expired: false))
+    }
+
+    @Test("Stop, doctor and permissions answer while a capture worker is blocked")
+    @MainActor
+    func stopDuringStart() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = try RecordingSession(root: root)
+        try Data(count: 4096).write(to: session.dir.appendingPathComponent("system.caf"))
+        let entered = AsyncStream<Void>.makeStream()
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let returned = Counter()
+        let pending = Task { @MainActor in
+            await session.start(timeout: 0.2, status: { .denied }) {
+                entered.continuation.yield(())
+                entered.continuation.finish()
+                _ = release.wait(timeout: .now() + 5)
+                returned.bump()
+            }
+        }
+        for await _ in entered.stream { break }
+        guard case .warn = DoctorReport.checkLiveRecording(root).status else {
+            Issue.record("doctor missed the in-progress manifest")
+            return
+        }
+        #expect(PermissionsCommand.report(microphone: .notAsked, heardAt: nil, now: Date())
+            == ["microphone": "unknown", "call_audio": "unknown"])
+        var acknowledged = false
+        RecordRequest.handle("R stop", live: nil, reply: { id, answer in
+            acknowledged = id == "R" && answer == .done
+        }, act: { action in
+            #expect(acknowledged && action == .stop)
+            #expect(!session.stop())
+        })
+        #expect(!FileManager.default.fileExists(atPath: session.dir.path))
+        #expect(await pending.value == .denied)
+        #expect(returned.count == 0)
+        release.signal()
+        for _ in 0..<100 where returned.count == 0 { try? await Task.sleep(for: .milliseconds(20)) }
+        #expect(returned.count == 1)
+        #expect(!session.systemRunning && !session.hasAudio)
+        #expect(RecordingSession.inProgress(root: root).isEmpty)
+    }
+
+    @Test("A tap that returns without writing audio cannot leave an empty recording")
+    @MainActor
+    func noBuffers() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = try RecordingSession(root: root)
+        let url = session.dir.appendingPathComponent("system.caf")
+        let mic = await session.start(timeout: 0.1, status: { .denied }) {
+            try Data(count: 4096).write(to: url)
+        }
+        #expect(mic == .denied)
+        #expect(!session.hasAudio)
+        #expect(!session.stop(reason: "start-failed"))
+        #expect(!FileManager.default.fileExists(atPath: session.dir.path))
+    }
 }

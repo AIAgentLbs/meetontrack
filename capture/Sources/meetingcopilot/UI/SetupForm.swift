@@ -185,6 +185,7 @@ final class SetupForm: NSObject {
     /// `auto_record.enabled`, and a form showing yesterday's answer is worse
     /// than no form at all.
     func reload() {
+        systemAudio = SetupPermissions.rememberedSystemAudio(heardAt: SetupState.systemAudioHeardAt())
         refresh()
     }
 
@@ -455,7 +456,6 @@ final class SetupForm: NSObject {
         audioRow.working(localised("playing a tone…", "играет тон…"))
         let result = await SetupPermissions.testSystemAudio()
         systemAudio = result
-        if result == .heard { SetupState.rememberSystemAudioHeard() }
         switch result {
         case .heard:
             break

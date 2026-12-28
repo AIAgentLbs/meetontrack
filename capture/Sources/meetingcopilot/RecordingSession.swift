@@ -20,16 +20,6 @@ struct RecordingInProgress: Sendable {
 /// audio, and two tracks give free two-party diarization.
 @MainActor
 final class RecordingSession {
-    enum StartFailure: Error, CustomStringConvertible {
-        case systemAudio(Error)
-
-        var description: String {
-            switch self {
-            case .systemAudio(let error): return "system audio: \(error)"
-            }
-        }
-    }
-
     /// Manual recordings are never discarded and only the duration limit can end one automatically.
     enum Trigger: String {
         case manual
@@ -145,32 +135,43 @@ final class RecordingSession {
     private nonisolated let halted = HaltFlag()
     /// A microphone start that outlived the watchdog was adopted after all.
     var onMicrophoneAdopted: (() -> Void)?
-    static let micStartTimeout: TimeInterval = 10
+    private(set) var systemRunning = false
 
-    /// Start the far-end track. The microphone starts separately, in
-    /// `startMicrophone()`, so a hanging CoreAudio call can never freeze the
-    /// app (MEETONTRACK-189 P0-4).
-    func start() throws {
-        // Point the tap at the call app when we know it. Everything else the
-        // Mac plays — music, notifications, the video you open afterwards —
-        // then stays out of both the transcript and the auto-record loop's
-        // idea of whether the far end is still talking.
+    var hasAudio: Bool { mic.wroteAudio || system.wroteAudio }
+
+    /// MEETONTRACK-185. Neither grant may hold up capture of the other track.
+    func start() async -> MicStart {
         let scope: SystemAudioRecorder.Scope =
-            (Config.systemAudioScope() == "app" && !tapFamilies.isEmpty)
-                ? .apps(tapFamilies)
-                : .everything
-        // The marker must precede capture. A kill after either recorder starts
-        // must leave enough information for crash recovery to adopt the audio.
+            (Config.systemAudioScope() == "app" && !tapFamilies.isEmpty) ? .apps(tapFamilies) : .everything
+        let url = dir.appendingPathComponent("system.caf")
+        return await start(
+            timeout: CaptureStart.timeout,
+            status: { AVCaptureDevice.authorizationStatus(for: .audio) },
+            openTap: { [system] in try system.start(writingTo: url, scope: scope) })
+    }
+
+    func start(timeout: TimeInterval, status: @escaping @Sendable () -> AVAuthorizationStatus,
+               openTap: @escaping @Sendable () throws -> Void) async -> MicStart {
         writeManifest()
-        do {
-            try system.start(writingTo: dir.appendingPathComponent("system.caf"), scope: scope)
-        } catch {
-            try? FileManager.default.removeItem(
-                at: dir.appendingPathComponent(Self.manifestFile))
-            throw StartFailure.systemAudio(error)
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        async let microphone = startMicrophone(status: status, timeout: timeout)
+        await startSystem(timeout: timeout, openTap: openTap)
+        let result = await microphone
+        while !stopped && CaptureStart.waiting(
+            audioWritten: hasAudio, driverStarted: systemRunning || microphoneRunning,
+            expired: ContinuousClock.now >= deadline
+        ) {
+            try? await Task.sleep(for: .milliseconds(50))
         }
-        stallWatchdog = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.system.checkStall() }
+        if !stopped && hasAudio { watchTracks() }
+        return result
+    }
+
+    private func watchTracks() {
+        if systemRunning {
+            stallWatchdog = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.system.checkStall() }
+            }
         }
         watchdog = Timer.scheduledTimer(
             withTimeInterval: Self.watchdogInterval, repeats: true
@@ -182,10 +183,29 @@ final class RecordingSession {
         }
     }
 
-    /// Start the microphone track off the main thread, after checking the
-    /// grant, behind a `micStartTimeout` watchdog. A missing grant, a failure
-    /// or a timeout leaves the far-end track recording; the caller says so.
-    func startMicrophone() async -> MicStart {
+    private func startSystem(timeout: TimeInterval, openTap: @escaping @Sendable () throws -> Void) async {
+        let result = await CaptureStart.bounded(timeout: timeout, late: { [system] (result: MicStart) in
+            if result == .started { Thread.detachNewThread { system.stop() } }
+        }) { [halted] in
+            await CaptureStart.blocking { () -> MicStart in
+                guard !halted.isSet else { return .denied }
+                do { try openTap(); return .started }
+                catch { return .failed(String(describing: error)) }
+            }
+        } ?? .timedOut
+        guard !stopped else {
+            if result == .started { Thread.detachNewThread { [system] in system.stop() } }
+            return
+        }
+        systemRunning = result == .started
+        if !systemRunning {
+            system.seal()
+            FileHandle.standardError.write(Data("system audio: \(Self.describe(result))\n".utf8))
+        }
+    }
+
+    private func startMicrophone(status: @escaping @Sendable () -> AVAuthorizationStatus,
+                                 timeout: TimeInterval) async -> MicStart {
         let mic = self.mic
         let url = dir.appendingPathComponent("mic.caf")
         // The mic track follows the same call the tap does: the microphone
@@ -193,15 +213,22 @@ final class RecordingSession {
         // not always the system default.
         let families = tapFamilies
         let result = await Self.startMicrophone(
-            status: AVCaptureDevice.authorizationStatus(for: .audio),
-            requestAccess: { await AVCaptureDevice.requestAccess(for: .audio) },
-            timeout: Self.micStartTimeout,
+            status: status(),
+            requestAccess: { [halted] in
+                guard !halted.isSet else { return false }
+                return await SetupPermissions.requestMicrophone() == .granted
+            },
+            timeout: timeout,
             start: { [halted] in
                 guard !halted.isSet else { throw CancellationError() }
                 try mic.start(writingTo: url, callApps: families)
             },
-            late: { [weak self] error in
-                Task { @MainActor in self?.microphoneStartedLate(error: error) }
+            late: { [weak self, mic] error in
+                guard error == nil else { return }
+                Task { @MainActor in
+                    guard let self, !self.stopped else { mic.stop(); return }
+                    self.microphoneStartedLate()
+                }
             })
         if stopped {
             // Stopped while the start was in flight: put the engine down again.
@@ -222,9 +249,7 @@ final class RecordingSession {
     }
 
     /// A start that outlived the watchdog finally returned.
-    private func microphoneStartedLate(error: Error?) {
-        guard error == nil else { return }
-        if stopped { mic.stop(); return }
+    private func microphoneStartedLate() {
         micState = .running
         FileHandle.standardError.write(Data("mic: started late, adopted\n".utf8))
         onMicrophoneAdopted?()
@@ -232,47 +257,27 @@ final class RecordingSession {
 
     /// The microphone start, as pure control flow: preflight the grant, run
     /// `start` on a background thread, and give up waiting after `timeout`.
-    /// `late` receives the outcome of a start that returned after the timeout.
+    /// A late success still needs adoption or teardown after Stop.
     nonisolated static func startMicrophone(
-        status: AVAuthorizationStatus,
-        requestAccess: @Sendable () async -> Bool,
+        status: @autoclosure @escaping @Sendable () -> AVAuthorizationStatus,
+        requestAccess: @escaping @Sendable () async -> Bool,
         timeout: TimeInterval,
         start: @escaping @Sendable () throws -> Void,
         late: @escaping @Sendable (Error?) -> Void
     ) async -> MicStart {
-        switch status {
-        case .denied, .restricted: return .denied
-        case .notDetermined: guard await requestAccess() else { return .denied }
-        default: break
-        }
-        final class Once: @unchecked Sendable {
-            private let lock = NSLock()
-            private var taken = false
-            func claim() -> Bool {
-                lock.lock(); defer { lock.unlock() }
-                if taken { return false }
-                taken = true
-                return true
+        await CaptureStart.bounded(timeout: timeout, late: { (result: MicStart) in
+            if result == .started { late(nil) }
+        }) {
+            switch await CaptureStart.blocking(status) {
+            case .authorized: break
+            case .notDetermined: guard await requestAccess() else { return .denied }
+            default: return .denied
             }
-        }
-        let once = Once()
-        // Dedicated threads, not the shared pool: a busy pool must not be able
-        // to delay the watchdog, and a hung start must not hold a pool thread.
-        return await withCheckedContinuation { continuation in
-            Thread.detachNewThread {
-                var failure: Error?
-                do { try start() } catch { failure = error }
-                if once.claim() {
-                    continuation.resume(returning: failure.map { .failed(String(describing: $0)) } ?? .started)
-                } else {
-                    late(failure)
-                }
+            return await CaptureStart.blocking {
+                do { try start(); return .started }
+                catch { return .failed(String(describing: error)) }
             }
-            Thread.detachNewThread {
-                Thread.sleep(forTimeInterval: timeout)
-                if once.claim() { continuation.resume(returning: .timedOut) }
-            }
-        }
+        } ?? .timedOut
     }
 
     /// Delete a session folder whose tracks hold nothing beyond their headers
@@ -292,8 +297,17 @@ final class RecordingSession {
     /// A CAF with nothing in it: the header AVAudioFile writes before audio.
     nonisolated static let headerOnlyBytes: Int64 = 4096
 
+    /// The transcriber must never be given a missing file or an empty CAF header.
+    nonisolated static func recordedFiles(mic: Bool, system: Bool) -> [String: String] {
+        var files: [String: String] = [:]
+        if mic { files["mic"] = "mic.caf" }
+        if system { files["system"] = "system.caf" }
+        return files
+    }
+
     /// Stop both tracks, write meta.json, and drop the in-progress manifest.
-    func stop(reason: String = "manual", meetingID: String? = nil) {
+    @discardableResult
+    func stop(reason: String = "manual", meetingID: String? = nil) -> Bool {
         stallWatchdog?.invalidate()
         stallWatchdog = nil
         watchdog?.invalidate()
@@ -304,8 +318,20 @@ final class RecordingSession {
         onFarEndProblem = nil
         onMicrophoneAdopted = nil
         if pausedSince != nil { resume() }
-        if case .running = micState { mic.stop() } else { mic.seal() }
-        system.stop()
+        if microphoneRunning { mic.stop() } else { mic.seal() }
+        if systemRunning && hasAudio {
+            system.stop()
+        } else {
+            system.seal()
+            if systemRunning { Thread.detachNewThread { [system] in system.stop() } }
+            systemRunning = false
+        }
+        guard hasAudio else {
+            if !Self.removeIfNothingRecorded(dir) {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(Self.manifestFile))
+            }
+            return false
+        }
 
         let ended = Date()
         let iso = ISO8601DateFormatter()
@@ -316,19 +342,20 @@ final class RecordingSession {
         let systemStart = system.firstBufferAt ?? startedAt
         let earliest = min(micStart, systemStart)
 
+        let files = Self.recordedFiles(mic: mic.wroteAudio, system: system.wroteAudio)
         var meta: [String: Any] = [
             "started": iso.string(from: startedAt),
             "ended": iso.string(from: ended),
             "duration_seconds": Int(ended.timeIntervalSince(startedAt)),
-            "files": ["mic": "mic.caf", "system": "system.caf"],
-            "start_offset_ms": [
+            "files": files,
+            "start_offset_ms": files.count == 2 ? [
                 "mic": Int(micStart.timeIntervalSince(earliest) * 1000),
                 "system": Int(systemStart.timeIntervalSince(earliest) * 1000),
-            ],
+            ] : files.mapValues { _ in 0 },
             "trigger": trigger.rawValue,
             "stop_reason": reason,
             "system_audio": {
-                if case .apps(let families) = system.scope {
+                if systemRunning, case .apps(let families) = system.scope {
                     return "app: " + families.sorted().joined(separator: ", ")
                 }
                 return "all"
@@ -350,13 +377,7 @@ final class RecordingSession {
         case .starting: meta["mic_start"] = "still-starting"
         case .notRunning(let outcome): meta["mic_start"] = Self.describe(outcome)
         }
-        if !micRecorded {
-            // No microphone track to transcribe: list only the far end, or the
-            // transcriber stops on a file that was never written.
-            meta["files"] = ["system": "system.caf"]
-            meta["start_offset_ms"] = ["system": 0]
-        }
-        if !system.recoveryEvents.isEmpty { meta["system_recoveries"] = system.recoveryEvents }
+        if systemRunning, !system.recoveryEvents.isEmpty { meta["system_recoveries"] = system.recoveryEvents }
         // Every route change the mic track survived: headphones connecting,
         // AirPods leaving an ear, a call app taking the device. Each one is a
         // seam in the track, and a transcript that goes strange after one is
@@ -369,7 +390,7 @@ final class RecordingSession {
 
         Self.write(meta: meta, to: dir)
         try? FileManager.default.removeItem(at: dir.appendingPathComponent(Self.manifestFile))
-
+        return true
     }
 
     /// Attach/detach optional live-ASR consumers without touching the durable
@@ -431,7 +452,7 @@ final class RecordingSession {
     /// samples, and a browser keeps a silent stream open after a call.
     var callTrackStalled: Bool { trackStalled.contains("system") }
     private(set) var callAppHasOutput = false
-    var pendingRecoveryAttempts: Int? { system.pendingRecoveryAttempts }
+    var pendingRecoveryAttempts: Int? { systemRunning ? system.pendingRecoveryAttempts : nil }
 
     /// When live recognition last turned microphone audio into words. Words,
     /// not level: room noise moves the level meter but is not you talking
@@ -452,7 +473,7 @@ final class RecordingSession {
     /// The far end has carried nothing audible all session (see
     /// `SystemAudioRecorder.farEndProblem`). Vetoes the no-call-audio stop.
     func farEndProblem(now: Date = Date()) -> SystemAudioRecorder.FarEndProblem? {
-        system.farEndProblem(sessionStartedAt: startedAt, now: now)
+        system.isSealed ? .neverHeard : system.farEndProblem(sessionStartedAt: startedAt, now: now)
     }
 
     /// Told when the far end turns out not to be recorded while you talk, and
@@ -468,24 +489,17 @@ final class RecordingSession {
     /// is up: the far end was never heard in a call while you were heard.
     nonisolated static func captureProblems(
         expectsFarEnd: Bool, micHeard: Bool, farEnd: SystemAudioRecorder.FarEndProblem?,
-        micRecorded: Bool = true
+        micRecorded: Bool = true, systemFailed: Bool = false
     ) -> [String] {
         // A missing microphone is said in the report too, not only in meta.
         (micRecorded ? [] : ["mic_not_recorded"])
-            + (expectsFarEnd && micHeard && farEnd != nil ? ["far_end_not_recorded"] : [])
+            + (systemFailed || (expectsFarEnd && micHeard && farEnd != nil) ? ["far_end_not_recorded"] : [])
     }
 
     private func currentCaptureProblems(now: Date) -> [String] {
         Self.captureProblems(
             expectsFarEnd: expectsFarEnd, micHeard: mic.lastSoundAt != nil,
-            farEnd: farEndProblem(now: now), micRecorded: micRecorded)
-    }
-
-    /// The microphone track holds audio: it is running, or a start that never
-    /// finished its bookkeeping already wrote buffers (review round 3).
-    private var micRecorded: Bool {
-        if case .running = micState { return true }
-        return mic.firstBufferAt != nil
+            farEnd: farEndProblem(now: now), micRecorded: mic.wroteAudio, systemFailed: system.isSealed)
     }
 
     // MARK: - discarding
@@ -735,7 +749,7 @@ final class RecordingSession {
             }
         }
 
-        followCallApp(now: now)
+        if systemRunning { followCallApp(now: now) }
         noticeFarEndProblem(now: now)
 
         // Which microphone is the right one is not settled once at the start.
@@ -760,7 +774,7 @@ final class RecordingSession {
 
     private var manifestOffsetsWritten = false
 
-    private func noticeFarEndProblem(now: Date) {
+    func noticeFarEndProblem(now: Date) {
         // Only the far-end problem raises this warning; a missing microphone has its own.
         let problem = currentCaptureProblems(now: now).contains("far_end_not_recorded")
             ? farEndProblem(now: now) : nil
@@ -768,6 +782,7 @@ final class RecordingSession {
         reportedFarEndProblem = problem
         // This warning replaces the later, vaguer one below.
         if problem != nil { farEndWarningShown = true }
+        if problem == .silentTap { SetupState.forgetSystemAudioHeard() }
         onFarEndProblem?(problem)
     }
 

@@ -104,9 +104,10 @@ final class MicRecorder: @unchecked Sendable {
         }
     }
 
-    private var engine = AVAudioEngine()
+    private lazy var engine = AVAudioEngine()
     private let liveAudio = LiveAudioBufferRelay()
     private var url: URL?
+    private static let starting = NSLock()
     private(set) var isRecording = false
     private var requestedVoiceProcessing = false
     private var initialVoiceProcessing = false
@@ -145,8 +146,11 @@ final class MicRecorder: @unchecked Sendable {
         var restarts: [Restart] = []
         /// Set by `seal()`: no file is opened or written from then on.
         var sealed = false
+        var wroteAudio = false
     }
     private let state = OSAllocatedUnfairLock(initialState: LockedState())
+
+    var wroteAudio: Bool { state.withLock { $0.wroteAudio } }
 
     private var file: AVAudioFile? {
         get { state.withLock { $0.file } }
@@ -279,6 +283,9 @@ final class MicRecorder: @unchecked Sendable {
     /// through `follow(callApps:)` when the session's idea of the call
     /// changes.
     func start(writingTo url: URL, callApps: [String] = []) throws {
+        // A timed-out driver can still be inside the system call. Never open a second one over it.
+        guard Self.starting.try() else { throw CancellationError() }
+        defer { Self.starting.unlock() }
         guard !isRecording else { return }
         startGate.beginStart()
         self.url = url
@@ -416,6 +423,9 @@ final class MicRecorder: @unchecked Sendable {
             }
         }
         let inputFormat = input.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            throw RecorderError.formatUnsupported(inputFormat)
+        }
 
         // One explicit mono client format. With voice processing this is the
         // Voice I/O boundary format on both sides of the duplex unit — never
@@ -453,6 +463,7 @@ final class MicRecorder: @unchecked Sendable {
         }
 
         if existing == nil {
+            guard !state.withLock({ $0.sealed }) else { throw CancellationError() }
             do {
                 file = try AVAudioFile(
                     forWriting: url!,
@@ -469,6 +480,7 @@ final class MicRecorder: @unchecked Sendable {
         }
         attachedReusingFile = existing != nil
 
+        guard !state.withLock({ $0.sealed }) else { throw CancellationError() }
         engine.prepare()
         do {
             try engine.start()
@@ -566,6 +578,7 @@ final class MicRecorder: @unchecked Sendable {
         }
         do {
             try file.write(from: outgoing)
+            if outgoing.frameLength > 0 { state.withLock { $0.wroteAudio = true } }
             liveAudio.forward(outgoing)
         } catch {
             FileHandle.standardError.write(Data("mic track write failed: \(error)\n".utf8))
