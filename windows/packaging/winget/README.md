@@ -15,9 +15,10 @@ Its manifests passed local Windows validation. Isolated install, upgrade, and un
 tests could not run because no isolated Windows environment was available; the PR
 remains a draft pending Microsoft validation results.
 
-Each Windows release has a
-three-file manifest set: version, installer, and default locale. The submitted
-0.6.1 manifests use the repository's currently recommended schema, 1.12.0.
+These manifests install upstream Amanu. For MeetOnTrack, see the
+[Windows instructions](../../../INSTALL.md#windows).
+Each version here has a version, installer and default locale manifest.
+The 0.6.1 manifests use schema 1.12.0.
 
 The installer is the public, signed Velopack Setup from the version-specific
 GitHub release. Installation is per user. Silent installation does not launch
@@ -74,7 +75,7 @@ Copy only the three YAML files for one version to
 PR titled `New package: FandsSoftware.Amanu version <version>` (or `Update:` for
 subsequent releases). Follow the current contribution checklist and PR template.
 
-For every new Windows release, update all three `PackageVersion` values,
+For a new Amanu manifest, update all three `PackageVersion` values,
 installer URL, SHA-256, and release-notes URL. Confirm current installer switches,
 minimum OS, and Apps & Features metadata, then repeat the Windows checks. Do
 not replace an old version's URL with a moving latest-download redirect.

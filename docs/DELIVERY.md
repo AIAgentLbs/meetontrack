@@ -5,12 +5,16 @@ existing Telegram connection independently. New installations are local-only;
 existing explicitly configured destinations retain their previous behavior.
 Connecting an account does not enable delivery. Context-search permissions are
 separate from report delivery. Disabling a channel stops future sends and pending
-retries, not a request already accepted by its provider.
+retries, not a request already accepted by its provider. Delivery requires a
+final transcript and waits at least two minutes after the call. Automatic
+delivery normally waits another 30 seconds once the report is ready or edited.
 
 ## Email and Google
 
-Email can use Gmail or SMTP. The recipient is separate from the sender account;
-the report PDF is attached, so Drive is not required. SMTP requires TLS or
+Email can use Gmail or SMTP. The recipient is separate from the sender account.
+Email and Telegram attach the PDF or, if unavailable, a single HTML file.
+Drive waits for the PDF and uploads it with the HTML, report images and
+available transcript text (up to 4,000 lines). SMTP requires TLS or
 STARTTLS, an explicit username, sender and a provider-supported password or app
 password. New installations suggest SMTP in the form without enabling email;
 existing Gmail configurations retain their provider. Passwords are stored in
@@ -49,8 +53,8 @@ alternative. See [Google's app-password instructions](https://support.google.com
 ### Own Google OAuth client (advanced, optional)
 
 1. Create/select your own Google Cloud project. Enable Gmail API for email,
-   Drive API for report storage, and Calendar/Docs/Sheets APIs if using those
-   context sources. Configure the OAuth consent screen and add your account as
+   Drive API for report storage, and Gmail, Drive, Calendar, Docs and Sheets APIs
+   for context search. Configure the OAuth consent screen and add your account as
    a test user if the app is in Testing.
 2. Create an OAuth client with application type **Desktop app** and download its
    JSON. Web clients and service-account JSON are rejected.
@@ -75,8 +79,13 @@ file; MeetOnTrack does not delete it. Sign-in uses a temporary IPv4 loopback lis
 state validation and PKCE; it expires after five minutes. Token exchange and
 refresh go directly to Google. Wrong-account authorization is rejected. Delivery
 and context use separate explicit permission groups and never fall back to an
-ambient developer account. Read-only context responses are bounded to 2 MiB and
+ambient developer account. Read-only OAuth context responses are bounded to 2 MiB and
 cached only in memory; changing sources clears cached results.
+
+Gmail delivery requests send access and optional permission to modify mail.
+MeetOnTrack can mark a report sent to yourself unread in your inbox.
+If it detects a bounced PDF sent to others, it resends with Drive links
+or an HTML attachment.
 
 Choosing report storage requests Google's full Drive scope, because the user may
 choose an existing destination folder. The UI states that permission explicitly;
@@ -96,34 +105,31 @@ new real account or acceptance on a clean Windows machine. Those remain release 
 Settings → Report storage and delivery → Twenty CRM takes the CRM address
 (`https://crm.example.com`) and an API key from Twenty (Settings → APIs &
 Webhooks). The key is stored in macOS Keychain / Windows DPAPI, never in
-`delivery.json`, logs or the page. **Check** makes one read call and saves
-nothing. Until an address and a key are saved, nothing about the CRM appears in
-the app.
+`delivery.json` or logs. **Check** reads the people list and deal field
+definitions without saving the draft.
 
-- **Before and during a call** the AI sees the CRM records of the calendar
-  attendees: person, company, open deals (stage, next step, close date; never
-  the amount) and the last five note titles. Kept in memory for 10 minutes, never
-  stored with the recording.
+- **Before and during a call**, enabling CRM notes also lets the AI see
+  matching people, companies, open deals (stage, next step, close date) and
+  up to five recent note titles and excerpts per company. Live analysis
+  reuses results for up to 10 minutes.
 - **After a call** (with "Add a meeting note to the CRM" on) one note per
   meeting goes to the single open deal of the matched company or person,
-  otherwise to the company, otherwise to the person, and is linked to all of
-  them. It holds decisions, agreements and open questions plus the MeetOnTrack
-  meeting id; the transcript stays on the computer. If the deal has a text
+  otherwise to the company, otherwise to the person. The app also tries to
+  link the company and up to ten matched people. The note contains the meeting ID
+  and decisions, agreements and open questions, or summary points if these are
+  missing. The CRM does not receive the full transcript. If the deal has a text
   field `nextStep`, it is set from the agreements.
-- **How the record is found**, in order: a record picked earlier for the same
-  attendee email, company email domain or recurring meeting title; people by
-  attendee email or full name; companies whose website matches an attendee's
-  email domain (public mail such as gmail.com or mail.ru is skipped); a company
-  or open deal named in the meeting title, calendar title or participant names
-  (whole words, legal forms like LLC/ООО and quotes ignored, names under three
-  characters skipped). The same lookup feeds the context before a call.
-- **No guessing.** Several deals or no match: the report shows "Choose a CRM
-  record" with a search; nothing is written until a record is picked. The pick
-  is remembered in `~/.config/meeting-copilot/twenty-records.json` (record ids
-  only, no CRM content); if that record is later deleted, the report says so and
-  asks again.
-- **Stage** is only proposed ("Move to X"), from the workspace's own stages, and
-  changes only on that click.
+- **Matching** starts with a manual choice, then a CRM link in the memo or
+  event, then a previous choice. The app looks up people by email or full name.
+  If none match, it checks company websites against attendee email domains,
+  excluding public mail providers. Finally it checks meeting and calendar
+  titles and participant names for a company or open deal.
+- **If there is no unique match**, choose a record, create one or select
+  **No CRM**. The app remembers record IDs and types by email, domain or
+  meeting title in `~/.config/meeting-copilot/twenty-records.json`.
+  If that record is later deleted, the report asks again.
+- **Stage** suggestions can send transcript text to your chosen AI.
+  The stage changes only when you accept a suggestion.
   Stages and the `nextStep` field come from the data model when the key may read
   it, otherwise from the workspace's OpenAPI schema (`/rest/open-api/core`), so a
   key without settings access still gets stage suggestions.
@@ -135,30 +141,31 @@ the app.
   and never deletes CRM data. An expired or revoked key shows "The CRM key
   expired or was revoked".
 
-Live check (key on stdin, never on the command line; `test-note` creates a
-note on the given deal, reads it back and soft-deletes it):
+For a live check, set `KEY_FILE` to the path of a key file outside the repository.
+The key is read from stdin. Set `DEAL_ID` to a test deal ID for `test-note`.
+It creates a note, links it to the deal, reads it back and soft-deletes it.
 
 ```sh
-python3 copilot/web/twenty_crm.py check --url https://crm.example.com < key.txt
-python3 copilot/web/twenty_crm.py probe --url https://crm.example.com --email person@example.com < key.txt
-python3 copilot/web/twenty_crm.py test-note --url https://crm.example.com --opportunity <deal-id> < key.txt
+python3 copilot/web/twenty_crm.py check --url https://crm.example.com < "$KEY_FILE"
+python3 copilot/web/twenty_crm.py probe --url https://crm.example.com --email person@example.com < "$KEY_FILE"
+python3 copilot/web/twenty_crm.py test-note --url https://crm.example.com --opportunity "$DEAL_ID" < "$KEY_FILE"
 ```
 
 ## Manual retry
 
-Open Meetings → select a meeting → Report → Retry email delivery (or the Drive
-or Telegram equivalent). Only the selected channel runs. A finished, processed
-meeting, an existing PDF and an enabled channel are required. Repeating a sent or
-uncertain request requires confirmation. A durable request ID prevents browser
+Open Past calls → select a meeting → Report → Retry email delivery (or the Drive
+or Telegram equivalent). Only the selected channel runs. You need a finished meeting,
+a final transcript, a current PDF or standalone HTML report and an enabled channel.
+Repeating a sent or uncertain request requires confirmation. A durable request ID prevents browser
 retries from duplicating a request; uncertainty is written before dispatch.
 Provider acknowledgements survive report regeneration in a separate local
 delivery-receipts.json file. Uncertain email and Telegram outcomes are not
-auto-retried. A Telegram timeout or malformed acknowledgement is not reported
-as rejection: it requires an explicit retry with confirmation.
+auto-retried. A bot upload timeout requires confirmation. A malformed bot
+reply can count as a failure and trigger another send.
 
 Newly enabled channels do not automatically backfill old meetings. Their reports
-can be sent explicitly from the library. Automatic retries retain the existing
-recent-report window.
+can be sent explicitly from the library. The retry loop allows up to three
+attempts within three days of the first send.
 
 Telegram (MEETONTRACK-135) goes to the user's own bot: in @BotFather `/newbot`,
 paste the token in Settings, Connect Telegram, open the bot and press Start, then
@@ -170,7 +177,7 @@ the user confirms it. After that Check never changes the recipient; a new token
 starts a new pairing. Requests go only to https://api.telegram.org (an opener
 with no other scheme handlers). Delivery calls the Bot API
 (`telegram_bot.py`, standard library only, the same on macOS and Windows) and
-sends the local PDF with the title, date and any Drive links, even if Drive is
+sends the report with the title, date and any Drive links, even if Drive is
 off. A timeout during the upload is "unknown" and not retried automatically; a
 revoked token is "auth_required". The older Telethon setup (`telegram_account`
 and `telegram_config` in delivery.json, `telegram_delivery.py`) still works for
@@ -195,14 +202,7 @@ node --check copilot/web/app.js
 node scripts/test-delivery-ui.cjs
 ```
 
-The isolated preview can exercise real UI/API validation with a stubbed provider:
-
-```sh
-python3 scripts/preview-first-run.py --port 43992 --delivery-fixture
-```
-
-It uses disposable synthetic state and never sends a real report. Regression
-coverage includes disabled channels, account changes, no backfill, attachment
+Regression coverage includes disabled channels, account changes, no backfill, attachment
 cwd, durable receipts, explicit resend confirmation, repeated request IDs, draft
 SMTP checks and credential non-disclosure. Live SMTP and Windows DPAPI acceptance
 require an actual configured test account and Windows host; mocks are not proof
@@ -234,5 +234,4 @@ OAuth protocol claims above were checked against Google primary documentation
 and one independent Gemini-family pass on 2026-10-19; this was not a three-model
 consensus. Security and runtime assertions come from source/tests, not model votes.
 
-Notification polling is not automatic update installation; see
-[UPDATES.md](UPDATES.md) for the separate release blocker.
+See [UPDATES.md](UPDATES.md) for update checks and installation.

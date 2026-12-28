@@ -1,9 +1,8 @@
 # Meeting library
 
-Approved behavior: the library is the default view outside a call. During capture
-it is hidden by default and available through **Meetings** as a non-modal drawer.
-Manually opened history is not dismissed by polling. Closing it does not reopen
-it on the next poll. A real transition to a completed call returns to the library.
+Open **Past calls** to browse the library. It opens as a drawer during capture
+and fills the window otherwise. Starting a call closes it. Outside a call the
+default view is Home or, for two hours after a call ends, the call summary.
 
 Browsing never binds the live AI session to an archived meeting, resets a call,
 changes recording, submits an analysis request, or clears an unsent note. Browser
@@ -35,17 +34,14 @@ The correction field updates only the selected completed meeting's overview.
 It does not modify PDFs, delivered reports, global preferences, or live assistant
 state. There is no background AI call when merely browsing a meeting.
 
-The worker uses a separate session of the AI tool, model, effort and speed chosen
-for summary rewrites in Getting started (Codex, Claude Code or a local Ollama).
+The worker uses a separate session of the AI chosen in Getting started.
 Without a usable choice the rewrite does not run and the previous result is kept.
-The call starts in an empty working directory with no repositories: Codex runs
-with a read-only permissions profile, approval `never` and its tools disabled;
-Claude Code runs restricted with no tools, no user settings and no MCP servers;
-Ollama receives only the prompt. It reuses the chosen tool's existing sign-in, so
-a cloud account's own policies still apply. It is not an API-only strict
-single-purpose inference boundary; the UI discloses this.
+The worker passes no repository paths. Codex uses a read-only permissions
+profile with approval `never` and its tools disabled. Claude Code runs with
+no tools, user settings or MCP servers.
 
-The prompt contains bounded selected-meeting material and the current overview.
+The chosen AI receives your instructions, the meeting title, the current
+overview, the transcript and journal notes.
 One job runs at a time. At commit, the meeting must still be completed and its
 source signature unchanged. Results preserve manual titles and record model,
 source signature and timestamp locally. Failure retains the previous result.

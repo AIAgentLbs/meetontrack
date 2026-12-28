@@ -159,8 +159,7 @@ try {
     [IO.File]::WriteAllText("$InstallRoot\current.json",(@{version=$version;directory=$destination}|ConvertTo-Json),$utf8)
     Stop-OtherVersions $destination -KeepCapture:$NoLaunch
     if(-not $NoShortcuts){
-        # AI is optional; never pin/install an obsolete CLI or change an existing
-        # user's auth. The first-run assistant offers installation and a live check.
+        # AI is optional. Getting started can check the chosen AI connection.
         $shell=New-Object -ComObject WScript.Shell
         $shortcut=$shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs')) 'MeetOnTrack.lnk'))
         $shortcut.TargetPath="$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"

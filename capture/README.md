@@ -1,13 +1,14 @@
-# Meeting Copilot Capture
+# MeetOnTrack Capture
 
-Native macOS capture and transcription component for Meeting Copilot by
+Native macOS capture and transcription component for MeetOnTrack by
 AI Agent Labs. It captures microphone and system audio without joining the
 meeting as a bot and publishes an atomic local transcript snapshot for the
 loopback-only copilot UI.
 
 ## Build
 
-Requires macOS 15, Xcode command-line tools and Swift 6.
+Build from `capture/` with Swift 6 and the macOS 26 SDK. The deployment
+target is macOS 15. `make app` also needs CMake.
 
 ```sh
 swift test
@@ -38,7 +39,7 @@ swift test \
   -Xlinker -rpath -Xlinker "$CLT/Library/Developer/usr/lib"
 ```
 
-`scripts/check-language-switching.sh` adds the same flags automatically when
+The [language check](../scripts/check-language-switching.sh) adds the same flags automatically when
 the Command Line Tools are selected. With full Xcode selected they are not
 needed.
 Microphone and Screen & System Audio Recording permissions are granted by the
@@ -55,9 +56,9 @@ created with user-only permissions.
 
 ## Configuration reference
 
-Settings are stored in `~/.config/meeting-copilot/config.json`. The setup and
-settings windows expose the same schema; API-key settings contain file paths,
-not credentials to paste into this documentation.
+Settings are stored in `~/.config/meeting-copilot/config.json`. In the assistant,
+Getting started saves the AI choice in `ai.choice` and the speech engine, model
+and language in `stt.choice`.
 
 - Automatic capture: `auto_record.enabled`, `auto_record.mic_activity`,
   `auto_record.calendar`, `auto_record.start_delay_seconds`,
@@ -67,17 +68,11 @@ not credentials to paste into this documentation.
 - Audio/storage: `system_audio`, `system_audio_clock`, `mic_voice_processing`,
   `offline_echo_cancellation`, `keep_audio`, `recordings_dir`.
 - Recognition: `transcription.enabled`, `live_transcription.enabled`,
-  `transcription.engine`, `transcription.cloud`, `transcription.language`,
-  `transcription.model`, `transcript_echo_filter`,
-  `transcription.assemblyai.api_key_path`,
-  `transcription.assemblyai.speech_model`, `transcription.openai.model`.
-- Summaries: `summary.enabled`, `summary.backend`, `summary.model`,
-  `summary.openai_model`, `summary.ollama_model`, `summary.language`,
-  `summary.api_key_path`, `summary.openai_api_key_path`.
+  `transcript_echo_filter`, `transcription.assemblyai.api_key_path`.
+- Summaries: `summary.enabled`, `summary.language`.
+  Legacy key paths are `summary.api_key_path` and `summary.openai_api_key_path`.
 - Context and speakers: `calendar`, `calendar_provider`,
-  `speaker_names.enabled`, `user_name`, `speaker_names.backend`,
-  `speaker_names.model`. The `backend` and `*model` keys are legacy: the AI is
-  chosen once in Getting started (`ai.choice`) and they are carried over once.
+  `speaker_names.enabled`, `user_name`.
 - Interface/behavior: `interface_language`, `dock_icon`, `menu_bar_icon`,
   `window`, `on_stop`.
 

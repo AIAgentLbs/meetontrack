@@ -231,7 +231,7 @@ target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 PY
 fi
 
-# Up to 0.1.18 a launchd agent ran the web service from separate copies of
+# Up to 0.1.20 a launchd agent ran the web service from separate copies of
 # Python and web/ in $SHARE. The app runs its own now. Stop the agent so the
 # port is free, but delete nothing of the old version until the new app has
 # proved itself: a failure from here on restores it and restarts its agent.
@@ -276,7 +276,7 @@ fi
 
 # Commit: the new app runs. The previous copies are deleted with "$tmp", and
 # only the old program files go: recordings, archive, reports, models and
-# every setting stay untouched.
+# settings stay, except the retired usage reporting ones removed above.
 committed=true
 if [[ "$agent_stopped" == true ]]; then
   rm -f "$AGENTS/$LABEL.plist"

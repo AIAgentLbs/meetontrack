@@ -37,22 +37,21 @@ and the official release page. Dismissal persists across service restarts; notes
 remain accessible in Settings. Notes are rendered as plain text, never as HTML.
 This is an in-app notice, not an OS notification.
 
-**Install** (`POST /api/updates/install`, same Host/Origin checks as every POST, and an
-`Origin` header is required, so only the app's own page starts an install):
+**Install** uses `POST /api/updates/install`. Both `Host` and `Origin` must
+use `127.0.0.1` or `localhost` and the service port.
 
 1. The server accepts only the version it currently offers (newer than the
    installed one, matching platform and channel). The browser cannot name a URL.
    Before installing, the release list is fetched again: a cached offer that GitHub no
    longer lists is not installed.
-2. During a recording (live status `recording`, `paused`, `loading` or
-   `overloaded`, the states `install.ps1` also refuses, or while a capture marker
-   `.recording.json` has a live owner, whatever recognition reports) the update is scheduled
-   and the notice says it installs after the call. The 30-second release loop
-   starts it once the recording ends. It never interrupts a recording.
+2. The update waits if the live file is less than five minutes old and says
+   `recording`, `paused`, `loading` or `overloaded`. It also waits while a
+   `.recording.json` marker has a live owner. The service checks every 30 seconds.
+   A saved request survives a restart if the same version is still on offer.
 3. The server downloads the official installer of exactly that release from the
    release tag: `https://raw.githubusercontent.com/AIAgentLbs/meetontrack/vX.Y.Z/install.sh`
-   (Mac) or `.../windows-vX.Y.Z/scripts/windows/install.ps1` (Windows). Redirects
-   are refused. The script must pin that tag (`VERSION="vX.Y.Z"` /
+   (Mac) or `https://raw.githubusercontent.com/AIAgentLbs/meetontrack/windows-vX.Y.Z/scripts/windows/install.ps1`
+   (Windows). A different final URL is rejected. The script must pin that tag (`VERSION="vX.Y.Z"` /
    `releases/download/windows-vX.Y.Z/`), so a tag cannot install an older
    release (exactly one such line, naming that tag). The script is written to a new
    owner-only folder. The installer pins and verifies the package SHA-256 itself. The
@@ -67,11 +66,13 @@ This is an in-app notice, not an OS notification.
      started meanwhile. If Capture keeps running (kept recording, or Automation
      denied) nothing is installed and the notice offers Try again; no SIGTERM.
      Then it runs `install.sh` (which opens the new app and waits for its
-     service, or restores the old version on failure) and `meeting-copilot` to
+     service) and `meeting-copilot` to
      open the assistant window of whatever is installed now.
-5. The page reloads itself when the service version changes. If the installer
-   fails, the old version keeps working; the notice says so in plain words with
-   **Try again**, and details stay in the log. A service that restarts with an
+5. The page reloads when the service version changes unless it has pending edits.
+   If the new Mac app fails its startup check, the installer restores the
+   previous version only if the new app quits. Windows switches `current.json`
+   before launch. A failed update offers **Try again** and logs details.
+   A service that restarts with an
    `installing` record but an older version reports the failure the same way.
 
 Settings keeps the platform-specific installer command with a copy button as a
@@ -110,7 +111,8 @@ the bundle therefore updates the native app, web UI and Python together. The
 first move to this layout needs the installer once: it retires the
 `com.aiagentlbs.meeting-copilot` agent and deletes `~/.local/share/meeting-copilot`
 `python/`, `web/`, `release.json` and the three helpers in `bin/` only after the
-new app is in place; data and settings there are untouched. Sparkle itself
+new app is in place. The installer also removes retired usage reporting settings
+and files. Sparkle itself
 stays disabled. Windows ZIP installs are not registered with Velopack, so the
 recorder has no in-app Velopack check (removed in MEETONTRACK-81); its tray, like
 the Mac menu without Sparkle, offers no "Check for updates", and updates go through

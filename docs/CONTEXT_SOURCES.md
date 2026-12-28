@@ -14,9 +14,11 @@ Git repositories are optional and continue to use the existing project selector.
 4. Disconnect the source to exclude it from subsequent requests. This resets the
    reasoning thread on the next question without deleting visible chat or files.
 
-The preference file stores paths only, not file copies or a document index.
+The preference file stores folder IDs, names and paths.
 Sources remain connected across meetings until removed. Retrieval reads current
-contents on each question/analysis; there is no background folder polling.
+files when searching. Search is read-only. Your own memo or calendar event naming a
+[knowledge hub](INTEGRATIONS.md#knowledge-hub-call-outcome-in-your-notes)
+can also cause MeetOnTrack to write files, commit and push changes.
 Relevant excerpts are passed to the configured AI, which may be a cloud service.
 A request already sent cannot be recalled by disconnecting its source.
 
@@ -31,46 +33,50 @@ folders whose contents the AI is allowed to read.
 ## Google Drive
 
 Google is opt-in; connect/disconnect the account and enable Drive in Settings.
-Calendar and Gmail remain independent switches. Access uses the existing `gws`
-read-only broker, with no file uploads or local document copies.
+Calendar and Gmail remain independent switches. Search uses your Google OAuth
+client or a selected `gws` profile. The AI can propose a query from the question
+and transcript. Google receives the query. Matching excerpts can go to the AI.
 
 Up to five search hits are returned. For the first two hits, Google Docs text
 excerpts or Google Sheets first-sheet `A1:Z80` values can be read. Other formats,
 missing permissions and API failures retain the title/link but are explicitly
 labelled metadata-only. Returned excerpts are bounded and do not prove exhaustive
-coverage. Results remain in memory for at most ten minutes; changing sources
-clears them. Disconnect does not log out shared `gws` used for report delivery.
+coverage. The AI can use the latest results for up to ten minutes. A new search
+or a change of sources clears them. Disconnect does not log out shared `gws`
+used for report delivery.
 
 ## Install the calendar reader (gws)
 
-Home reads today's and tomorrow's Google Calendar events through `gws`, the
-[Google Workspace CLI](https://github.com/googleworkspace/cli). MeetOnTrack only
-reads the calendar. It never changes an event.
+Home reads today's and tomorrow's events without changing them. It can also
+read your Gmail sender names and addresses to identify you. On Windows or
+without a named `gws` profile, grant context access with
+[your own Google OAuth client](DELIVERY.md#own-google-oauth-client-advanced-optional)
+and skip to step 3.
 
 1. Install `gws` as its [installation guide](https://github.com/googleworkspace/cli#installation)
    describes. With Homebrew the package is `googleworkspace-cli`. The Homebrew
    package named `gws` is a different tool.
-2. Sign `gws` in to the Google account whose calendar MeetOnTrack should read, as
-   its [authentication guide](https://github.com/googleworkspace/cli#authentication)
-   describes.
-3. Reopen MeetOnTrack. If Home then says the calendar is not connected, click
-   **Connect the calendar** and tick **Calendar** in the **Google: mail, calendar, files** section.
+2. Sign in with the selected profile (`gws-personal` or `gws-work`).
+   MeetOnTrack cannot use a default `gws` login alone.
+3. In Settings, open **Google: mail, calendar, files**. Click **Connect Google**
+   if needed and tick **Calendar**.
 
 <a id="ru-calendar"></a>
 ## Программа для чтения календаря (по-русски)
 
-Главный экран MeetOnTrack берет сегодняшние и завтрашние звонки из Google Календаря через
-небольшую программу от Google, `gws` (Google Workspace CLI). MeetOnTrack только читает
-календарь и никогда не меняет события.
+Главный экран показывает события на сегодня и завтра и не меняет их.
+Чтобы узнать вас, приложение может прочитать ваши имена и адреса отправителя
+в Gmail. Если у вас Windows или нет отдельного профиля `gws`, разрешите чтение
+контекста через [свой OAuth-клиент Google](DELIVERY.md#own-google-oauth-client-advanced-optional)
+и перейдите к шагу 3.
 
 1. Установите `gws` по [инструкции](https://github.com/googleworkspace/cli#installation).
    Через Homebrew пакет называется `googleworkspace-cli`. Пакет Homebrew с именем `gws` -
    это другая программа.
-2. Войдите в `gws` под тем Google-аккаунтом, чей календарь нужен MeetOnTrack, как описано
-   в [инструкции по входу](https://github.com/googleworkspace/cli#authentication).
-3. Перезапустите MeetOnTrack. Если главный экран пишет, что календарь не подключен,
-   нажмите **Подключить календарь** и отметьте **Календарь** в разделе
-   **Google: почта, календарь, файлы**.
+2. Войдите через выбранный профиль (`gws-personal` или `gws-work`).
+   Одного входа в `gws` по умолчанию недостаточно.
+3. В настройках откройте **Google: почта, календарь, файлы**. При необходимости
+   нажмите **Подключить Google** и отметьте **Календарь**.
 
 ## Regression checks
 
