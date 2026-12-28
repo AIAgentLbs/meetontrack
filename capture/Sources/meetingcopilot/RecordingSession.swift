@@ -30,8 +30,7 @@ final class RecordingSession {
         }
     }
 
-    /// What started this session. Manual recordings are never stopped or
-    /// discarded automatically: if you pressed the button, you meant it.
+    /// Manual recordings are never discarded and only the duration limit can end one automatically.
     enum Trigger: String {
         case manual
         case micActivity = "mic-activity"
@@ -430,6 +429,7 @@ final class RecordingSession {
     /// samples, and a browser keeps a silent stream open after a call.
     var callTrackStalled: Bool { trackStalled.contains("system") }
     private(set) var callAppHasOutput = false
+    var pendingRecoveryAttempts: Int? { system.pendingRecoveryAttempts }
 
     /// When live recognition last turned microphone audio into words. Words,
     /// not level: room noise moves the level meter but is not you talking

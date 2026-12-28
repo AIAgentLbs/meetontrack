@@ -96,6 +96,13 @@ final class SystemAudioRecorder {
     /// far end saying something. nil means nothing audible yet.
     var lastSoundAt: Date? { state.withLock { $0.lastSoundAt } }
 
+    /// Read the watchdog's recovery signal without waiting on the file queue.
+    var pendingRecoveryAttempts: Int? {
+        guard let lastRecoveryAt,
+              state.withLock({ ($0.lastAudibleAt ?? .distantPast) <= lastRecoveryAt }) else { return nil }
+        return recoveryAttempts
+    }
+
     /// False once a buffer arrived in a sample format we can't measure.
     var levelMeasurable: Bool { state.withLock { $0.levelMeasurable } }
 

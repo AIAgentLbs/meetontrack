@@ -3,6 +3,179 @@ import Testing
 
 @testable import meetingcopilot
 
+struct AutoStopCountdownTests {
+    private let start = Date(timeIntervalSince1970: 1_000)
+
+    @Test(arguments: ["max-duration", "silence", "no-call-audio", "calendar-event-ended", "call-ended"])
+    func expiresWithOriginalReason(_ reason: String) {
+        var countdown = AutoStopCountdown()
+        #expect(countdown.update(reasons: [reason], now: start) == nil)
+        #expect(countdown.pending?.deadline == start.addingTimeInterval(120))
+        let overlap = ["max-duration", reason]
+        #expect(countdown.update(reasons: overlap, now: start.addingTimeInterval(119)) == nil)
+        let stop = countdown.update(reasons: overlap, now: start.addingTimeInterval(120))
+        #expect(stop?.reason == reason)
+        #expect(stop?.elapsed == 120)
+        #expect(countdown.pending == nil)
+    }
+
+    @Test("Keep dismisses existing evidence until it clears, without disabling a new rule")
+    func keepAndRearm() {
+        var countdown = AutoStopCountdown()
+        let quiet = ["calendar-event-ended", "call-ended"]
+        #expect(countdown.update(reasons: quiet, now: start) == nil)
+        countdown.keepRecording(now: start)
+        #expect(countdown.pending == nil)
+        #expect(countdown.update(reasons: quiet, now: start.addingTimeInterval(180)) == nil)
+        #expect(countdown.pending == nil)
+        #expect(countdown.update(reasons: quiet + ["max-duration"], now: start.addingTimeInterval(181)) == nil)
+        #expect(countdown.pending?.reason == "max-duration")
+        #expect(countdown.update(reasons: [], now: start.addingTimeInterval(182)) == nil)
+        #expect(countdown.update(reasons: quiet, now: start.addingTimeInterval(183)) == nil)
+        #expect(countdown.pending?.reason == "calendar-event-ended")
+        #expect(countdown.pending?.deadline == start.addingTimeInterval(303))
+    }
+
+    @Test(arguments: ["silence", "no-call-audio"])
+    func evidenceGone(_ backstop: String) {
+        var countdown = AutoStopCountdown()
+        #expect(countdown.update(reasons: [backstop], now: start, micActive: true) == nil)
+        #expect(countdown.update(reasons: [], now: start.addingTimeInterval(30), micActive: true) == nil)
+        #expect(countdown.pending == nil)
+        #expect(countdown.update(reasons: [backstop], now: start.addingTimeInterval(31)) == nil)
+        #expect(countdown.update(reasons: ["call-ended"], now: start.addingTimeInterval(120)) == nil)
+        #expect(countdown.pending?.deadline == start.addingTimeInterval(240))
+        // Far-end sound without a new mic grab cancels even at expiry.
+        #expect(countdown.update(reasons: [], now: start.addingTimeInterval(240)) == nil)
+        #expect(countdown.pending == nil)
+    }
+
+    @Test("User Stop clears the deadline and any kept rule for the next recording")
+    func userStop() {
+        var countdown = AutoStopCountdown()
+        #expect(countdown.update(reasons: ["silence"], now: start) == nil)
+        countdown.keepRecording(now: start)
+        #expect(countdown.update(reasons: ["silence", "max-duration"], now: start.addingTimeInterval(1)) == nil)
+        #expect(countdown.pending?.reason == "max-duration")
+        countdown.reset()
+        #expect(countdown.pending == nil)
+        #expect(countdown.update(reasons: ["silence"], now: start.addingTimeInterval(121)) == nil)
+        #expect(countdown.pending?.reason == "silence")
+    }
+
+    @Test(arguments: ["call-ended", "calendar-event-ended", "max-duration", "manual", "web-stop", "keep", "keep-max"])
+    @MainActor
+    func controllerCountdown(_ scenario: String) throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var settings = Config.AutoRecordSettings()
+        let ceiling = scenario == "max-duration" || scenario == "keep-max"
+        settings.maxDuration = ceiling ? 60 : 3600
+        var clock = Date()
+        let context = scenario == "calendar-event-ended"
+            ? MeetingContext(scheduledStart: clock.addingTimeInterval(-3600), scheduledEnd: clock)
+            : .empty
+        var session: RecordingSession? = try RecordingSession(
+            root: root, context: context, trigger: ceiling ? .manual : .micActivity)
+        var active = false
+        var prompt: Date?
+        var stops: [String] = []
+        let controller = AutoRecordController(
+            settings: settings, calendar: nil, loadSettings: { settings },
+            checkMic: { _ in .init(active: active, names: [], families: [], allHolders: []) },
+            now: { clock }, skips: { [] }, microphone: { .granted })
+        controller.currentSession = { session }
+        controller.stopRecording = { reason, _ in stops.append(reason); session = nil }
+        controller.onCountdownChange = { prompt = $0 }
+
+        controller.tick()
+        clock.addTimeInterval(125)
+        controller.tick()
+        #expect(stops.isEmpty)
+        #expect(prompt == clock.addingTimeInterval(120))
+        clock.addTimeInterval(119)
+        switch scenario {
+        case "manual":
+            controller.noteManualStop()
+            session = nil
+        case "web-stop":
+            controller.notePause()
+            clock.addTimeInterval(1)
+            controller.tick()
+            #expect(stops.isEmpty)
+            controller.noteManualStop()
+            session = nil
+        case "keep":
+            controller.keepRecording()
+            active = true
+        case "keep-max":
+            controller.keepRecording()
+            clock.addTimeInterval(settings.maxDuration - 1)
+            controller.tick()
+            #expect(prompt == nil)
+            clock.addTimeInterval(1)
+            controller.tick()
+            #expect(prompt == clock.addingTimeInterval(120))
+            clock.addTimeInterval(120)
+            controller.tick()
+            #expect(stops == ["max-duration"])
+            return
+        default: break
+        }
+        clock.addTimeInterval(1)
+        controller.tick()
+        #expect(prompt == nil)
+        let automatic = ["call-ended", "calendar-event-ended", "max-duration"].contains(scenario)
+        #expect(stops == (automatic ? [scenario] : []))
+    }
+
+    @Test(arguments: ["call-ended", "calendar-event-ended"])
+    @MainActor
+    func nextCallCutsCountdownShort(_ reason: String) throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var settings = Config.AutoRecordSettings()
+        settings.silenceStop = 3600
+        let calendar = reason == "calendar-event-ended"
+        let context = calendar ? MeetingContext(scheduledEnd: Date()) : .empty
+        let first = try RecordingSession(root: root, context: context, trigger: .micActivity)
+        var session: RecordingSession? = first
+        var clock = first.startedAt
+        var active = false
+        var starts = 0
+        var stopped: String?
+        var waited: TimeInterval = 0
+        let controller = AutoRecordController(
+            settings: settings, calendar: nil, loadSettings: { settings },
+            checkMic: { _ in .init(active: active, names: [], families: [], allHolders: []) },
+            now: { clock }, skips: { [] }, microphone: { .granted })
+        controller.currentSession = { session }
+        controller.stopRecording = { stopped = $0; waited = $1; session = nil }
+        controller.startRecording = { _, _ in starts += 1 }
+        if !calendar {
+            clock.addTimeInterval(settings.minDuration)
+            controller.tick()
+        }
+        let quiet = calendar ? AutoRecordController.calendarEndQuiet : settings.stopDelay
+        clock = first.startedAt.addingTimeInterval(settings.minDuration + quiet + 1)
+        controller.tick()
+        #expect(controller.countdown.pending?.reason == reason)
+        active = true
+        clock.addTimeInterval(5)
+        controller.tick()
+        #expect(stopped == reason)
+        #expect(waited == 5)
+        #expect(!AutoRecordController.shouldDiscard(
+            trigger: first.trigger, reason: reason, duration: clock.timeIntervalSince(first.startedAt),
+            settings: settings, countdownElapsed: waited))
+        clock.addTimeInterval(settings.startDelay)
+        controller.tick()
+        #expect(starts == 1)
+    }
+}
+
 /// When an automatic recording is thrown away instead of kept.
 ///
 /// The rule is arithmetic, and the arithmetic was wrong for as long as it was
@@ -89,12 +262,13 @@ struct AutoRecordTests {
     /// minimum is kept and one second less is not.
     @Test("The minimum itself is kept and a second under it is not")
     func boundaryIsExclusive() {
+        let minimum = settings.stopDelay + AutoStopCountdown.duration + settings.minDuration
         #expect(!AutoRecordController.shouldDiscard(
             trigger: .micActivity, reason: "call-ended",
-            duration: settings.stopDelay + settings.minDuration, settings: settings))
+            duration: minimum, settings: settings, countdownElapsed: AutoStopCountdown.duration))
         #expect(AutoRecordController.shouldDiscard(
             trigger: .micActivity, reason: "call-ended",
-            duration: settings.stopDelay + settings.minDuration - 1, settings: settings))
+            duration: minimum - 1, settings: settings, countdownElapsed: AutoStopCountdown.duration))
     }
 
     /// "app-quit" and "max-duration" say only that we stopped the recording,
@@ -168,6 +342,42 @@ struct NoCallAudioStopTests {
         #expect(AutoRecordController.backstopStop(
             trigger: .micActivity, levelsMeasurable: true, callTrackStalled: true,
             micQuietFor: 1, farEndQuietFor: 5 * 3600, settings: settings) == nil)
+    }
+
+    @Test("Recovery protects only while retries remain and for at most two silence windows")
+    func recoveryIsBounded() {
+        #expect(AutoRecordController.backstopStop(
+            trigger: .micActivity, levelsMeasurable: true, pendingRecoveryAttempts: 2,
+            micQuietFor: 1, farEndQuietFor: 2 * window, settings: settings) == nil)
+        #expect(AutoRecordController.backstopStop(
+            trigger: .micActivity, levelsMeasurable: true, pendingRecoveryAttempts: 2,
+            micQuietFor: 1, farEndQuietFor: 2 * window + 1, settings: settings) == "no-call-audio")
+        #expect(AutoRecordController.backstopStop(
+            trigger: .micActivity, levelsMeasurable: true, pendingRecoveryAttempts: 3,
+            micQuietFor: 1, farEndQuietFor: window + 1, settings: settings) == "no-call-audio")
+        // A browser can hold both the mic and a silent output after the call. Room noise isn't speech.
+        #expect(AutoRecordController.backstopStop(
+            trigger: .micActivity, levelsMeasurable: true, pendingRecoveryAttempts: 3,
+            callAppHasOutput: true, callAppHoldsMic: true, micQuietFor: 1,
+            farEndQuietFor: 2 * window + 1, settings: settings) == "no-call-audio")
+        #expect(AutoRecordController.backstopStop(
+            trigger: .micActivity, levelsMeasurable: true, pendingRecoveryAttempts: 2,
+            micQuietFor: window + 1, farEndQuietFor: 7 * window, settings: settings) == "silence")
+    }
+
+    @Test("A bound event protects mic speech without live recognition or app output only while running")
+    func speakingDuringEvent() {
+        for trigger in [RecordingSession.Trigger.micActivity, .calendar] {
+            #expect(AutoRecordController.backstopStop(
+                trigger: trigger, levelsMeasurable: true, eventInProgress: true,
+                micQuietFor: 1, farEndQuietFor: 7 * window, settings: settings) == nil)
+            #expect(AutoRecordController.backstopStop(
+                trigger: trigger, levelsMeasurable: true, eventInProgress: false,
+                micQuietFor: 1, farEndQuietFor: 7 * window, settings: settings) == "no-call-audio")
+            #expect(AutoRecordController.backstopStop(
+                trigger: trigger, levelsMeasurable: true, eventInProgress: true,
+                micQuietFor: window + 1, farEndQuietFor: 7 * window, settings: settings) == "silence")
+        }
     }
 
     /// MEETONTRACK-138: a browser holds a silent output stream open after the
@@ -286,13 +496,16 @@ struct NoCallAudioStopTests {
             },
             now: { clock }, skips: { [] }, notifyMicrophoneMissing: {})
         controller.currentSession = { session }
-        controller.stopRecording = { stops.append($0); session = nil }
+        controller.stopRecording = { reason, _ in stops.append(reason); session = nil }
         controller.startRecording = { _, _ in starts += 1 }
 
         controller.tick()
         clock.addTimeInterval(settings.silenceStop + 5)
         controller.tick()
-        #expect(stops.count == 1)
+        #expect(stops.isEmpty)
+        clock.addTimeInterval(120)
+        controller.tick()
+        #expect(stops == ["silence"])
         for _ in 0..<12 {
             clock.addTimeInterval(5)
             controller.tick()
@@ -336,7 +549,7 @@ struct NoCallAudioStopTests {
             now: { clock }, skips: { skipped }, notifyMicrophoneMissing: {})
         controller.currentSession = { session }
         controller.startRecording = { trigger, _ in starts.append(trigger) }
-        controller.stopRecording = { _ in session = nil }
+        controller.stopRecording = { _, _ in session = nil }
         controller.tick()
         #expect(starts == [.calendar])
         session = try RecordingSession(root: root, trigger: .calendar)
@@ -345,6 +558,9 @@ struct NoCallAudioStopTests {
             session = nil
         } else {
             clock.addTimeInterval((scenario == "max-duration" ? settings.maxDuration : settings.silenceStop) + 5)
+            controller.tick()
+            #expect(session != nil)
+            clock.addTimeInterval(120)
             controller.tick()
             #expect(session == nil)
         }

@@ -1,6 +1,8 @@
 import Foundation
 
 enum CaptureRecoveryPolicy {
+    static let silenceAttemptLimit = 3
+
     // MEETONTRACK-280: only delivery from the current device ends backoff.
     struct Stall {
         var outputClock = false
@@ -29,7 +31,7 @@ enum CaptureRecoveryPolicy {
         // Quiet alone is ambiguous — the far end may simply be silent — so it
         // alone spends the attempt budget. A tap that never carried sound
         // counts from its first buffer.
-        return attempts < 3 && callHasOutput
+        return attempts < silenceAttemptLimit && callHasOutput
             && now.timeIntervalSince(lastAudibleAt ?? firstBufferAt) >= 20
     }
 }

@@ -576,6 +576,7 @@ final class AppController {
         window.onToggle = { [weak self] in self?.toggle() }
         window.onTogglePause = { [weak self] in self?.togglePause() }
         window.onToggleAutoRecord = { [weak self] in self?.toggleAutoRecord() }
+        window.onKeepRecording = { [weak self] in self?.autoRecord.keepRecording() }
         window.onToggleLive = { [weak self] enabled in self?.toggleLive(enabled) }
         window.onOpenFolder = { [weak self] in self?.openFolder() }
         window.onShowRecordings = { [weak self] in self?.showRecordings() }
@@ -596,8 +597,11 @@ final class AppController {
         autoRecord.startRecording = { [weak self] trigger, context in
             self?.startSession(trigger: trigger, context: context)
         }
-        autoRecord.stopRecording = { [weak self] reason in
-            self?.stopSession(reason: reason)
+        autoRecord.stopRecording = { [weak self] reason, elapsed in
+            self?.stopSession(reason: reason, countdownElapsed: elapsed)
+        }
+        autoRecord.onCountdownChange = { [weak self] deadline in
+            self?.window.updateStopCountdown(deadline)
         }
 
         // Adopt anything a crash left behind *before* the queue scans, so a
@@ -779,6 +783,7 @@ final class AppController {
     /// to happen when the quit came from ⌘Q or the Dock rather than from us.
     /// Idempotent: stopSession does nothing without a session.
     func finishForTermination() {
+        autoRecord.stop()
         stopSession(reason: "app-quit")
         LocalServer.shared.stop()
     }
@@ -793,6 +798,7 @@ final class AppController {
         case .toggle: toggle()
         case .pause, .resume, .relisten:
             guard let session else { return }
+            if action == .pause { autoRecord.notePause() }
             for effect in RecordRequest.effects(of: action, paused: session.isPaused) {
                 switch effect {
                 case .pause: setPaused(session, true)
@@ -996,7 +1002,7 @@ final class AppController {
         }
     }
 
-    private func stopSession(reason: String = "manual") {
+    private func stopSession(reason: String = "manual", countdownElapsed: TimeInterval = 0) {
         if let recordingActivity {
             ProcessInfo.processInfo.endActivity(recordingActivity)
             self.recordingActivity = nil
@@ -1025,9 +1031,11 @@ final class AppController {
         // once that wait is taken out is what gets compared.
         let settings = Config.autoRecord()
         if AutoRecordController.shouldDiscard(
-            trigger: session.trigger, reason: reason, duration: duration, settings: settings) {
+            trigger: session.trigger, reason: reason, duration: duration, settings: settings,
+            countdownElapsed: countdownElapsed) {
             let meeting = duration
-                - (AutoRecordController.trailingQuiet(for: reason, settings: settings) ?? 0)
+                - (AutoRecordController.trailingQuiet(
+                    for: reason, settings: settings, countdownElapsed: countdownElapsed) ?? 0)
             FileHandle.standardError.write(Data(
                 ("discarded \(session.dir.lastPathComponent): \(Int(meeting))s of meeting in "
                     + "\(Int(duration))s of recording is under the \(Int(settings.minDuration))s "
@@ -1157,6 +1165,11 @@ final class AppController {
     }
 
     private func tick() {
+        if let deadline = autoRecord.countdown.pending?.deadline {
+            // Recheck the evidence at expiry even if the five-second timer ran a little early.
+            if deadline <= Date() { autoRecord.tick() }
+            else { window.updateStopCountdown(deadline) }
+        }
         let decision = autoRecord.enabled ? autoRecord.lastDecision : nil
         menuBar.updateAutoRecord(enabled: autoRecord.enabled, decision: decision)
         window.updateAutoRecord(enabled: autoRecord.enabled, decision: decision)

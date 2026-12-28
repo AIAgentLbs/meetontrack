@@ -16,6 +16,7 @@ final class StatusWindow {
     var onToggle: (() -> Void)?
     var onTogglePause: (() -> Void)?
     var onToggleAutoRecord: (() -> Void)?
+    var onKeepRecording: (() -> Void)?
     var onToggleLive: ((Bool) -> Void)?
     var onOpenFolder: (() -> Void)?
     var onShowRecordings: (() -> Void)?
@@ -23,6 +24,8 @@ final class StatusWindow {
     var onShowSetup: (() -> Void)?
 
     private let panel: NSWindow
+    private var stopPanel: NSPanel?
+    private let countdownLabel = NSTextField(labelWithString: "")
     /// The rows, kept because the window's height is measured from them.
     private let rows = NSStackView()
     private let icon = NSImageView()
@@ -284,6 +287,38 @@ final class StatusWindow {
         panel.orderOut(nil)
     }
 
+    /// Stay over the call, including full-screen calls, without taking keyboard focus.
+    func updateStopCountdown(_ deadline: Date?) {
+        guard let deadline else {
+            stopPanel?.orderOut(nil)
+            stopPanel = nil
+            return
+        }
+        let time = AppController.format(max(0, ceil(deadline.timeIntervalSinceNow)))
+        countdownLabel.stringValue = localised("Recording stops in \(time)", "Запись остановится через \(time)")
+        guard stopPanel == nil else { return }
+
+        countdownLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium).tabularFigures
+        let keep = NSButton(title: localised("Keep recording", "Продолжить запись"),
+                            target: self, action: #selector(keepRecordingClicked))
+        let stack = NSStackView(views: [countdownLabel, keep])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.edgeInsets = NSEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
+        let prompt = NSPanel(contentRect: NSRect(origin: .zero, size: stack.fittingSize),
+                             styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+        prompt.title = ProductBrand.fullName
+        prompt.contentView = stack
+        prompt.level = .floating
+        prompt.hidesOnDeactivate = false
+        prompt.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        if let frame = NSScreen.main?.visibleFrame {
+            prompt.setFrameTopLeftPoint(NSPoint(x: frame.maxX - prompt.frame.width - 16, y: frame.maxY - 16))
+        }
+        stopPanel = prompt
+        prompt.orderFrontRegardless()
+    }
+
     func update(state: MenuBarController.State, elapsed: String?) {
         let recording = state != .idle
         if recording { startFailure = nil }
@@ -510,6 +545,7 @@ final class StatusWindow {
     @objc private func toggleClicked() { onToggle?() }
     @objc private func pauseClicked() { onTogglePause?() }
     @objc private func autoRecordClicked() { onToggleAutoRecord?() }
+    @objc private func keepRecordingClicked() { onKeepRecording?() }
     @objc private func liveClicked() { onToggleLive?(liveCheckbox.state == .on) }
     @objc private func liveRevealClicked() {
         liveRevealedAfterStop.toggle()

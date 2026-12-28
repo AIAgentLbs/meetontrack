@@ -8,6 +8,48 @@ protocol AutoRecordCalendar {
 
 extension CalendarWatcher: AutoRecordCalendar {}
 
+/// MEETONTRACK-203. Keep the original deadline and reason while its evidence
+/// holds, even if another rule becomes eligible during the countdown.
+struct AutoStopCountdown {
+    static let duration: TimeInterval = 120
+    fileprivate(set) var pending: (reason: String, deadline: Date)?
+    private(set) var durationRestartedAt: Date?
+    private var active = Set<String>()
+    private var kept = Set<String>()
+
+    mutating func update(
+        reasons: [String], now: Date, micActive: Bool = false
+    ) -> (reason: String, elapsed: TimeInterval)? {
+        active = Set(reasons)
+        kept.formIntersection(active)
+        if let pending {
+            // Both end rules require a free mic. A new grab starts a separate call.
+            let nextCall = micActive && (pending.reason == "call-ended" || pending.reason == "calendar-event-ended")
+            let stillActive = active.contains(pending.reason)
+            if nextCall || (stillActive && now >= pending.deadline) {
+                let elapsed = Self.duration + now.timeIntervalSince(pending.deadline)
+                reset()
+                return (pending.reason, max(0, elapsed))
+            }
+            if stillActive { return nil }
+        }
+        pending = reasons.first(where: { !kept.contains($0) }).map {
+            ($0, now.addingTimeInterval(Self.duration))
+        }
+        return nil
+    }
+
+    mutating func keepRecording(now: Date) {
+        guard pending != nil else { return }
+        // A second rule already true for the same quiet stretch isn't fresh evidence.
+        kept = active
+        if kept.remove("max-duration") != nil { durationRestartedAt = now }
+        pending = nil
+    }
+
+    mutating func reset() { self = Self() }
+}
+
 /// Decides on its own when a meeting starts and ends.
 ///
 /// Two independent triggers, either of which is enough: a call app opens the
@@ -22,8 +64,7 @@ extension CalendarWatcher: AutoRecordCalendar {}
 /// hard duration ceiling. mygranola shipped without the first one and produced
 /// three back-to-back recordings totalling about fifteen hours in one night.
 ///
-/// Manual recordings are never touched: if you pressed the button, only you
-/// decide when it stops.
+/// Only the duration ceiling applies to a manual recording.
 @MainActor
 final class AutoRecordController {
     /// Asks the owner for state and tells it what to do. Kept as callbacks so
@@ -31,7 +72,15 @@ final class AutoRecordController {
     /// and it lives in AppController.
     var currentSession: (() -> RecordingSession?)?
     var startRecording: ((RecordingSession.Trigger, MeetingContext) -> Void)?
-    var stopRecording: ((String) -> Void)?
+    var stopRecording: ((String, TimeInterval) -> Void)?
+    var onCountdownChange: ((Date?) -> Void)?
+    private(set) var countdown = AutoStopCountdown() {
+        didSet {
+            if oldValue.pending?.deadline != countdown.pending?.deadline {
+                onCountdownChange?(countdown.pending?.deadline)
+            }
+        }
+    }
 
     /// What the controller is thinking, for the menu. "Why didn't it record?"
     /// is otherwise a question you can only answer with a debugger.
@@ -42,6 +91,7 @@ final class AutoRecordController {
     var enabled: Bool {
         didSet {
             if !enabled {
+                countdown.reset()
                 lastDecision = localised("auto-record off", "автозапись выключена")
             }
             micActiveSince = nil
@@ -67,7 +117,6 @@ final class AutoRecordController {
     /// of the mic, or until Undo in MeetOnTrack removes it from the file.
     private var skippedCallStart: Date?
     private var lastCalendarCheck = Date.distantPast
-    private var currentEventEnd: Date?
 
     private static let tick: TimeInterval = 5
     /// A calendar query is the expensive part of the loop, and events don't
@@ -115,11 +164,17 @@ final class AutoRecordController {
     func stop() {
         timer?.invalidate()
         timer = nil
+        countdown.reset()
     }
+
+    func keepRecording() { countdown.keepRecording(now: now()) }
+
+    // Web Stop pauses first for Undo. An older deadline must not beat its manual stop.
+    func notePause() { countdown.pending = nil }
 
     /// The user started a recording by hand — don't treat it as ours.
     func noteManualStart() {
-        currentEventEnd = nil
+        countdown.reset()
         standDown = nil
     }
 
@@ -129,7 +184,7 @@ final class AutoRecordController {
     func noteManualStop() {
         standDown = .untilRelease
         micActiveSince = nil
-        currentEventEnd = nil
+        countdown.reset()
         if let event = calendar?.bestMatch(for: now()) {
             handledEventIDs.insert(event.id)
         }
@@ -140,6 +195,7 @@ final class AutoRecordController {
     func tick() {
         let settings = loadSettings()
         guard enabled, settings.enabled else {
+            countdown.reset()
             lastDecision = localised("auto-record off", "автозапись выключена")
             return
         }
@@ -158,6 +214,7 @@ final class AutoRecordController {
         if let session = currentSession?() {
             evaluateStop(session: session, settings: settings, now: now, mic: mic)
         } else {
+            countdown.reset()
             evaluateStart(settings: settings, now: now, mic: mic)
         }
     }
@@ -207,7 +264,6 @@ final class AutoRecordController {
             let started = calendar.justStarted(now: now, window: Self.calendarWindow)
             if let event = started.first(where: { !handledEventIDs.contains($0.id) }) {
                 handledEventIDs.insert(event.id)
-                currentEventEnd = event.end
                 lastDecision =
                     localised("started from calendar: ", "начала по календарю: ") + event.title
                 // The call app usually grabs the mic a moment after the event
@@ -241,7 +297,6 @@ final class AutoRecordController {
         }
         let event = calendar?.bestMatch(for: now)
         if let event { handledEventIDs.insert(event.id) }
-        currentEventEnd = event?.end
         lastDecision = localised(
             "started from mic activity (\(mic.names.first ?? "call app"))",
             "начала по микрофону (\(mic.names.first ?? "приложение звонка"))")
@@ -266,34 +321,54 @@ final class AutoRecordController {
         now: Date,
         mic: MicActivityMonitor.Result
     ) {
-        let elapsed = now.timeIntervalSince(session.startedAt)
+        var reasons: [String] = []
+        let durationStart = countdown.durationRestartedAt ?? session.startedAt
+        if now.timeIntervalSince(durationStart) >= settings.maxDuration {
+            reasons.append("max-duration")
+        }
+        if session.trigger == .manual {
+            lastDecision = localised("manual recording in progress", "идёт ручная запись")
+        } else {
+            let micIdleFor = micIdleSince.map { now.timeIntervalSince($0) } ?? 0
+            let farEndQuietFor = now.timeIntervalSince(session.lastSystemSoundAt ?? session.startedAt)
+            let start = session.context.scheduledStart
+            let end = session.context.scheduledEnd
+            if let reason = Self.backstopStop(
+                trigger: session.trigger, levelsMeasurable: session.levelsMeasurable,
+                callTrackStalled: session.callTrackStalled,
+                pendingRecoveryAttempts: session.pendingRecoveryAttempts,
+                eventInProgress: (start ?? .distantFuture) <= now && now < (end ?? .distantPast),
+                callAppHasOutput: session.callAppHasOutput, paused: session.isPaused,
+                farEndNeverHeard: session.farEndProblem(now: now) != nil,
+                micSpeechQuietFor: session.lastMicSpeechAt.map { now.timeIntervalSince($0) },
+                callAppHoldsMic: mic.active,
+                micQuietFor: now.timeIntervalSince(session.lastMicSoundAt ?? session.startedAt),
+                farEndQuietFor: farEndQuietFor, settings: settings) {
+                reasons.append(reason)
+            }
+            if let end, now > end.addingTimeInterval(120),
+               !mic.active, farEndQuietFor > Self.calendarEndQuiet {
+                reasons.append("calendar-event-ended")
+            }
+            if !mic.active, micIdleFor > settings.stopDelay, farEndQuietFor > settings.stopDelay {
+                reasons.append("call-ended")
+            }
+            lastDecision = mic.active
+                ? localised("meeting in progress", "идёт встреча")
+                : localised(
+                    "quiet for \(Int(min(micIdleFor, farEndQuietFor)))s",
+                    "тихо уже \(Int(min(micIdleFor, farEndQuietFor))) с")
+        }
 
-        // The ceiling applies to manual recordings too: whatever this is, it
-        // stopped being a meeting hours ago.
-        if elapsed > settings.maxDuration {
+        guard let stop = countdown.update(reasons: reasons, now: now, micActive: mic.active) else { return }
+        let reason = stop.reason
+        switch reason {
+        case "max-duration":
             lastDecision = localised(
                 "stopped at the duration ceiling", "остановила на пределе длительности")
             standDown = .untilRelease
             micActiveSince = nil
-            stopRecording?("max-duration")
-            return
-        }
-        guard session.trigger != .manual else {
-            lastDecision = localised("manual recording in progress", "идёт ручная запись")
-            return
-        }
-
-        let micQuietFor = now.timeIntervalSince(session.lastMicSoundAt ?? session.startedAt)
-        let farEndQuietFor = now.timeIntervalSince(session.lastSystemSoundAt ?? session.startedAt)
-
-        if let reason = Self.backstopStop(
-            trigger: session.trigger, levelsMeasurable: session.levelsMeasurable,
-            callTrackStalled: session.callTrackStalled,
-            callAppHasOutput: session.callAppHasOutput, paused: session.isPaused,
-            farEndNeverHeard: session.farEndProblem(now: now) != nil,
-            micSpeechQuietFor: session.lastMicSpeechAt.map { now.timeIntervalSince($0) },
-            callAppHoldsMic: mic.active,
-            micQuietFor: micQuietFor, farEndQuietFor: farEndQuietFor, settings: settings) {
+        case "silence", "no-call-audio":
             let minutes = Int(settings.silenceStop / 60)
             lastDecision = reason == "silence"
                 ? localised("stopped after \(minutes) min of silence",
@@ -303,33 +378,13 @@ final class AutoRecordController {
             standDown = .afterQuiet
             quietFamilies = []
             micActiveSince = nil
-            stopRecording?(reason)
-            return
-        }
-
-        // The scheduled meeting is over, the mic is free, and the far end has
-        // gone quiet: three agreeing signals, stop without waiting out the
-        // full idle delay.
-        if let end = currentEventEnd, now > end.addingTimeInterval(120),
-           !mic.active, farEndQuietFor > Self.calendarEndQuiet {
+        case "calendar-event-ended":
             lastDecision = localised(
                 "stopped — calendar event ended", "остановила — событие календаря кончилось")
-            stopRecording?("calendar-event-ended")
-            return
-        }
-
-        let micIdleFor = micIdleSince.map { now.timeIntervalSince($0) } ?? 0
-        if !mic.active, micIdleFor > settings.stopDelay, farEndQuietFor > settings.stopDelay {
+        default:
             lastDecision = localised("stopped — the call ended", "остановила — звонок кончился")
-            stopRecording?("call-ended")
-            return
         }
-
-        lastDecision = mic.active
-            ? localised("meeting in progress", "идёт встреча")
-            : localised(
-                "quiet for \(Int(min(micIdleFor, farEndQuietFor)))s",
-                "тихо уже \(Int(min(micIdleFor, farEndQuietFor))) с")
+        stopRecording?(reason, stop.elapsed)
     }
 
     /// The two backstops that end an automatic recording whoever holds the
@@ -345,6 +400,8 @@ final class AutoRecordController {
         trigger: RecordingSession.Trigger,
         levelsMeasurable: Bool,
         callTrackStalled: Bool = false,
+        pendingRecoveryAttempts: Int? = nil,
+        eventInProgress: Bool = false,
         callAppHasOutput: Bool = false,
         paused: Bool = false,
         farEndNeverHeard: Bool = false,
@@ -358,6 +415,9 @@ final class AutoRecordController {
         guard trigger != .manual, levelsMeasurable else { return nil }
         guard farEndQuietFor > settings.silenceStop else { return nil }
         if micQuietFor > settings.silenceStop { return "silence" }
+        // The mic crossed the speech threshold in this window. A bound call
+        // protects that speech even with live transcription off (MEETONTRACK-203).
+        if eventInProgress { return nil }
         // A stalled call-track file is our outage, not the call ending.
         // A paused recording is the user's choice; stopping it would make it unresumable.
         if callTrackStalled || paused { return nil }
@@ -372,16 +432,14 @@ final class AutoRecordController {
         // mid-sentence (MEETONTRACK-207). Words, not mic level, so room noise
         // after a call (MEETONTRACK-137) does not hold the recording; bounded,
         // so talk near a browser that never let go still ends it.
-        // ponytail: without live recognition there is no word evidence and the
-        // old two-window bound applies; a dead tap and an idle browser stream
-        // look identical at the capture level.
         if callAppHasOutput, callAppHoldsMic, let speech = micSpeechQuietFor,
            speech <= settings.silenceStop, farEndQuietFor <= 6 * settings.silenceStop { return nil }
         // Open output I/O is not audible samples: a browser keeps a silent
         // stream open after a call. It buys one more window, long after tap
         // recovery (3 attempts, 20 s apart) has had its chance, then the rule
         // fires anyway (MEETONTRACK-138).
-        if callAppHasOutput, farEndQuietFor <= 2 * settings.silenceStop { return nil }
+        let recovering = pendingRecoveryAttempts.map { $0 < CaptureRecoveryPolicy.silenceAttemptLimit } ?? false
+        if callAppHasOutput || recovering, farEndQuietFor <= 2 * settings.silenceStop { return nil }
         return "no-call-audio"
     }
 
@@ -392,6 +450,7 @@ final class AutoRecordController {
     /// touched the microphone for `stopDelay`, `silence` means neither track
     /// made a sound for `silenceStop`, and `calendar-event-ended` means the
     /// far end was quiet for `calendarEndQuiet` after the event was over.
+    /// A new call can cut the countdown short. Only subtract the time we actually waited.
     ///
     /// `nil` for every other reason, because the others say nothing about
     /// whether a meeting happened: "app-quit" and "max-duration" mean we
@@ -399,12 +458,12 @@ final class AutoRecordController {
     /// the first fifteen seconds of a genuine call that happened to start
     /// while meetingcopilot was being reinstalled (2026.08.18).
     nonisolated static func trailingQuiet(
-        for reason: String, settings: Config.AutoRecordSettings
+        for reason: String, settings: Config.AutoRecordSettings, countdownElapsed: TimeInterval = 0
     ) -> TimeInterval? {
         switch reason {
-        case "call-ended": return settings.stopDelay
-        case "silence": return settings.silenceStop
-        case "calendar-event-ended": return calendarEndQuiet
+        case "call-ended": return settings.stopDelay + countdownElapsed
+        case "silence": return settings.silenceStop + countdownElapsed
+        case "calendar-event-ended": return calendarEndQuiet + countdownElapsed
         default: return nil
         }
     }
@@ -431,11 +490,13 @@ final class AutoRecordController {
         trigger: RecordingSession.Trigger,
         reason: String,
         duration: TimeInterval,
-        settings: Config.AutoRecordSettings
+        settings: Config.AutoRecordSettings,
+        countdownElapsed: TimeInterval = 0
     ) -> Bool {
         // If you pressed the button, only you decide what it was worth.
         guard trigger != .manual else { return false }
-        guard let quiet = trailingQuiet(for: reason, settings: settings) else { return false }
+        guard let quiet = trailingQuiet(
+            for: reason, settings: settings, countdownElapsed: countdownElapsed) else { return false }
         return duration - quiet < settings.minDuration
     }
 }
