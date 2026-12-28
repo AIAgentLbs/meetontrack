@@ -31,7 +31,7 @@ if (!out) {
           await page.waitForFunction(lang => document.documentElement.lang === lang, lang);
           await page.locator('#home :is(.row, .empty)').first().waitFor({ timeout: 5000 });
           if (MENU.includes(state)) await page.locator('#menu-button').click();
-          if (OPEN_MEMO.includes(state)) await page.locator('#home .row.next .actions button[aria-controls]').click();
+          if (OPEN_MEMO.includes(state)) await page.locator('#home .row.next .actions button[data-key$="|memo"]').click();
           if (state === 'stale') await goStale(page);
           for (const width of [1440, 1024, 400]) {
             for (const scheme of ['light', 'dark']) {

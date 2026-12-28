@@ -2055,8 +2055,7 @@ async function memo(browser) {
     const digest = await page.evaluate(() => {
       const row = homeRow({ title: 'Pilot', memo: { state: 'ready', plan_id: 'p',
         questions: ['Try MeetOnTrack on 15 January 2027, 18 декабря 2027 or May 15, 2028?'] },
-        plans: [{ id: 'p', memo_markdown: 'Details' }] }, { id: 'test-memo' });
-      row.querySelector('.memo-details').hidden = false;
+        plans: [{ id: 'p', memo_markdown: 'Details' }] }, {});
       document.body.append(row);
       const dots = [row.querySelector('.asks li'), document.querySelector('#call-memo .memo-questions li')].map(item => {
         const style = getComputedStyle(item, '::before');

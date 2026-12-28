@@ -276,7 +276,7 @@ addEventListener("scroll", fitBar, { passive: true });
 const homeControl = selector => ($("home").hidden ? null : $("home").querySelector(`.row.next ${selector}`));
 const shortcuts = [
   { label: "shell.key.memo", kbd: "↵", match: event => event.key === "Enter",
-    control: () => homeControl('.actions button[aria-controls][aria-expanded="false"]') },
+    control: () => homeControl('.actions button[data-key$="|memo"]') },
   { label: "action.start", kbd: RECORD_KEY, combo: true,
     match: event => event.code === "KeyR" && event.shiftKey && (MAC ? event.metaKey && !event.altKey : event.altKey && !event.metaKey),
     control: () => (currentStatus().action?.id === "start" ? $("call-status-action") : null) },
@@ -305,12 +305,8 @@ document.addEventListener("keydown", event => {
     event.preventDefault(); // the "/" goes to the field, not into it (F20)
     return control.focus();
   }
+  if (shortcut.kbd === "↵") event.preventDefault();
   control.click();
-  // ↵ leaves focus on the memo's button, so ↵ again folds it (this ↵ must not also press the button it lands on).
-  if (shortcut.kbd === "↵") {
-    event.preventDefault();
-    control.focus();
-  }
 });
 
 // The menu lists the shortcuts that work now, each as an item doing the same thing. Rebuilt only when that

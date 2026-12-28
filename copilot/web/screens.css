@@ -173,7 +173,11 @@ body:is([data-view="call"], [data-view="after"]) :is(#transcript-show, #swap-pan
 .transcript-footer { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--line); }
 
 /* Home: a day heading, then one row per meeting: time, title with the memo digest, who. */
-/* Home scrolls inside itself under the bar, as After does: the body never scrolls (MEETONTRACK-249). */
+/* Above 820px the body cannot scroll. Stacked setup warnings must leave room for Home (MEETONTRACK-205). */
+@media (min-width: 821px) {
+  body[data-view="home"] .blocker-banner { max-height: 33dvh; overflow-y: auto; }
+}
+/* Home scrolls under the bar on desktop (MEETONTRACK-249). Narrow windows scroll the page. */
 .home { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 40px 0 48px; }
 .home .col { max-width: 944px; margin: 0 auto; padding: 0 32px; }
 .home :where(h1, h2, h3, h4, p, ul) { margin: 0; }
@@ -183,7 +187,7 @@ body:is([data-view="call"], [data-view="after"]) :is(#transcript-show, #swap-pan
 .row + .day { margin-top: 40px; }
 .row { display: grid; grid-template-columns: 104px minmax(0, 1fr) 200px; grid-template-rows: auto 1fr; gap: 0 24px; padding: 20px 0; border-bottom: 1px solid var(--line); }
 .row.next { padding: 28px 0; }
-/* Fixed cells: a row without a time keeps its title, digest and memo in the title column. */
+/* Fixed cells: a row without a time keeps its title and digest in the title column. */
 .row > .when { grid-area: 1 / 1 / 3 / 2; }
 .row > .mtitle { grid-area: 1 / 2; }
 .row > .main { grid-area: 2 / 2; }
@@ -208,12 +212,7 @@ body:is([data-view="call"], [data-view="after"]) :is(#transcript-show, #swap-pan
 .bg { margin-top: 10px; color: var(--muted); font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
 /* Two lines of background at most; Where this comes from sits outside the clamp and stays visible. */
 .bg > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
-/* R39: with the memo open its row's digest is unclamped, nothing cut, and each line shows its source marks. */
-.row:has(.memo-details:not([hidden])) :is(.goal, .asks li, .bg > span) { display: block; -webkit-line-clamp: none; line-clamp: none; }
-.marks { color: var(--muted); font-size: 14px; font-weight: 400; }
-.row:not(:has(.memo-details:not([hidden]))) .marks { display: none; }
-/* One sources control at a time: with the memo open its sources list is there, so Where this comes from goes. */
-.row:has(.memo-details:not([hidden])) .bg > button.ql, .row:has(.memo-details:not([hidden])) .bg:not(:has(> span)) { display: none; }
+.row .marks { display: none; }
 .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin-top: 14px; }
 .state { margin-top: 6px; color: var(--muted); }
 .state .lead { color: var(--text); }
@@ -234,7 +233,16 @@ body:is([data-view="call"], [data-view="after"]) :is(#transcript-show, #swap-pan
 .home .empty h2 { font-size: 18px; font-weight: 650; line-height: 1.4; }
 /* Past calls: in the top bar, or in the menu up to 700 px. */
 .home .by-narrow { display: none; }
-/* The opened memo continues the row: no box, section headings 16/600, body at reading size. */
+/* Keep the title and Close in view while the reader scrolls. */
+#home-memo[open] { display: flex; flex-direction: column; width: min(74ch, calc(100vw - 32px)); padding: 0; }
+#home-memo .repo-dialog-header { flex: none; }
+#home-memo h2 { overflow-wrap: anywhere; max-height: 25dvh; overflow-y: auto; }
+#home-memo .quiet-button { min-height: 44px; font-size: 14px; color: var(--text); }
+#home-memo .memo-details {
+  min-height: 0; max-width: none; margin: 0; padding: 20px 22px 28px; overflow-y: auto; overscroll-behavior: contain;
+  grid-auto-rows: max-content;
+}
+#home-memo .memo-details:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .memo-details { display: grid; gap: 8px; max-width: 68ch; margin-top: 24px; line-height: 1.5; overflow-wrap: anywhere; }
 .memo-details h4 { margin-top: 12px; font-size: 16px; font-weight: 600; line-height: 1.4; }
 .memo-details h4:first-child { margin-top: 0; }
@@ -248,7 +256,7 @@ body:is([data-view="call"], [data-view="after"]) :is(#transcript-show, #swap-pan
 .memo-details button.ql { padding: 0; background: none; border: 0; cursor: pointer; }
 .memo-details ol { padding-left: 20px; }
 .memo-details ol li { padding-left: 0; }
-.memo-details .memo-goal, .row:has(.memo-details:not([hidden])) .goal { font-size: 20px; line-height: 1.35; font-weight: 400; }
+.memo-details .memo-goal { font-size: 20px; line-height: 1.35; font-weight: 400; }
 :is(.memo-details, .goal, .asks) mark { background: color-mix(in srgb, var(--accent) 12%, transparent); color: inherit; border-radius: 3px; }
 .memo-details .marks, #call-memo a { color: var(--muted); font-size: 12px; font-weight: 400; }
 .memo-details .memo-questions li::before, .asks li::before { border-radius: 50%; }
@@ -262,7 +270,7 @@ body:is([data-view="call"], [data-view="after"]) :is(#transcript-show, #swap-pan
 #call-prompter input:checked::before { transform: translateX(16px); }
 .memo-details a:not(.ql) { color: var(--text); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
 .memo-links { display: flex; flex-wrap: wrap; gap: 4px 20px; }
-.home .memo-links a.ql { font-size: 15px; line-height: 1.4; white-space: normal; overflow-wrap: anywhere; }
+.memo-links a.ql { font-size: 15px; line-height: 1.4; white-space: normal; overflow-wrap: anywhere; }
 
 /* Call: the call's name, one hint in the feed, the dock with the ask field under it. The transcript and the board
    open on demand as one pane over the feed, full width under the bar, with Back to the call above it. */

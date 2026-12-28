@@ -14,7 +14,9 @@ const texts = (page, selector) => page.locator(selector).allInnerTexts();
 const EMPTY = ['calendar_off', 'calendar_off_with_plans', 'tool_missing', 'no_meetings', 'load_failed'];
 const MENU = ['menu_open', 'menu_narrow'];
 const OPEN_MEMO = ['ready_memo_open'];
-const pressOpenMemo = page => page.locator('#home .row.next .actions button[aria-controls]').click();
+const memoButton = page => page.locator('#home .row.next .actions button[data-key$="|memo"]');
+const memoDialog = page => page.locator('dialog#home-memo');
+const focused = locator => locator.evaluate(node => node === document.activeElement);
 const START = /^(Начать запись|Start recording)/;
 const recordKey = page => page.evaluate(() => (/Mac/.test(navigator.platform) ? 'Meta+Shift+R' : 'Alt+Shift+R'));
 const nextClock = page => page.evaluate(() => homeClock(window.agendaData.meetings[0].start));
@@ -168,48 +170,43 @@ const checks = {
     }
     assert.deepEqual(tabbed, order.slice(1));
     assert.equal(order.length, 3, 'sources, Open memo, call link: no Do not record (R35)');
-    // Open memo: primary with the key label on the next row, plain on the others, toggles the full memo.
-    const openMemo = row.locator('.actions button[aria-controls]');
+    const openMemo = memoButton(page);
+    const dialog = memoDialog(page);
+    const panel = dialog.locator('.memo-details');
+    const close = dialog.locator('button.quiet-button');
     assert.match(await openMemo.innerText(), /^(Открыть мемо|Open memo)/);
     assert.equal(await openMemo.evaluate(node => node.classList.contains('primary') && node.querySelector('kbd').textContent), '↵');
-    assert.equal(await openMemo.getAttribute('aria-expanded'), 'false');
-    const panel = page.locator(`#${await openMemo.getAttribute('aria-controls')}`);
-    assert.equal(await panel.isVisible(), false);
+    assert.equal(await openMemo.getAttribute('aria-haspopup'), 'dialog');
     await openMemo.click();
-    assert.equal(await openMemo.getAttribute('aria-expanded'), 'true');
-    assert.equal(await panel.evaluate(node => node.classList.contains('memo-details') && node.checkVisibility()), true);
-    assert.match(await openMemo.innerText(), /Свернуть мемо|Hide memo/);
-    // The page polls every 2.5 s: with unchanged data the same button keeps focus and the memo stays open.
-    await openMemo.focus();
-    await openMemo.evaluate(node => { node.dataset.marked = '1'; });
-    await page.waitForTimeout(6000);
-    assert.equal(await page.evaluate(() => document.activeElement.dataset.marked), '1');
-    assert.equal(await panel.isVisible(), true);
-    // Where this comes from: opens the memo on its sources.
-    await openMemo.click();
-    await row.locator('.bg button.ql').click();
-    assert.equal(await panel.isVisible(), true);
+    assert.ok(await dialog.evaluate(node => node.matches(':modal') && node.querySelector('h2').id === node.getAttribute('aria-labelledby')));
+    assert.equal(await dialog.locator('h2').innerText(), await row.locator('.mtitle').innerText());
+    assert.equal(await close.innerText(), lang === 'ru' ? 'Закрыть' : 'Close');
+    assert.ok(await focused(panel));
+    await page.keyboard.press('Shift+Tab');
+    assert.ok(await focused(close));
+    await openMemo.evaluate(node => node.focus());
+    assert.ok(await focused(close), 'Home is inert while reading');
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'detached' });
+    assert.ok(await focused(openMemo));
+    // Where this comes from goes straight to the first source and gets focus back on close.
+    const sources = row.locator('.bg button.ql');
+    await sources.click();
     assert.equal(await page.evaluate(() => document.activeElement.href), 'https://example.com/proposal');
-    // One sources control at a time: with the memo open its sources list is there, and the digest's link goes.
-    assert.equal(await row.locator('.bg button.ql').isVisible(), false);
-    await openMemo.click();
-    assert.equal(await row.locator('.bg button.ql').isVisible(), true);
+    await close.click();
+    await dialog.waitFor({ state: 'detached' });
+    assert.ok(await focused(sources));
   },
-  // The opened memo is part of the row: one toggle, real section headings, no repeat of the digest above it,
-  // links by their labels only, the materials as plain underlined links.
   async ready_memo_open(page, lang) {
     const row = page.locator('#home .row.next');
-    const toggle = row.locator('.actions button[aria-controls]');
-    assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
-    assert.match(await toggle.innerText(), lang === 'ru' ? /^Свернуть мемо/ : /^Hide memo/);
-    const panel = page.locator(`#${await toggle.getAttribute('aria-controls')}`);
-    assert.equal(await row.locator(`#${await toggle.getAttribute('aria-controls')}`).count(), 1, 'the memo sits in its row');
+    const dialog = memoDialog(page);
+    const panel = dialog.locator('.memo-details');
+    assert.equal(await row.locator('.memo-details').count(), 0);
+    assert.equal(await row.locator('.asks li').count(), 3);
+    assert.match(await memoButton(page).innerText(), lang === 'ru' ? /^Открыть мемо/ : /^Open memo/);
     const memo = await panel.evaluate(node => {
-      const style = getComputedStyle(node);
       const headings = [...node.querySelectorAll('h1, h2, h3, h4, h5, h6')];
       return {
-        toggles: node.querySelectorAll('details, summary').length,
-        box: style.borderTopStyle !== 'none' || style.backgroundColor !== 'rgba(0, 0, 0, 0)',
         headings: headings.map(item => item.textContent),
         type: [...new Set(headings.map(item => `${getComputedStyle(item).fontSize}/${getComputedStyle(item).fontWeight}/${getComputedStyle(item).textTransform}`))],
         text: node.innerText,
@@ -218,38 +215,19 @@ const checks = {
         items: [...node.querySelectorAll('li')].map(item => item.textContent),
       };
     });
-    assert.equal(memo.toggles, 0, 'no inner disclosure: Open memo is the only toggle');
-    assert.equal(memo.box, false, 'no box of its own inside the row');
-    // «Откуда это: 2 источника» lands on a section of the same name.
-    assert.deepEqual(memo.headings, ['Background', lang === 'ru' ? 'Источники' : 'Sources']);
+    const sourcesTitle = lang === 'ru' ? 'Источники' : 'Sources';
+    assert.deepEqual(memo.headings, ['Questions', 'Background', sourcesTitle]);
     assert.deepEqual(memo.type, ['16px/600/none']);
-    // R39: only what the digest shows whole is left out. The goal line here says more than the digest's goal (a
-    // shortened file digest does the same), so it stays in full; the one question left reads on its own.
-    assert.doesNotMatch(memo.text, /What budget|Who signs off|Which part of the proposal|Pilot review/);
-    assert.match(memo.text, /^Agree on the pilot scope and the start date with Example LLC\.\n+A fourth question that the digest leaves out\?\n/);
-    // The memo writer's format: a bold goal lead and [S1] marks on every line. Lines match without their marks, and
-    // each mark is kept for its digest line; a question whose digest line was cut stays.
-    assert.deepEqual(await page.evaluate(() => {
-      const shown = { lines: ['Agree on the pilot scope and the start date', 'What budget is set for the pilot this year?', 'Who signs off…']
-        .map(homeNorm), marks: new Map() };
-      const nodes = homeMemoBody([
-        '**Meeting goal.** Agree on the pilot scope and the start date [S1]', '', '## Questions to ask',
-        '1. What budget is set for the pilot this year? [S1, S2]', '2. Who signs off the purchase? [S2]', '3. Which offices go first? [S1]',
-        '', '## Sources', '- [S1] Proposal', '- [S2] Notes'].join('\n'), [], shown);
-      return [nodes.map(node => [node.tagName, node.textContent]), [...shown.marks]];
-    }), [[['H4', 'Questions to ask'], ['UL', 'Who signs off the purchase? [S2]Which offices go first? [S1]'], ['H4', 'Sources'],
-      ['UL', '[S1] Proposal[S2] Notes']],
-    [['agree on the pilot scope and the start date', '[S1]'], ['what budget is set for the pilot this year', '[S1, S2]']]]);
-    // A section the digest empties goes before a following one is flattened: no Goal heading over the question.
-    assert.deepEqual(await page.evaluate(() => homeMemoBody('## Goal\nAgree on scope [S1]\n\n## Questions\n1. What budget? [S1]\n2. Who signs? [S2]',
-      [], { lines: ['Agree on scope', 'What budget?'].map(homeNorm), marks: new Map() }).map(node => [node.tagName, node.textContent])), [['P', 'Who signs? [S2]']]);
+    // The reader stands alone. All digest lines stay in the memo, its title appears just once.
+    assert.doesNotMatch(memo.text, /Pilot review/);
+    assert.match(memo.text, /^Agree on the pilot scope and the start date with Example LLC\./);
+    assert.deepEqual(memo.items, [...page.api.fixture.agenda.meetings[0].memo.questions, 'A fourth question that the digest leaves out?']);
+    assert.match(memo.text, /The last proposal went out a week ago/);
     // Links: an <https://...> autolink and a destination with balanced parentheses keep their whole address.
     assert.deepEqual(await page.evaluate(() => {
       const node = homeInline(document.createElement('p'), 'See <https://example.org/notes> and [Report](https://example.com/Report_(draft)).');
       return [node.textContent, [...node.querySelectorAll('a')].map(link => link.getAttribute('href'))];
     }), ['See example.org and Report.', ['https://example.org/notes', 'https://example.com/Report_(draft)']]);
-    assert.deepEqual(memo.items, []);
-    assert.doesNotMatch(memo.text, /The last proposal went out a week ago/, 'the background line is in the digest already');
     assert.match(memo.text, /See the thread/);
     assert.doesNotMatch(memo.text, /https?:|\(|\*\*/, 'no raw URL or Markdown marks');
     assert.deepEqual(memo.links, [
@@ -260,39 +238,74 @@ const checks = {
     // The sources look like Join the call.
     const look = selector => page.locator(selector).first().evaluate(node => ['textDecorationLine', 'fontWeight', 'fontSize', 'color']
       .map(key => getComputedStyle(node)[key]).join(' '));
-    assert.equal(await look('#home .row.next .memo-details a.ql'), await look('#home .row.next .actions a.ql'));
-    // A 100-character source label wraps inside the memo at 400 px: no sideways scroll, the whole label readable.
+    assert.equal(await look('#home-memo .memo-links a.ql'), await look('#home .row.next .actions a.ql'));
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'detached' });
+
+    const agenda = page.api.fixture.agenda;
+    const plan = agenda.meetings[0].plans[0];
     const label = 'A very long source label that keeps going so that it never fits on one narrow line of the memo panel';
-    page.api.fixture.agenda.meetings[0].plans[0].links.push({ label, url: 'https://example.com/long' });
+    plan.links.push({ label, url: 'https://example.com/long' });
+    plan.memo_markdown = ['**Meeting goal.** Agree on the **pilot scope** and the start date [S1]', '', '## Questions to ask',
+      '1. What budget is set for the pilot this year? [S1, S2]', '2. Who signs off the purchase? [S2]',
+      '## Background', 'Background. ' + 'A longer explanation. '.repeat(12) + 'End of explanation.',
+      '## ' + sourcesTitle, ...Array.from({ length: 60 }, (_, i) => '- [S1] Proposal ' + i)].join('\n');
+    plan.talk_track_markdown = 'Discuss the proposal.';
+    plan.script = { from: 'memo', steps: [{ say: 'Welcome' }] };
     await page.evaluate(() => refreshAgenda());
-    await panel.locator('a.ql', { hasText: 'A very long' }).waitFor();
-    await page.setViewportSize({ width: 400, height: 900 });
-    assert.equal(label.length, 100);
-    assert.deepEqual(await page.evaluate(() => [document.documentElement.scrollWidth <= innerWidth,
-      [...document.querySelectorAll('#home .memo-links a')].at(-1).getBoundingClientRect().right <= innerWidth]), [true, true]);
-    // R39 at 400 px: the open memo's row shows its digest unclamped, nothing cut.
-    assert.deepEqual(await row.evaluate(node => [...node.querySelectorAll('.goal, .asks li, .bg > span')]
-      .map(item => item.scrollHeight <= item.clientHeight + 1 && getComputedStyle(item).webkitLineClamp === 'none')), [true, true, true, true, true]);
-    await page.setViewportSize({ width: 1440, height: 900 });
-    // A memo from the memo writer: each digest line shows its source marks while the memo is open, not before.
-    const plan = page.api.fixture.agenda.meetings[0].plans[0];
-    plan.memo_markdown = ['**Meeting goal.** Agree on the pilot scope and the start date [S1]', '', '## Questions to ask',
-      '1. What budget is set for the pilot this year? [S1, S2]', '2. Who signs off the purchase? [S2]', '', '## Sources', '- [S1] Proposal'].join('\n');
+    await memoButton(page).click();
+    assert.equal(await row.locator('.goal strong').innerText(), 'pilot scope');
+    assert.equal(await row.locator('.goal .marks').count(), 0);
+    assert.deepEqual(await panel.locator('.memo-goal .marks, .memo-questions .marks').allInnerTexts(), ['[S1]', '[S1, S2]', '[S2]']);
+    assert.equal(await panel.locator('h4').last().innerText(), sourcesTitle);
+    assert.equal(await panel.locator('h4', { hasText: sourcesTitle }).count(), 1);
+    assert.match(await panel.innerText(), /End of explanation\./);
+    assert.match(await panel.innerText(), /Discuss the proposal\.[\s\S]*Welcome[\s\S]*Proposal 59/);
+
+    // MEETONTRACK-205: the last source is inside the reader and the window, even with a wrapped label.
+    for (const [width, height] of [[1440, 900], [400, 700]]) {
+      await page.setViewportSize({ width, height });
+      for (const scheme of ['light', 'dark']) {
+        await page.emulateMedia({ colorScheme: scheme });
+        await frames(page);
+        assert.ok(await panel.evaluate(node => {
+          node.scrollTop = node.scrollHeight;
+          const box = node.getBoundingClientRect();
+          const last = node.querySelector('.memo-links a:last-child').getBoundingClientRect();
+          return getComputedStyle(node).overflowY === 'auto' && node.scrollTop > 0 && node.scrollWidth <= node.clientWidth
+            && box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight
+            && last.top >= box.top && last.bottom <= box.bottom && last.left >= box.left && last.right <= box.right;
+        }), `last source at ${width}x${height}, ${scheme}`);
+        assert.equal(await panel.locator('.memo-links a').last().innerText(), label);
+      }
+    }
+    // A changed agenda replaces the row. The open dialog keeps its DOM, scroll and keyboard focus.
+    const top = await panel.evaluate(node => {
+      node.focus();
+      node.scrollTop = 320;
+      node.dataset.marked = '1';
+      return node.scrollTop;
+    });
+    agenda.meetings[1].title = 'Changed meeting';
     await page.evaluate(() => refreshAgenda());
-    await row.locator('.goal .marks').waitFor();
-    assert.deepEqual(await row.locator('.goal .marks, .asks li .marks').allInnerTexts(), ['[S1]', '[S1, S2]', '[S2]']);
-    // Where this comes from with no source links: focus lands on the memo's toggle, never on the page.
+    assert.equal(await rowOf(page, 'Changed meeting').count(), 1);
+    await memoButton(page).evaluate(node => node.click());
+    assert.equal(await dialog.count(), 1);
+    assert.deepEqual(await panel.evaluate(node => [node.dataset.marked, node.scrollTop, node === document.activeElement]), ['1', top, true]);
+    await dialog.locator('button.quiet-button').click();
+    await dialog.waitFor({ state: 'detached' });
+    assert.ok(await focused(memoButton(page)), 'focus returns to the replacement opener');
+
+    // With plain-text sources, jump to their heading.
     plan.links = [];
     await page.evaluate(() => refreshAgenda());
-    await toggle.click();
-    assert.equal(await row.locator('.goal .marks').isVisible(), false, 'marks only with the memo open');
-    await row.locator('.bg button.ql').focus();
-    await page.keyboard.press('Enter');
-    assert.equal(await toggle.evaluate(node => node === document.activeElement), true, 'focus on the memo toggle');
-    // Hide memo closes it again.
-    await toggle.click();
-    assert.equal(await panel.isVisible(), false);
-    assert.match(await toggle.innerText(), lang === 'ru' ? /^Открыть мемо/ : /^Open memo/);
+    const sources = row.locator('.bg button.ql');
+    await sources.press('Enter');
+    assert.ok(await focused(panel.locator('h4').last()));
+    assert.ok(await panel.evaluate(node => node.scrollTop > 0));
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'detached' });
+    assert.ok(await focused(sources));
   },
   async preparing(page, lang) {
     assert.equal(await page.locator('#home .row.next .actions button', { hasText: /Открыть мемо|Open memo/ }).count(), 0);
@@ -508,9 +521,9 @@ const checks = {
     const lefts = await Promise.all([unscheduled, row].map(item => item.locator('.mtitle').evaluate(node => node.getBoundingClientRect().left)));
     assert.equal(lefts[0], lefts[1], 'an unscheduled title sits in the title column');
     await unscheduled.locator('button', { hasText: /Открыть мемо|Open memo/ }).click();
-    const panel = page.locator(`#${await unscheduled.locator('button').getAttribute('aria-controls')}`);
+    const panel = memoDialog(page).locator('.memo-details');
     assert.match(await panel.innerText(), /Check the draft before sending it\./);
-    assert.ok((await panel.boundingBox()).width > 300, 'the opened memo is as wide as the title column');
+    assert.ok((await panel.boundingBox()).width > 500, 'the reader has room even for an unscheduled memo');
   },
   // A refresh failed after the rows loaded: the rows stay with one quiet line saying since when, and Retry.
   async stale(page, lang) {
@@ -711,15 +724,16 @@ const checks = {
       node.scrollHeight <= node.clientHeight + 1 && node.scrollWidth <= node.clientWidth + 1]), [text, true]);
     // 1024 px: the outlined memo button keeps its ↵ (Enter still opens it).
     await page.setViewportSize({ width: 1024, height: 900 });
-    assert.equal(await visibleKbd(page.locator('#home .row.next .actions button[aria-controls]')), true);
+    assert.equal(await visibleKbd(memoButton(page)), true);
     await page.setViewportSize({ width: 1440, height: 900 });
     // The bar's fix is the one filled button: the row's Open memo is outlined, and ↵ still opens it.
-    const memo = page.locator('#home .row.next .actions button[aria-controls]');
+    const memo = memoButton(page);
     assert.equal(await memo.getAttribute('class'), '');
     await page.evaluate(() => document.activeElement.blur());
     await page.keyboard.press('Enter');
-    assert.equal(await memo.getAttribute('aria-expanded'), 'true');
-    await memo.click();
+    assert.ok(await memoDialog(page).isVisible());
+    await page.keyboard.press('Escape');
+    await memoDialog(page).waitFor({ state: 'detached' });
     const action = page.locator('#call-status-action');
     assert.equal(await action.innerText(), lang === 'ru' ? 'Открыть настройки микрофона' : 'Open microphone settings');
     assert.equal(await action.evaluate(node => node.classList.contains('primary')), true);
@@ -905,7 +919,7 @@ const checks = {
     assert.deepEqual(actions, lang === 'ru'
       ? [['Открыть мемо', ''], ['Перейти в звонок', 'ql']] : [['Open memo', ''], ['Join the call', 'ql']]);
     // One filled button on screen while the bar shows a problem: the memo is outlined and keeps its ↵.
-    assert.equal(await row.locator('.actions button[aria-controls] kbd').innerText(), '↵');
+    assert.equal(await memoButton(page).locator('kbd').innerText(), '↵');
     assert.equal(await page.locator('#home').getByText(fix).count(), 0, 'the fix is not repeated in the row');
     // The bar's fix posts once while it is in flight.
     let release;
@@ -972,7 +986,7 @@ const checks = {
     // The items are the shortcuts' actions too: the first opens the next call's memo.
     await page.locator('#menu-shortcuts [role="menuitem"]').first().click();
     assert.equal(await page.locator('#app-menu').isVisible(), false);
-    assert.equal(await page.locator('#home .row.next .actions button[aria-controls]').getAttribute('aria-expanded'), 'true');
+    assert.ok(await memoDialog(page).isVisible());
   },
   async menu_narrow(page) {
     await page.setViewportSize({ width: 400, height: 900 });
@@ -984,24 +998,18 @@ const checks = {
     const box = await page.locator('#app-menu').boundingBox();
     assert.ok(box.x >= 0 && box.x + box.width <= 400 && box.y + box.height <= 900, `the menu fits the window: ${JSON.stringify(box)}`);
   },
-  async keys(page, lang) {
-    const row = page.locator('#home .row.next');
-    const memo = row.locator('.actions button[aria-controls]');
+  async keys(page) {
+    const memo = memoButton(page);
+    const dialog = memoDialog(page);
     // Enter on the page opens the next call's memo; Enter in a field or on a button does not.
     await page.evaluate(() => document.activeElement.blur());
     await page.keyboard.press('Enter');
-    assert.equal(await memo.getAttribute('aria-expanded'), 'true');
-    // Focus moves to the fold button: Enter again folds, and once more opens.
-    assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-controls')), await memo.getAttribute('aria-controls'));
+    assert.ok(await focused(dialog.locator('.memo-details')));
     await page.keyboard.press('Enter');
-    assert.equal(await memo.getAttribute('aria-expanded'), 'false');
-    await page.keyboard.press('Enter');
-    assert.equal(await memo.getAttribute('aria-expanded'), 'true');
-    // The menu lists only what works now: with the memo open, not Open the next call's memo.
-    await page.locator('#menu-button').click();
-    assert.equal(await page.locator('#menu-shortcuts').getByText(/мемо|memo/).count(), 0);
+    assert.equal(await dialog.count(), 1, 'Enter inside the dialog does not open a second memo');
     await page.keyboard.press('Escape');
-    await memo.click();
+    await dialog.waitFor({ state: 'detached' });
+    assert.ok(await focused(memo));
     for (const id of ['interface-language', 'question']) {
       await page.evaluate(id => document.getElementById(id).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })), id);
     }
@@ -1015,7 +1023,7 @@ const checks = {
       }
       extra.remove();
     });
-    assert.equal(await memo.getAttribute('aria-expanded'), 'false');
+    assert.equal(await dialog.count(), 0);
     // The record combo never reloads the page: in a field it is swallowed and does nothing else.
     const combo = await page.evaluate(() => {
       const mac = /Mac/.test(navigator.platform);
@@ -1129,6 +1137,28 @@ const checks = {
     });
     assert.ok(background.lines <= 2.05 && background.cut && background.shown, `.bg clamped, sources shown: ${JSON.stringify(background)}`);
     assert.equal(parseFloat(background.height), 20.3);
+    // At desktop widths the page itself cannot scroll. Stacked setup warnings must leave Home usable.
+    await page.setViewportSize({ width: 1024, height: 480 });
+    assert.ok(await page.evaluate(() => {
+      const banner = document.getElementById('blocker-banner');
+      banner.hidden = false;
+      const warning = document.createElement('div');
+      warning.className = 'blocker';
+      warning.append(document.createElement('strong'));
+      warning.firstChild.textContent = 'Recorder unavailable. '.repeat(100);
+      banner.append(warning);
+      const home = document.getElementById('home');
+      home.scrollTop = home.scrollHeight;
+      const last = home.querySelector('.row:last-child .actions').getBoundingClientRect();
+      return banner.scrollHeight > banner.clientHeight && getComputedStyle(banner).overflowY === 'auto' && home.scrollTop > 0
+        && last.top >= home.getBoundingClientRect().top && last.bottom <= innerHeight;
+    }), 'the last Home action is reachable below stacked warnings');
+    await page.setViewportSize({ width: 400, height: 480 });
+    assert.ok(await page.evaluate(() => {
+      window.scrollTo(0, document.scrollingElement.scrollHeight);
+      const last = document.querySelector('#home .row:last-child .actions').getBoundingClientRect();
+      return scrollY > 0 && last.top >= document.querySelector('.topbar').getBoundingClientRect().bottom && last.bottom <= innerHeight;
+    }), 'in a narrow window the page scrolls to the last Home action');
   },
 };
 
@@ -1160,7 +1190,7 @@ const checks = {
         try {
           await page.locator('#home :is(.row, .empty)').first().waitFor({ timeout: 5000 });
           if (MENU.includes(fixture)) await page.locator('#menu-button').click();
-          if (OPEN_MEMO.includes(fixture)) await pressOpenMemo(page);
+          if (OPEN_MEMO.includes(fixture)) await memoButton(page).click();
           if (fixture === 'stale') await goStale(page);
           for (const width of [1440, 1024, 400]) {
             for (const scheme of ['light', 'dark']) {
@@ -1196,7 +1226,7 @@ const checks = {
       const soon = timed.locator('#home .row.next .soon');
       await soon.waitFor();
       assert.equal(await soon.innerText(), 'через 11 мин');
-      const button = timed.locator('#home .row.next .actions button[aria-controls]');
+      const button = memoButton(timed);
       await button.focus();
       await button.evaluate(node => { node.dataset.marked = '1'; });
       await timed.clock.runFor(30000);

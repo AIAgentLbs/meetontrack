@@ -1,7 +1,6 @@
 // Home: today's and tomorrow's meetings, each with its memo digest or an honest state.
 // Calendar titles, attendee names and memo text are untrusted: every value goes in through textContent.
 const homeErrors = new Map(); // row key -> message key of a skip or retry that failed
-const homeOpenMemos = new Set(); // row keys whose full memo is open
 const homeBusy = new Set(); // button keys whose POST and agenda refresh are in flight
 // The install step in the page's language (a repo doc; the Russian section has its own anchor).
 const homeToolHelp = () => `https://github.com/AIAgentLbs/meetontrack/blob/main/docs/CONTEXT_SOURCES.md#${
@@ -235,13 +234,9 @@ function memoParagraph(line) {
   return paragraph;
 }
 
-// The memo's Markdown as section headings, paragraphs and lists, showing only what the digest does not (R39). Left
-// out: a top heading that repeats the title, the lines the digest shows whole (`shown.lines`: goal, questions,
-// background, compared without source marks, whose marks go to `shown.marks` for the digest), and a heading left
-// with nothing under it. A section the digest emptied down to one item shows that item alone, without its heading.
-function homeMemoBody(markdown, titles, shown = { lines: [], marks: new Map() }) {
+// Call keeps its short paragraphs with More. Home's reader shows every line in full.
+function homeMemoBody(markdown, titles, full = false) {
   const nodes = [];
-  const trimmed = new Set(); // headings whose section lost lines to the digest
   let list = null, section = null, kind = "";
   for (const raw of String(markdown || "").split("\n")) {
     const line = raw.trim().replace(/^>\s*/, "");
@@ -262,17 +257,6 @@ function homeMemoBody(markdown, titles, shown = { lines: [], marks: new Map() })
     }
     const item = /^(?:[-*+]|\d+[.)])\s+/.test(line);
     const content = line.replace(/^(?:[-*+]|\d+[.)])\s+/, "");
-    const digest = content.replace(memoGoal, "").replace(HOME_MARKS, "");
-    const bare = homeNorm(homePlain(digest));
-    // Left out only when the digest shows all of it: a longer line, or one whose digest was cut, stays whole.
-    if (shown.lines.includes(bare)) {
-      const marks = line.match(HOME_MARKS)?.[0].trim();
-      if (marks) shown.marks.set(bare, marks);
-      if (digest.includes("**")) shown.formatted?.set(bare, digest);
-      if (kind === "goal") kind = "";
-      if (section) trimmed.add(section);
-      continue;
-    }
     const goal = kind === "goal" || memoGoal.test(content);
     if (!goal && (item || kind === "questions" || kind === "risks")) {
       const tag = !kind && /^\d/.test(line) ? "ol" : "ul";
@@ -280,7 +264,7 @@ function homeMemoBody(markdown, titles, shown = { lines: [], marks: new Map() })
       list.append(homeInline(document.createElement("li"), content));
     } else {
       list = null;
-      const paragraph = memoParagraph(content);
+      const paragraph = full ? homeInline(document.createElement("p"), content) : memoParagraph(content);
       if (goal) {
         paragraph.className = "memo-goal";
         if (kind === "goal" && section) {
@@ -291,34 +275,50 @@ function homeMemoBody(markdown, titles, shown = { lines: [], marks: new Map() })
       } else nodes.push(paragraph);
     }
   }
-  // Empty sections go first, so a flattened one never leaves its item under the heading before it.
-  const kept = nodes.filter((node, index) => node.tagName !== "H4" || (nodes[index + 1] && nodes[index + 1].tagName !== "H4"));
-  const result = [];
-  for (let index = 0; index < kept.length; index += 1) {
-    const only = kept[index + 1], after = kept[index + 2];
-    if (trimmed.has(kept[index]) && only?.tagName === "UL" && only.childElementCount === 1 && (!after || after.tagName === "H4")) {
-      const line = document.createElement("p");
-      line.append(...only.firstChild.childNodes);
-      result.push(line);
-      index += 1;
-    } else result.push(kept[index]);
-  }
-  return result;
+  return nodes.filter((node, index) => node.tagName !== "H4" || (nodes[index + 1] && nodes[index + 1].tagName !== "H4"));
 }
 
-// The full memo, part of the row under its actions, and the Open memo button that shows and hides it.
-function homeMemo(plan, memo, title, key, id, primary, filled = primary) {
-  const panel = document.createElement("div");
-  panel.className = "memo-details";
-  panel.id = id;
-  panel.hidden = !homeOpenMemos.has(key);
+// MEETONTRACK-205: keep the dialog outside the rows that an agenda refresh replaces.
+function homeShowDialog(dialog, opener) {
+  dialog.addEventListener("close", () => {
+    dialog.remove();
+    renderHome(window.agendaData, window.appState);
+    const again = [...document.querySelectorAll("#home [data-key]")].find(node => node.dataset.key === opener.dataset.key);
+    returnFocus(again || opener);
+  });
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+function homeMemo(plan, title, opener, showSources = false) {
+  if (document.getElementById("home-memo")) return;
+  const dialog = document.createElement("dialog");
+  dialog.id = "home-memo";
+  dialog.className = "meeting-boundary-dialog";
+  const header = textNode("div", "repo-dialog-header", "");
+  const heading = textNode("h2", "", title || plan.title || t("memo.tab"));
+  heading.id = "home-memo-heading";
+  dialog.setAttribute("aria-labelledby", heading.id);
+  const close = textNode("button", "quiet-button", t("common.close"));
+  close.type = "button";
+  close.onclick = () => dialog.close();
+  header.append(heading, close);
+  const panel = textNode("div", "memo-details", "");
+  panel.setAttribute("role", "region");
+  panel.setAttribute("aria-label", t("memo.tab"));
+  panel.tabIndex = 0;
+  panel.autofocus = true;
   const titles = [title, plan.title].filter(Boolean).map(value => homeNorm(value));
-  const shown = { lines: [memo.goal, ...(memo.questions || []).slice(0, 3), memo.background].map(value => homeNorm(value || "")).filter(Boolean),
-    marks: new Map(), formatted: new Map() };
-  panel.append(...homeMemoBody(plan.memo_markdown, titles, shown));
-  if (plan.talk_track_markdown) panel.append(textNode("h4", "", t("plan.talk_track")), ...homeMemoBody(plan.talk_track_markdown, titles));
+  // The writer puts plain-text sources in the Markdown. Keep them with the links, after any script.
+  const sources = document.createDocumentFragment();
+  let section = panel;
+  for (const node of homeMemoBody(plan.memo_markdown, titles, true)) {
+    if (node.tagName === "H4") section = /^(sources|источники)$/.test(homeNorm(node.textContent)) ? sources : panel;
+    section.append(node);
+  }
+  if (plan.talk_track_markdown) panel.append(textNode("h4", "", t("plan.talk_track")), ...homeMemoBody(plan.talk_track_markdown, titles, true));
   if (plan.script?.from === "memo") panel.append(textNode("h4", "", t("script.tab")), ...homeMemoBody(
-    plan.script.steps.map((step, n) => `${n + 1}. ${step.title ? `${step.title}: ` : ""}${step.say}`).join("\n"), titles));
+    plan.script.steps.map((step, n) => `${n + 1}. ${step.title ? `${step.title}: ` : ""}${step.say}`).join("\n"), titles, true));
   // Materials: plain underlined links, like Open the call link.
   const links = document.createElement("div");
   links.className = "memo-links";
@@ -326,33 +326,19 @@ function homeMemo(plan, memo, title, key, id, primary, filled = primary) {
   for (const link of plan.links || []) {
     if (homeSafeLink(link.url)) links.append(Object.assign(externalLink(link.label || new URL(link.url).host, link.url), { className: "ql" }));
   }
-  if (links.childElementCount) panel.append(textNode("h4", "", t("plan.links")), links);
-  const label = textNode("span", "", "");
-  const button = homeButton("", filled ? "primary" : "", `${key}|memo`, () => toggle(panel.hidden));
-  button.setAttribute("aria-controls", id);
-  button.append(label);
-  if (primary) {
-    const hint = textNode("kbd", "", "↵");
-    hint.setAttribute("aria-hidden", "true");
-    button.append(hint);
+  if (links.childElementCount) {
+    if (!sources.firstChild) sources.append(textNode("h4", "", t("plan.links")));
+    sources.append(links);
   }
-  function toggle(open) {
-    panel.hidden = !open;
-    if (open) homeOpenMemos.add(key);
-    else homeOpenMemos.delete(key);
-    button.setAttribute("aria-expanded", String(open));
-    label.textContent = t(open ? "home.hide_memo" : "home.open_memo");
+  const target = sources.querySelector("a") || sources.firstElementChild;
+  panel.append(sources);
+  dialog.append(header, panel);
+  homeShowDialog(dialog, opener);
+  if (showSources && target) {
+    if (target.tagName === "H4") target.tabIndex = -1;
+    target.focus();
   }
-  toggle(!panel.hidden);
-  // Where this comes from: the memo's first source link, or its toggle when the sources are plain text.
-  return { panel, button, marks: shown.marks, formatted: shown.formatted, show: () => { toggle(true); (links.querySelector("a") || button).focus(); } };
 }
-
-// A digest line's source marks from the memo writer ([S1, S2]), shown while its memo is open (screens.css).
-const homeMarks = (memoView, line) => {
-  const marks = memoView?.marks.get(homeNorm(line));
-  return marks ? [" ", textNode("span", "marks", marks)] : [];
-};
 
 // Add contact (MEETONTRACK-213): one dialog names where the invite's outside people go (the CRM by its address, a
 // folder by its path) and lets the names be edited; the server writes only to the destinations shown and refuses
@@ -477,17 +463,10 @@ function homeAddContact(meeting, opener) {
   });
   buttons.append(cancel, memoRetry, confirm);
   dialog.append(error, buttons);
-  dialog.addEventListener("close", () => {
-    dialog.remove();
-    renderHome(window.agendaData, window.appState);
-    const again = [...document.querySelectorAll("#home [data-key]")].find(node => node.dataset.key === opener.dataset.key);
-    (again || opener).focus?.();
-  });
-  document.body.append(dialog);
-  dialog.showModal();
+  homeShowDialog(dialog, opener);
 }
 
-function homeRow(meeting, { next, now, supported, id, recording, stale, problem, contacts }) {
+function homeRow(meeting, { next, now, supported, recording, stale, problem, contacts }) {
   const key = homeKey(meeting);
   const memo = meeting.memo || memoFromPlans(meeting);
   const plan = (meeting.plans || []).find(item => item.id === memo.plan_id);
@@ -500,44 +479,49 @@ function homeRow(meeting, { next, now, supported, id, recording, stale, problem,
   const main = textNode("div", "main", "");
   const actions = document.createElement("div");
   actions.className = "actions";
-  // R34: a call that is not being recorded is the bar's; the row keeps its memo actions.
-  const memoView = memo.state === "ready" && plan ? homeMemo(plan, memo, meeting.title, key, id, next, next && !problem) : null;
 
   if (memo.state === "ready") {
-    const formatted = line => memoView?.formatted.get(homeNorm(line)) || line;
+    // Keep emphasis on matching digest lines without building the full memo on every refresh.
+    const emphasis = new Map();
+    for (const raw of String(plan?.memo_markdown || "").split("\n")) {
+      if (!raw.includes("**")) continue;
+      const line = raw.trim().replace(/^>\s*/, "").replace(/^(?:[-*+]|\d+[.)])\s+/, "").replace(memoGoal, "").replace(HOME_MARKS, "");
+      if (line.includes("**")) emphasis.set(homeNorm(homePlain(line)), line);
+    }
+    const formatted = line => emphasis.get(homeNorm(line)) || line;
     if (memo.goal) {
       const goal = textNode("p", "goal", "");
       goal.append(textNode("b", "", t("home.goal")), " ");
       homeInline(goal, formatted(memo.goal));
-      goal.append(...homeMarks(memoView, memo.goal));
       main.append(goal);
     }
     if (memo.questions?.length) {
       const asks = document.createElement("ul");
       asks.className = "asks";
-      asks.append(...memo.questions.slice(0, 3).map(question => {
-        const item = homeInline(document.createElement("li"), formatted(question));
-        item.append(...homeMarks(memoView, question));
-        return item;
-      }));
+      asks.append(...memo.questions.slice(0, 3).map(question => homeInline(document.createElement("li"), formatted(question))));
       main.append(asks);
     }
-    const sources = memo.source_count > 0 && memoView;
+    const sources = memo.source_count > 0 && plan;
     if (memo.background || sources) {
       const background = textNode("p", "bg", "");
-      if (memo.background) {
-        const text = homeInline(textNode("span", "", ""), formatted(memo.background));
-        text.append(...homeMarks(memoView, memo.background));
-        background.append(text, " ");
-      }
+      if (memo.background) background.append(homeInline(textNode("span", "", ""), formatted(memo.background)), " ");
       if (sources) {
         const count = memo.source_count;
         const form = new Intl.PluralRules(homeLocale()).select(count);
-        background.append(homeButton(t(`home.sources.${form}`, { n: count }), "ql inline", `${key}|sources`, memoView.show));
+        const button = homeButton(t(`home.sources.${form}`, { n: count }), "ql inline", `${key}|sources`,
+          event => homeMemo(plan, meeting.title, event.currentTarget, true));
+        button.setAttribute("aria-haspopup", "dialog");
+        background.append(button);
       }
       main.append(background);
     }
-    if (memoView) actions.append(memoView.button);
+    if (plan) {
+      const button = homeButton(t("home.open_memo"), next && !problem ? "primary" : "", `${key}|memo`,
+        event => homeMemo(plan, meeting.title, event.currentTarget));
+      button.setAttribute("aria-haspopup", "dialog");
+      if (next) button.append(keyHint("↵"));
+      actions.append(button);
+    }
   } else if (memo.state === "preparing") {
     const status = document.createElement("p");
     status.className = "state";
@@ -598,7 +582,6 @@ function homeRow(meeting, { next, now, supported, id, recording, stale, problem,
     error.append(textNode("span", "fail", t(homeErrors.get(key))));
     main.append(error);
   }
-  if (memoView) main.append(memoView.panel);
 
   const who = document.createElement("p");
   who.className = "who";
@@ -682,12 +665,12 @@ function renderHome(agenda, state, now = Date.now()) {
     column.append(homeEmpty("home.empty", null, [textNode("span", "by-wide", t("home.empty_text_wide")),
       textNode("span", "by-narrow", t("home.empty_text_narrow"))]));
   }
-  let day = "", index = 0;
+  let day = "";
   for (const meeting of meetings) {
     while (failedDays.length && failedDays[0] < localDay(meeting.start)) failedDay(failedDays.shift());
     const title = homeDayTitle(meeting.start, now);
     if (title !== day) column.append(textNode("h2", "day", (day = title)));
-    column.append(homeRow(meeting, { next: meeting === next, now, supported: agenda.skip_recording_supported, id: `home-memo-${index++}`,
+    column.append(homeRow(meeting, { next: meeting === next, now, supported: agenda.skip_recording_supported,
       recording, stale, problem, contacts: agenda.contact_targets }));
   }
   failedDays.forEach(failedDay);
@@ -696,7 +679,7 @@ function renderHome(agenda, state, now = Date.now()) {
     for (const plan of unscheduled) {
       const memo = { state: plan.has_memo ? "ready" : "none", plan_id: plan.id };
       column.append(homeRow({ title: plan.title, event_id: `plan:${plan.id}`, plans: [plan], attendees: [], memo },
-        { next: false, now, supported: false, id: `home-memo-${index++}` }));
+        { next: false, now, supported: false }));
     }
   }
   home.replaceChildren(heading, column);
