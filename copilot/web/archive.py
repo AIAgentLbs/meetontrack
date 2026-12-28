@@ -525,7 +525,7 @@ class MeetingArchive:
             # A trusted recorder name also replaces a calendar guess.
             final = [{**line, "speaker": named["speaker"], "speaker_confidence": named["speaker_confidence"]}
                      if named.get("speaker") and (not line.get("speaker") or (
-                         line.get("speaker_confidence") == "calendar-one-on-one"
+                         line.get("speaker_confidence") in {"calendar-one-on-one", "call-window"}
                          and named.get("speaker_confidence") == "recorder-naming")) else line
                      for line, named in zip(live, final)]
             if final == live:

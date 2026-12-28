@@ -819,7 +819,13 @@ struct Transcript: Codable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let json = try encoder.encode(self)
 
-        try writeMarkdown(to: dir, names: SpeakerNames.read(from: dir))
+        var names = SpeakerNames.read(from: dir)
+        if names?.pendingTurns != nil {
+            names?.resolveTurns(in: self)
+            do { try names?.write(to: dir) }
+            catch { appendSessionLog("Could not save call-window timing", to: dir) }
+        }
+        try writeMarkdown(to: dir, names: names)
         try json
             .write(to: dir.appendingPathComponent("transcript.json"), options: .atomic)
     }
@@ -845,7 +851,7 @@ struct Transcript: Codable {
             created_at: created_at,
             segments: segments.map {
                 Segment(
-                    speaker: names.name(for: $0.speaker),
+                    speaker: names.displayName(for: $0) ?? $0.speaker,
                     start_ms: $0.start_ms,
                     end_ms: $0.end_ms,
                     text: $0.text
@@ -866,7 +872,7 @@ struct Transcript: Codable {
         }
         lines.append("")
         for seg in segments {
-            let who = names?.name(for: seg.speaker) ?? seg.speaker
+            let who = names?.displayName(for: seg) ?? seg.speaker
             lines.append("**[\(Self.clock(seg.start_ms))] \(who):** \(seg.text)")
             lines.append("")
         }

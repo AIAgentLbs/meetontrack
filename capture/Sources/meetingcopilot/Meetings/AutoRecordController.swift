@@ -367,6 +367,9 @@ final class AutoRecordController {
             let farEndQuietFor = now.timeIntervalSince(session.lastSystemSoundAt ?? session.startedAt)
             let start = session.context.scheduledStart
             let end = session.context.scheduledEnd
+            if !session.isPaused, session.callWindow.end.ended(at: now) {
+                reasons.append("call-window-closed")
+            }
             if let reason = Self.backstopStop(
                 trigger: session.trigger, levelsMeasurable: session.levelsMeasurable,
                 callTrackStalled: session.callTrackStalled,
@@ -414,6 +417,11 @@ final class AutoRecordController {
             standDown = .afterQuiet
             quietFamilies = []
             micActiveSince = nil
+        case "call-window-closed":
+            // Some apps keep the microphone open after closing their call window.
+            standDown = .untilRelease
+            micActiveSince = nil
+            lastDecision = localised("stopped — the call ended", "остановила — звонок кончился")
         case "calendar-event-ended":
             lastDecision = localised(
                 "stopped — calendar event ended", "остановила — событие календаря кончилось")

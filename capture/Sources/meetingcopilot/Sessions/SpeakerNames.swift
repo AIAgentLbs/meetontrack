@@ -73,6 +73,36 @@ struct SpeakerNames: Codable {
     var model: String?
     /// Keyed by the transcript's own speaker label: "me", "them", "them A".
     var speakers: [String: Entry]
+    // A single "them" can carry several people. Resolve the observations against
+    // final audio timings once, without changing the recognizer's labels.
+    var pendingTurns: [CallSpeakers.Turn]?
+    var callWindowLines: [String: String]?
+
+    // A real naming pass replaces this file, even if it has no more names to add.
+    var windowOnly: Bool?
+
+    private static func key(_ line: Transcript.Segment) -> String {
+        "\(line.speaker):\(line.start_ms):\(line.end_ms)"
+    }
+
+    mutating func resolveTurns(in transcript: Transcript) {
+        guard let pendingTurns else { return }
+        var lines: [String: String] = [:]
+        for line in transcript.segments where line.speaker == "them" || line.speaker.hasPrefix("them ") {
+            let entry = speakers[line.speaker]
+            guard entry?.name == nil, entry?.source != .manual else { continue }
+            lines[Self.key(line)] = CallSpeakers.name(in: pendingTurns, start: line.start_ms, end: line.end_ms)
+        }
+        callWindowLines = lines
+        if speakers.isEmpty && backend == nil { windowOnly = true }
+        self.pendingTurns = nil
+    }
+
+    func displayName(for line: Transcript.Segment) -> String? {
+        let entry = speakers[line.speaker]
+        if entry?.source == .manual { return entry?.name }
+        return callWindowLines?[Self.key(line)] ?? entry?.name
+    }
 
     init(
         created_at: String = ISO8601DateFormatter().string(from: Date()),
@@ -99,12 +129,6 @@ struct SpeakerNames: Codable {
         try encoder.encode(self).write(
             to: dir.appendingPathComponent(Self.file), options: .atomic
         )
-    }
-
-    /// What to print for a label: the name if there is one, otherwise the
-    /// label unchanged.
-    func name(for label: String) -> String {
-        speakers[label]?.name ?? label
     }
 
     /// A transcript's own word for a voice, in the language of the window
@@ -145,6 +169,8 @@ struct SpeakerNames: Codable {
     /// comes back uncertain leaves what was already there.
     func merged(with fresh: SpeakerNames) -> SpeakerNames {
         var result = fresh
+        result.callWindowLines = callWindowLines
+        result.pendingTurns = pendingTurns
         for (label, entry) in speakers {
             if entry.source == .manual {
                 result.speakers[label] = entry

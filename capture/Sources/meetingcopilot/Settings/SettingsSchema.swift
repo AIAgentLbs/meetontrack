@@ -252,6 +252,12 @@ enum SettingsSchema {
                       "google reads only a Google account connected to macOS; all also includes iCloud and local calendars.",
                       "google читает только Google-аккаунт, подключённый к macOS; all также включает iCloud и локальные календари."),
                   .choice(["google", "all"]), default: "all", needsRestart: true),
+            Entry(["speaker_names", "call_window"],
+                  localised("Read the call window", "Читать окно звонка"),
+                  localised(
+                      "Use Accessibility during recording to identify speakers and detect when the call ends.",
+                      "Во время записи использовать «Универсальный доступ», чтобы определять, кто говорит и когда заканчивается звонок."),
+                  .toggle, default: false),
             Entry(["speaker_names", "enabled"],
                   localised("Put names to speakers", "Подставлять имена говорящих"),
                   localised(

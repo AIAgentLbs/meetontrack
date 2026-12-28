@@ -35,6 +35,11 @@ final class RecordingSession {
     /// most of meta.json.
     let context: MeetingContext
     let trigger: Trigger
+    let callWindow = CallWindowMonitor()
+
+    func updateCallWindow() {
+        callWindow.update(families: tapFamilies, enabled: !stopped && !isPaused && Config.readCallWindow())
+    }
 
     var title: String? { context.title }
 
@@ -354,6 +359,7 @@ final class RecordingSession {
     /// Stop both tracks, write meta.json, and drop the in-progress manifest.
     @discardableResult
     func stop(reason: String = "manual", meetingID: String? = nil) -> Bool {
+        callWindow.stop()
         stallWatchdog?.invalidate()
         stallWatchdog = nil
         watchdog?.invalidate()
@@ -434,6 +440,10 @@ final class RecordingSession {
             meta["mic_restarts"] = restarts.map { $0.meta(iso: iso) }
         }
 
+        if system.wroteAudio, !callWindow.speakers.turns.isEmpty, context.oneToOneRemoteSpeaker == nil {
+            do { try callWindow.save(to: dir, audioStart: mic.wroteAudio ? earliest : systemStart) }
+            catch { appendSessionLog("Could not save call-window timing", to: dir) }
+        }
         Self.write(meta: meta, to: dir)
         try? FileManager.default.removeItem(at: dir.appendingPathComponent(Self.manifestFile))
         return true
@@ -461,6 +471,7 @@ final class RecordingSession {
     func pause() {
         guard !isPaused else { return }
         isPaused = true
+        updateCallWindow()
         pausedSince = Date()
         mic.setLiveAudioPaused(true)
         system.setLiveAudioPaused(true)
@@ -471,6 +482,7 @@ final class RecordingSession {
     func resume() {
         guard isPaused else { return }
         isPaused = false
+        updateCallWindow()
         if let since = pausedSince { pausedFor += Date().timeIntervalSince(since) }
         pausedSince = nil
         mic.isMuted = false

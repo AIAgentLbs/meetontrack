@@ -282,7 +282,7 @@ struct SettingsSchemaTests {
                 "apps": ["us.zoom"],
                 "ignore_apps": [],
             ],
-            "speaker_names": ["enabled": true, "backend": "auto", "model": "claude-sonnet-5"],
+            "speaker_names": ["enabled": true, "call_window": true, "backend": "auto", "model": "claude-sonnet-5"],
             "summary": [
                 "enabled": true,
                 "backend": "auto",

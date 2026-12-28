@@ -27,7 +27,7 @@ def base_speaker(segment: dict) -> tuple[str, str]:
     if segment.get("speaker_identity") == "unverified":
         return "unassigned", "Собеседник" if segment.get("speaker_confidence") == "capture-channel-loss" else "Распределить"
     voice = str(segment.get("voice_id") or "")
-    if re.fullmatch(r"remote-[1-9][0-9]*", voice):
+    if segment.get("speaker_confidence") != "call-window" and re.fullmatch(r"remote-[1-9][0-9]*", voice):
         slot = int(voice.split("-")[-1])
         if slot > 100:
             return voice, str(segment.get("speaker") or f"Восстановленный голос {slot - 100}")
@@ -216,6 +216,8 @@ class SpeakerEdits:
                 for field in ("speaker", "speaker_confidence", "speaker_identity"):
                     segment.pop(field, None)
             identity, label = base_speaker(segment)
+            if segment.get("speaker_confidence") == "call-window" and segment.get("voice_id") in names:
+                identity = segment["voice_id"]  # An earlier hand rename of this voice still wins.
             segment["segment_id"] = key
             target = identity
             labels.setdefault(target, label if target == identity else "Собеседник")

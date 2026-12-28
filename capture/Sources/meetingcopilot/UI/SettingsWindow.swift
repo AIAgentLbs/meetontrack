@@ -1,4 +1,5 @@
 import AppKit
+@preconcurrency import ApplicationServices
 
 /// The settings window: the setup form, and behind an Advanced tab, every
 /// entry in `SettingsSchema` that the form does not already ask.
@@ -600,7 +601,12 @@ final class SettingsWindow: NSObject, NSTextFieldDelegate {
         else { return }
 
         switch resolution {
-        case .set(let value): Config.update(path: entry.path, value: value)
+        case .set(let value):
+            if Config.update(path: entry.path, value: value),
+               entry.path == ["speaker_names", "call_window"], value as? Bool == true {
+                let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+                _ = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+            }
         case .clear: Config.update(path: entry.path, value: nil)
         case .invalid: return
         }

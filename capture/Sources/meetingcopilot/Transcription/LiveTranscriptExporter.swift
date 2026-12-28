@@ -84,6 +84,8 @@ actor LiveTranscriptExporter {
         speechTime.formatOptions.insert(.withFractionalSeconds)
         let segments = snapshot.entries.compactMap { entry -> Segment? in
             guard case .speech(let block) = entry else { return nil }
+            let calendar = block.speaker == .them ? context.oneToOneRemoteSpeaker : nil
+            let speaker = calendar ?? snapshot.windowName(for: block)
             return Segment(
                 source: block.speaker == .you ? "microphone" : "system",
                 timestamp: speechTime.string(from: context.startedAt.addingTimeInterval(
@@ -95,10 +97,8 @@ actor LiveTranscriptExporter {
                 text: block.text,
                 provisional: block.isProvisional,
                 voiceID: block.voiceID.map { "remote-\($0 + 1)" },
-                speaker: block.speaker == .them ? context.oneToOneRemoteSpeaker : nil,
-                speakerConfidence: block.speaker == .them
-                    && context.oneToOneRemoteSpeaker != nil
-                    ? "calendar-one-on-one" : nil
+                speaker: speaker,
+                speakerConfidence: calendar != nil ? "calendar-one-on-one" : (speaker != nil ? "call-window" : nil)
             )
         }
         let payload = Payload(

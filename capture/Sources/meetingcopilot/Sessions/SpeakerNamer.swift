@@ -73,7 +73,11 @@ enum SpeakerNamer {
         ).union(resolved.speakers.keys)
         // "me" is the person holding the machine: their name comes from Settings or
         // the account, never from what was said (MEETONTRACK-262).
-        let asking = labels.filter { !known.contains($0) && $0 != "me" }
+        let asking = labels.filter { label in
+            guard !known.contains(label), label != "me" else { return false }
+            guard let existing, existing.callWindowLines != nil else { return true }
+            return transcript.segments.contains { $0.speaker == label && existing.displayName(for: $0) == nil }
+        }
 
         guard !asking.isEmpty else {
             log("naming — every speaker already has a name")
@@ -116,7 +120,8 @@ enum SpeakerNamer {
                 fresh.speakers[label] = SpeakerNames.Entry(name: nil, source: .model)
             }
 
-            let merged = existing?.merged(with: fresh) ?? fresh
+            // A person may have corrected a name while the model was running.
+            let merged = (SpeakerNames.read(from: dir) ?? existing)?.merged(with: fresh) ?? fresh
             log("named \(merged.namedCount) of \(labels.count) speaker(s)")
             return finish(merged, transcript: transcript, dir: dir, log: log)
         } catch {

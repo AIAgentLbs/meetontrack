@@ -53,7 +53,7 @@ enum PostProcessor {
 
         var work = Work()
         work.names = policy.names
-            && !exists(SpeakerNames.file)
+            && (!exists(SpeakerNames.file) || SpeakerNames.read(from: dir)?.windowOnly == true)
             && !gaveUp(SessionState.Key.speakersStatus)
         work.summary = policy.summary
             && !exists("summary.md")

@@ -1267,7 +1267,8 @@ class TranscriptState:
                 if not recording_dir:
                     return None
                 root = Path(recording_dir)
-                return (signature(root / "meta.json"), signature(root / "transcript.json"))
+                return (signature(root / "meta.json"), signature(root / "transcript.json"),
+                        signature(root / "speakers.json"))
             input_signature = (signature(path), signature(recovered_path), final_signature(self.recording_dir))
             if input_signature == self._input_signature and input_signature[0] is not None:
                 return
@@ -1962,7 +1963,10 @@ class MeetingFrames:
                     segment["speaker"] = meet_name
                     segment["speaker_confidence"] = "meet-one-on-one"
 
-        segments = [s for s in segments if s.get("source") != "system" or s.get("speaker_identity") != "unverified"]
+        # A window mark belongs to this line alone. Never vote it onto a whole
+        # acoustic slot, or let a nearby screenshot replace it.
+        segments = [s for s in segments if s.get("source") != "system" or (
+            s.get("speaker_identity") != "unverified" and s.get("speaker_confidence") != "call-window")]
         # A speech model without diarization labels all call audio as one
         # voice. When frames show two or more different people talking, that
         # voice is the call channel, not a person: name each phrase from its

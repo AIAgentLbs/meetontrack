@@ -69,20 +69,36 @@ def _retain_live_voices(segments, live):
         # to either one; keep it unlabelled instead of collapsing the speakers.
         if len(overlap) == 1 and sum(overlap.values()) >= (end - start).total_seconds() * 0.7:
             segment["voice_id"] = next(iter(overlap))
-            segment["speaker_confidence"] = "acoustic-diarization"
+            if segment.get("speaker_confidence") != "call-window":
+                segment["speaker_confidence"] = "acoustic-diarization"
 
 
 def _recorder_names(root):
     """Far-end names the recorder's naming pass wrote to speakers.json (MEETONTRACK-197).
 
-    Only what the recorder itself applies: a name typed by a person, or a model
-    name at high confidence. The microphone is the local user by channel.
+    Only what the recorder itself applies: manual names, per-line window names
+    and high-confidence model names. The microphone is the local user by channel.
     """
     try:
-        speakers = json.loads((root / "speakers.json").read_text(encoding="utf-8-sig")).get("speakers") or {}
+        data = json.loads((root / "speakers.json").read_text(encoding="utf-8-sig"))
+        speakers = data.get("speakers") or {}
     except (OSError, ValueError, AttributeError):
         return {}
     names = {}
+    # One far-end channel may carry several people. Keep these names scoped
+    # to the exact final utterance, including after a manual correction.
+    lines = data.get("callWindowLines")
+    if not isinstance(speakers, dict):
+        return names
+    if isinstance(lines, dict):
+        for key, name in lines.items():
+            label = key.partition(":")[0]
+            entry = speakers.get(label)
+            if isinstance(entry, dict) and entry.get("source") == "manual":
+                continue
+            if (re.fullmatch(r"them(?: [A-Z]+)?:\d+:\d+", key) and isinstance(name, str)
+                    and 0 < len(name.strip()) <= 60 and name.isprintable()):
+                names[key] = (name.strip(), "call-window")
     for label, entry in speakers.items():
         if not (isinstance(entry, dict) and str(label).startswith("them")):
             continue
@@ -151,8 +167,9 @@ def canonical_segments(payload):
                 voices.setdefault(speaker, f"remote-{len(voices) + 1}")
                 segment["voice_id"] = voices[speaker]
                 segment["speaker_confidence"] = "acoustic-diarization"
-            if speaker in names:
-                segment["speaker"], segment["speaker_confidence"] = names[speaker]
+            named = names.get(f"{speaker}:{start}:{end}") or names.get(speaker)
+            if named:
+                segment["speaker"], segment["speaker_confidence"] = named
             segments.append(segment)
             kept.append((item, segment))
         if skipped > max(50, len(final["segments"]) // 20):
