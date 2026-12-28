@@ -42,7 +42,7 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
 - [ ] MEETONTRACK-281 (merged, Ready to deploy, P1): partial pictures are cleaned up, a confirmed call window keeps its picture when the AI check runs out of time, dropped pictures are counted by reason. Check on a real Mac call.
 - [ ] MEETONTRACK-285 (merged, Ready to deploy, P1): a picture of another browser tab is dropped before the AI sees it; a speaker needs a participant tile or a name known from this call. Check on a real Mac call.
 - [ ] MEETONTRACK-195 (merged, Ready to deploy, P1): live hints from the first minute when the recording has a call link, a guest or a calendar event with guests; the prepared memo binds by the event time. Check on a real Mac call.
-- [ ] MEETONTRACK-302 (In Progress, P1): call preparation files are found only with ripgrep, which no installer provides.
+- [ ] MEETONTRACK-302 (merged, Ready to deploy, P1): call preparation files are found without ripgrep. Check on a computer that never had it.
 - [ ] MEETONTRACK-286 (P2): false English phrases on the microphone track of a Russian call.
 - [ ] [MEETONTRACK-161](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-161/) (shipped in v0.1.34 on 2026-11-22, in Review): Home screen: today's and tomorrow's calendar meetings, each with 2-3 lines of its memo and sources; honest empty states (calendar not connected, no meetings, memo not ready).
   Design: [call flow redesign](superpowers/specs/2026-11-20-call-flow-redesign-design.md). Accepted at 30/40 or more on the Impeccable critique.
