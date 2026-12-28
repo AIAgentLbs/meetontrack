@@ -84,10 +84,19 @@ def talk_share(segments: list[dict], now: float, window: float = 180) -> float:
 
 def turn_ended(segments: list[dict]) -> dict | None:
     """Their newest final line when they spoke last and nobody speaks now."""
-    if not segments or any(item.get("provisional") for item in segments[-3:]):
+    if not segments:
         return None
     last = segments[-1]
-    return last if last.get("source") == "system" and str(last.get("text") or "").strip() else None
+    if last.get("source") != "system" or last.get("provisional") or not str(last.get("text") or "").strip():
+        return None
+    # A mic partial can outlive the speech it describes (MEETONTRACK-251).
+    start = _seconds(last.get("timestamp"))
+    for item in segments[-3:-1]:
+        if item.get("provisional"):
+            heard = _seconds(item.get("end_timestamp") or item.get("timestamp"))
+            if item.get("source") != "microphone" or heard is None or start is None or heard >= start:
+                return None
+    return last
 
 
 def _key(segment: dict) -> str:

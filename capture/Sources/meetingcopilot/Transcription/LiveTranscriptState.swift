@@ -59,6 +59,7 @@ struct LiveTranscriptState: Sendable {
         speaker: Speaker,
         text: String,
         startMilliseconds: Int,
+        endMilliseconds: Int? = nil,
         voiceID: Int? = nil,
         epoch resultEpoch: Int
     ) {
@@ -69,8 +70,9 @@ struct LiveTranscriptState: Sendable {
         if let index = provisionalIndex[speaker], entries.indices.contains(index),
            case .speech(var block) = entries[index] {
             block.text = text
-            if startMilliseconds > block.startMilliseconds {
-                block.endMilliseconds = max(block.endMilliseconds ?? block.startMilliseconds, startMilliseconds)
+            let end = endMilliseconds ?? startMilliseconds
+            if end > block.startMilliseconds {
+                block.endMilliseconds = max(block.endMilliseconds ?? block.startMilliseconds, end)
             }
             if let voiceID { block.voiceID = voiceID }
             entries[index] = .speech(block)
@@ -81,11 +83,16 @@ struct LiveTranscriptState: Sendable {
             speaker: speaker,
             text: text,
             startMilliseconds: max(0, startMilliseconds),
+            endMilliseconds: endMilliseconds,
             voiceID: voiceID,
             isProvisional: true
         )))
         provisionalIndex[speaker] = entries.index(before: entries.endIndex)
         orderCurrentEpochSpeech()
+    }
+
+    func hasPartial(_ speaker: Speaker) -> Bool {
+        provisionalIndex[speaker] != nil
     }
 
     /// Ends a speaker's block, so the next words from that side open a new

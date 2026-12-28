@@ -1,9 +1,14 @@
 """MEETONTRACK-234: when the teleprompter asks, what it sends and what it shows."""
+import io
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import teleprompter
+import teleprompter_replay
 from teleprompter import Teleprompter, grounded, talk_share, turn_ended
 
 TICKET = SimpleNamespace(key="k1", state="ready")
@@ -209,6 +214,58 @@ class TeleprompterTests(unittest.TestCase):
         self.assertAlmostEqual(talk_share(segments, now), 0.75)
         self.assertIsNone(turn_ended(segments[:1]))
         self.assertEqual(turn_ended(segments), segments[1])
+
+    def test_remote_final_asks_on_first_tick_despite_stale_mic_partial(self):
+        session = FakeSession([WARM, answer()])
+        tp, _ = prompter(FakeAI(session))
+        mic = line("microphone", "Hello", 1, provisional=True)
+        question = line("system", "Ready?", 10)
+        tp.observe(call(mic))
+        settle(tp)
+        tp.observe(call(mic, question))
+        settle(tp)
+        self.assertEqual(len(session.asked), 2)
+        self.assertIn("Ready?", session.asked[-1])
+        self.assertNotIn("Hello", session.asked[-1])
+        self.assertTrue(tp.snapshot("m1")["phrase"]["question"])
+
+    def test_current_speech_still_blocks_a_prompt(self):
+        question = line("system", "Ready?", 10)
+        mic = line("microphone", "Wait", 12, provisional=True)
+        self.assertIsNone(turn_ended([{**question, "provisional": True}]))
+        self.assertIsNone(turn_ended([question, mic]))
+        overlap = dict(line("microphone", "Wait", 8, provisional=True), end_timestamp=mic["timestamp"])
+        self.assertIsNone(turn_ended([overlap, question]))
+
+    def test_replay_delays_text_but_the_mic_still_takes_the_floor(self):
+        greeting = line("microphone", "Hello", 0)
+        question = dict(line("system", "Ready?", 5), end_timestamp=line("system", "", 8)["timestamp"])
+        reply = line("microphone", "Yes", 12)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "call.json"
+            path.write_text(json.dumps(call(greeting, question, reply)))
+            for delay in (13, 4, 1.2, 0):
+                session = FakeSession([WARM, answer()])
+                args = ["replay", str(path)] + (["--final-delay", str(delay)] if delay else [])
+                with patch("sys.argv", args), patch("sys.stdout", new_callable=io.StringIO) as out, \
+                        patch("sys.stderr", new_callable=io.StringIO), \
+                        patch.object(teleprompter_replay, "AIService", return_value=FakeAI(session)):
+                    teleprompter_replay.main()
+                if delay >= 4:  # The reply starts at or before the final.
+                    self.assertEqual(len(session.asked), 1)  # warm-up only
+                    self.assertEqual(out.getvalue(), "")
+                else:
+                    result = json.loads(out.getvalue())
+                    self.assertEqual(result["at"], teleprompter._seconds(question["end_timestamp"]) + delay)
+                    self.assertIn("Ready?", result["line"])
+                    self.assertTrue(result["show"])
+
+    def test_replay_rejects_invalid_delays_before_opening_a_call(self):
+        for delay in ("-1", "nan", "inf"):
+            with patch("sys.argv", ["replay", "unused", "--final-delay", delay]), \
+                    patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit) as error:
+                teleprompter_replay.main()
+            self.assertEqual(error.exception.code, 2)
 
 
 if __name__ == "__main__":

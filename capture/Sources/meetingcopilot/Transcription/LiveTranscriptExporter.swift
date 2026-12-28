@@ -79,15 +79,18 @@ actor LiveTranscriptExporter {
 
     func publish(_ snapshot: LiveTranscriptionCoordinator.Snapshot, context: Context) {
         let now = Date()
+        // A short reply can start and finish within the same second.
+        let speechTime = ISO8601DateFormatter()
+        speechTime.formatOptions.insert(.withFractionalSeconds)
         let segments = snapshot.entries.compactMap { entry -> Segment? in
             guard case .speech(let block) = entry else { return nil }
             return Segment(
                 source: block.speaker == .you ? "microphone" : "system",
-                timestamp: Self.iso(context.startedAt.addingTimeInterval(
+                timestamp: speechTime.string(from: context.startedAt.addingTimeInterval(
                     Double(block.startMilliseconds) / 1000
                 )),
                 endTimestamp: block.endMilliseconds.map {
-                    Self.iso(context.startedAt.addingTimeInterval(Double($0) / 1000))
+                    speechTime.string(from: context.startedAt.addingTimeInterval(Double($0) / 1000))
                 },
                 text: block.text,
                 provisional: block.isProvisional,

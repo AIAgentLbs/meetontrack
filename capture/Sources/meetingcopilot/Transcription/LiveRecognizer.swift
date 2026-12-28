@@ -6,9 +6,9 @@ import Foundation
 /// ships stream natively; Parakeet runs through FluidAudio's sliding window.
 /// Both report one running text per utterance through the callback.
 protocol LiveRecognizer: Sendable {
-    /// Audio without a decoded word that ends an utterance. A streaming model
-    /// answers within a chunk, so a short pause is a real one; the sliding
-    /// window answers a window at a time, so a pause has to outlast it.
+    /// Windowed recognizers can flush on audio silence before the first word.
+    var usesSlidingWindow: Bool { get }
+    /// Audio without a decoded word. Also the fallback in noisy rooms.
     var pauseEndingUtterance: Double { get }
     func setPartialCallback(_ callback: @escaping @Sendable (String) -> Void) async
     func process(_ buffer: sending AVAudioPCMBuffer) async throws
@@ -63,6 +63,7 @@ enum LiveModels: @unchecked Sendable {
 struct NemotronLiveRecognizer: LiveRecognizer {
     let manager: StreamingNemotronMultilingualAsrManager
     let language: String
+    let usesSlidingWindow = false
     var pauseEndingUtterance: Double { 2 }
 
     func setPartialCallback(_ callback: @escaping @Sendable (String) -> Void) async {
@@ -91,6 +92,7 @@ struct NemotronLiveRecognizer: LiveRecognizer {
 /// be reopened, so the next utterance gets a fresh manager on the same
 /// loaded models.
 actor ParakeetLiveRecognizer: LiveRecognizer {
+    nonisolated let usesSlidingWindow = true
     private let models: AsrModels
     private let source: AudioSource
     private let config = SlidingWindowAsrConfig.streaming
@@ -164,13 +166,20 @@ actor ParakeetLiveRecognizer: LiveRecognizer {
     func finishUtterance() async throws -> String {
         let finished = manager
         let final = try await finished.finish()
-        updates?.cancel()
+        // Drain the old listener before its last update can reach the next utterance.
+        await finished.cancel()
+        await updates?.value
+        try Task.checkCancellation()
         chunks = []
         enqueued = 0
         decoded = 0
-        await finished.cancel()
         manager = try await Self.started(models: models, source: source)
         await listen()
+        // Stop may have cleaned the previous manager while this one loaded.
+        if Task.isCancelled {
+            await cleanup()
+            throw CancellationError()
+        }
         return final.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 

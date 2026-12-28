@@ -10,8 +10,81 @@ import os.lock
 /// not downloaded, no choice yet) is a status with its reason; the recording
 /// never depends on it.
 actor LiveTranscriptionCoordinator {
-    private struct AudioPacket: @unchecked Sendable {
-        var buffer: AVAudioPCMBuffer
+    struct AudioPacket: @unchecked Sendable {
+        let buffer: AVAudioPCMBuffer
+        let end: TimeInterval
+    }
+
+    /// One FIFO per side. Keep the usual 48-buffer limit except while the
+    /// consumer is finishing. A stalled finish is bounded by the watchdog.
+    struct AudioInput: Sendable {
+        private struct Pending: Sendable {
+            var packets: [AudioPacket] = []
+            var finishing = false
+        }
+
+        let ready = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        private let pending = OSAllocatedUnfairLock(initialState: Pending())
+
+        /// False only for normal queue pressure. Recovery owns stalled decodes.
+        func enqueue(_ packet: AudioPacket) -> Bool {
+            pending.withLock { state in
+                let overloaded = !state.finishing && state.packets.count >= 48
+                if overloaded { state.packets.removeFirst() }
+                if state.finishing, let first = state.packets.first,
+                   packet.end - first.end >= RecognitionRecoveryPolicy.stallAfter {
+                    return true
+                }
+                state.packets.append(packet)
+                if state.packets.count == 1 { ready.continuation.yield(()) }
+                return !overloaded
+            }
+        }
+
+        func beginFinish() {
+            pending.withLock { $0.finishing = true }
+        }
+
+        func drain() -> [AudioPacket] {
+            pending.withLock { state in
+                defer { state = Pending() }
+                return state.packets
+            }
+        }
+    }
+
+    /// MEETONTRACK-251. Time a windowed utterance from captured audio, even
+    /// when its first decoded word arrives only at finish.
+    private struct Speech {
+        static let pause = 1.2
+        var start: Int?
+        var end: Int?
+        var quiet = 0.0
+        var voiced = 0.0
+        var sinceFinish = 2.0
+
+        mutating func observe(peak: Float?, seconds: Double, at time: TimeInterval) {
+            sinceFinish += seconds
+            guard let peak else {
+                quiet = 0
+                return
+            }
+            if peak >= AudioLevel.speechThreshold {
+                if start == nil { start = max(0, Int(((time - seconds) * 1000).rounded())) }
+                end = Int((time * 1000).rounded())
+                voiced += seconds
+                quiet = 0
+            } else if start != nil {
+                quiet += seconds
+                // Discard isolated clicks so they cannot date the next reply.
+                if quiet >= Self.pause && (voiced * 1000).rounded() < 100 {
+                    self = Speech(sinceFinish: sinceFinish)
+                }
+            }
+        }
+
+        // At most one padded finish per two seconds of audio on each side.
+        var paused: Bool { quiet >= Self.pause && sinceFinish >= 2 }
     }
 
     typealias Status = LiveRecognitionStatus
@@ -91,11 +164,9 @@ actor LiveTranscriptionCoordinator {
     /// Handing the recorders their sinks is deferred until the model is
     /// actually consuming audio — see `startPipeline`.
     private var attach: (@Sendable (SessionSinks?) -> Void)?
-    private var pendingSinks: SessionSinks?
     private var drops: [Date] = []
     private var lastConsumedAt: [Source: Date] = [:]
-    /// What a pause has to outlast to end an utterance, from the recognizer.
-    private var pauseEndingABlock: Double = 2
+    private var speech: [Source: Speech] = [:]
     /// The engine reports one running transcript per speaker and never says
     /// where an utterance ended, so the pause is what ends it here.
     private var partials = CumulativePartials()
@@ -108,7 +179,7 @@ actor LiveTranscriptionCoordinator {
 
     private var loadTask: Task<Void, Never>?
     private var consumerTasks: [Task<Void, Never>] = []
-    private var continuations: [AsyncStream<AudioPacket>.Continuation] = []
+    private var inputs: [Source: AudioInput] = [:]
     private var managers: [Source: LiveRecognizer] = [:]
     private var sharedModels: (choice: STTChoice, models: LiveModels)?
     private var currentRemoteVoice: Int?
@@ -212,13 +283,6 @@ actor LiveTranscriptionCoordinator {
         sharedModels = nil
     }
 
-    /// Builds the queues and their sinks but does not hand the sinks over.
-    ///
-    /// Loading a model takes several seconds, and audio pushed into a queue
-    /// nobody is reading yet fills five seconds of buffer and then overflows —
-    /// which used to be reported as "your Mac couldn't keep up" before a
-    /// single word had been transcribed. The recorders start feeding the
-    /// queues at the moment the model starts consuming them, and not before.
     private func startPipeline(epoch: Int) {
         pipelineStartedAt = Date()
         inputTimes.withLock { $0.removeAll() }
@@ -232,34 +296,12 @@ actor LiveTranscriptionCoordinator {
         if sharedModels?.choice != choice { sharedModels = nil }
         drops.removeAll(keepingCapacity: true)
         partials.reset()
+        speech.removeAll(keepingCapacity: true)
         silentSeconds.removeAll(keepingCapacity: true)
         currentRemoteVoice = nil
-        decodedSomething = [
-            .mic: .init(initialState: false),
-            .system: .init(initialState: false),
-        ]
-
-        // This is a live preview, so freshness matters more than preserving a
-        // backlog the model can no longer catch up with. When decoding is
-        // temporarily slower than real time, discard the oldest queued audio
-        // and keep consuming the current conversation.
-        let micPair = AsyncStream<AudioPacket>.makeStream(
-            bufferingPolicy: .bufferingNewest(48))
-        let systemPair = AsyncStream<AudioPacket>.makeStream(
-            bufferingPolicy: .bufferingNewest(48))
-        continuations = [micPair.continuation, systemPair.continuation]
-
-        pendingSinks = SessionSinks(
-            mic: makeSink(continuation: micPair.continuation, source: .mic, epoch: epoch),
-            system: makeSink(continuation: systemPair.continuation, source: .system, epoch: epoch))
         loadTask = Task { [weak self] in
             guard let self else { return }
-            await self.loadAndConsume(
-                mic: micPair.stream,
-                system: systemPair.stream,
-                choice: choice,
-                epoch: epoch
-            )
+            await self.loadAndConsume(choice: choice, epoch: epoch)
         }
     }
 
@@ -274,33 +316,23 @@ actor LiveTranscriptionCoordinator {
         }
     }
 
-    nonisolated private func makeSink(
-        continuation: AsyncStream<AudioPacket>.Continuation,
+    private func makeSink(
+        input: AudioInput,
         source: Source,
         epoch: Int
     ) -> LiveAudioBufferRelay.Sink {
         let inputTimes = self.inputTimes
+        let start = startedAt
         return { [weak self] buffer in
-            inputTimes.withLock { $0[source] = Date() }
-            switch continuation.yield(AudioPacket(buffer: buffer)) {
-            case .enqueued:
-                break
-            case .dropped:
+            let now = Date()
+            inputTimes.withLock { $0[source] = now }
+            if !input.enqueue(AudioPacket(buffer: buffer, end: now.timeIntervalSince(start))) {
                 Task { await self?.pipelineOverloaded(source: source, epoch: epoch) }
-            case .terminated:
-                break
-            @unknown default:
-                break
             }
         }
     }
 
-    private func loadAndConsume(
-        mic: AsyncStream<AudioPacket>,
-        system: AsyncStream<AudioPacket>,
-        choice: STTChoice,
-        epoch: Int
-    ) async {
+    private func loadAndConsume(choice: STTChoice, epoch: Int) async {
         async let loadedRemoteDiarizer: RemoteSpeakerDiarizer? = Self.remoteDiarizer()
         do {
             let shared: LiveModels
@@ -314,9 +346,6 @@ actor LiveTranscriptionCoordinator {
 
             let micManager = try await shared.recognizer(source: .microphone)
             let systemManager = try await shared.recognizer(source: .system)
-            pauseEndingABlock = micManager.pauseEndingUtterance
-            await installCallback(on: micManager, source: .mic, epoch: epoch)
-            await installCallback(on: systemManager, source: .system, epoch: epoch)
             let remoteDiarizer = await loadedRemoteDiarizer
             guard transcript.epoch == epoch, transcript.isEnabled else {
                 await micManager.cleanup()
@@ -324,28 +353,49 @@ actor LiveTranscriptionCoordinator {
                 return
             }
 
-            managers = [.mic: micManager, .system: systemManager]
-            consumerTasks = [
-                consume(
-                    mic, from: .mic, with: micManager,
-                    spoken: decodedSomething[.mic], epoch: epoch),
-                consume(
-                    system, from: .system, with: systemManager,
-                    spoken: decodedSomething[.system], epoch: epoch,
-                    remoteDiarizer: remoteDiarizer),
-            ]
-            status = .live
-            lastConsumedAt = [.mic: Date(), .system: Date()]
-            publish()
-            if let sinks = pendingSinks {
-                pendingSinks = nil
-                attach?(sinks)
-            }
+            await startConsuming(
+                mic: AudioInput(), system: AudioInput(), micManager: micManager,
+                systemManager: systemManager, remoteDiarizer: remoteDiarizer)
         } catch is CancellationError {
             return
         } catch {
             fail(error.localizedDescription, epoch: epoch)
         }
+    }
+
+    /// Attach the sinks only after both recognizers are ready. Buffering
+    /// through a cold model load would immediately overload the preview.
+    func startConsuming(
+        mic: AudioInput, system: AudioInput,
+        micManager: LiveRecognizer, systemManager: LiveRecognizer,
+        remoteDiarizer: RemoteSpeakerDiarizer?
+    ) async {
+        let epoch = transcript.epoch
+        decodedSomething = [.mic: .init(initialState: false), .system: .init(initialState: false)]
+        await installCallback(on: micManager, source: .mic, epoch: epoch)
+        await installCallback(on: systemManager, source: .system, epoch: epoch)
+        guard transcript.epoch == epoch, transcript.isEnabled else {
+            await micManager.cleanup()
+            await systemManager.cleanup()
+            return
+        }
+        inputs = [.mic: mic, .system: system]
+        managers = [.mic: micManager, .system: systemManager]
+        consumerTasks = [
+            consume(
+                mic, from: .mic, with: micManager,
+                spoken: decodedSomething[.mic], epoch: epoch),
+            consume(
+                system, from: .system, with: systemManager,
+                spoken: decodedSomething[.system], epoch: epoch,
+                remoteDiarizer: remoteDiarizer),
+        ]
+        status = .live
+        lastConsumedAt = [.mic: Date(), .system: Date()]
+        publish()
+        attach?(SessionSinks(
+            mic: makeSink(input: mic, source: .mic, epoch: epoch),
+            system: makeSink(input: system, source: .system, epoch: epoch)))
     }
 
     /// Whatever speaker model files are on this Mac (the first in
@@ -369,6 +419,7 @@ actor LiveTranscriptionCoordinator {
         source: Source,
         epoch: Int
     ) async {
+        guard transcript.epoch == epoch else { return }
         let pulse = decodedSomething[source]
         let generation = (callbackGeneration[source] ?? 0) + 1
         callbackGeneration[source] = generation
@@ -379,7 +430,7 @@ actor LiveTranscriptionCoordinator {
     }
 
     nonisolated private func consume(
-        _ stream: AsyncStream<AudioPacket>,
+        _ input: AudioInput,
         from source: Source,
         with manager: LiveRecognizer,
         spoken pulse: OSAllocatedUnfairLock<Bool>?,
@@ -389,30 +440,34 @@ actor LiveTranscriptionCoordinator {
         Task { [weak self] in
             var activeRemoteDiarizer = remoteDiarizer
             do {
-                for await packet in stream {
-                    guard !Task.isCancelled else { return }
-                    await self?.observeAudio(peak: AudioLevel.peak(of: packet.buffer), from: source, epoch: epoch)
-                    let seconds = Double(packet.buffer.frameLength)
-                        / packet.buffer.format.sampleRate
-                    if let diarizer = activeRemoteDiarizer {
-                        do {
-                            if let voice = try diarizer.process(packet.buffer) {
-                                await self?.receivedRemoteVoice(voice, epoch: epoch)
+                for await _ in input.ready.stream {
+                    for packet in input.drain() {
+                        guard !Task.isCancelled else { return }
+                        let seconds = Double(packet.buffer.frameLength)
+                            / packet.buffer.format.sampleRate
+                        if let diarizer = activeRemoteDiarizer {
+                            do {
+                                if let voice = try diarizer.process(packet.buffer) {
+                                    await self?.receivedRemoteVoice(voice, epoch: epoch)
+                                }
+                            } catch {
+                                activeRemoteDiarizer = nil
+                                FileHandle.standardError.write(Data(
+                                    "remote speaker diarization stopped: \(error)\n".utf8
+                                ))
                             }
-                        } catch {
-                            activeRemoteDiarizer = nil
-                            FileHandle.standardError.write(Data(
-                                "remote speaker diarization stopped: \(error)\n".utf8
-                            ))
                         }
+                        await self?.observeAudio(
+                            peak: AudioLevel.peak(of: packet.buffer), seconds: seconds,
+                            at: packet.end, from: source, epoch: epoch)
+                        try await manager.process(packet.buffer)
+                        let spoken = pulse?.withLock { decoded -> Bool in
+                            defer { decoded = false }
+                            return decoded
+                        } ?? false
+                        await self?.decoded(
+                            seconds: seconds, spoken: spoken, from: source, epoch: epoch)
                     }
-                    try await manager.process(packet.buffer)
-                    let spoken = pulse?.withLock { decoded -> Bool in
-                        defer { decoded = false }
-                        return decoded
-                    } ?? false
-                    await self?.decoded(
-                        seconds: seconds, spoken: spoken, from: source, epoch: epoch)
                 }
             } catch is CancellationError {
                 return
@@ -426,19 +481,26 @@ actor LiveTranscriptionCoordinator {
         guard transcript.epoch == epoch else { return }
         if let generation, callbackGeneration[source] != generation { return }
         guard let text = partials.text(from: text, for: source.speaker) else { return }
-        let milliseconds = Int(Date().timeIntervalSince(startedAt) * 1000)
+        let timing = speech[source]
         transcript.applyPartial(
             speaker: source.speaker,
             text: text,
-            startMilliseconds: milliseconds,
+            startMilliseconds: timing?.start ?? Int(Date().timeIntervalSince(startedAt) * 1000),
+            endMilliseconds: timing?.end,
             voiceID: source == .system ? currentRemoteVoice : nil,
             epoch: epoch
         )
-        publish()
+        if generation != nil { publish() } // The finish publishes the final block once.
     }
 
-    private func observeAudio(peak: Float?, from source: Source, epoch: Int) {
-        guard transcript.epoch == epoch, source == .system, let peak else { return }
+    private func observeAudio(
+        peak: Float?, seconds: Double, at time: TimeInterval, from source: Source, epoch: Int
+    ) {
+        guard transcript.epoch == epoch else { return }
+        if managers[source]?.usesSlidingWindow == true {
+            speech[source, default: Speech()].observe(peak: peak, seconds: seconds, at: time)
+        }
+        guard source == .system, let peak else { return }
         let now = Date()
         let lost = captureWarnings.lastIndex { $0.reason == "system-audio-lost" }
         if peak > 0.00001 {
@@ -466,45 +528,31 @@ actor LiveTranscriptionCoordinator {
         guard let previous = currentRemoteVoice, previous != voice else { return }
         guard transcript.endSegment(speaker: .them, epoch: epoch) else { return }
         partials.close(.them)
+        speech[.system] = nil
         publish()
     }
 
-    /// How much audio a side has to go through without decoding a word before
-    /// its block is closed. Tokens only arrive while someone is speaking, so a
-    /// gap in them is a pause — the audio needs no second listen to hear it.
-    ///
-    /// Measured in audio rather than on the clock: the model can fall a couple
-    /// of seconds behind while it warms up, and a stopwatch reads that as a
-    /// pause and cuts the sentence it is still working through. How long is
-    /// the recognizer's: a streaming model answers within a chunk, a sliding
-    /// window only once per window.
-
+    /// Count audio, never time spent waiting for the recognizer. Token silence
+    /// still ends streaming blocks and covers a noisy or unmeasurable signal.
     private func decoded(
         seconds: Double, spoken: Bool, from source: Source, epoch: Int
     ) async {
-        guard transcript.epoch == epoch else { return }
+        guard transcript.epoch == epoch, let manager = managers[source] else { return }
         recoverFromOverloadIfCaughtUp(epoch: epoch)
         lastConsumedAt[source] = Date()
-        guard !spoken else {
-            silentSeconds[source] = 0
-            return
-        }
-        let silence = (silentSeconds[source] ?? 0) + seconds
+        let silence = spoken ? 0 : (silentSeconds[source] ?? 0) + seconds
         silentSeconds[source] = silence
-        guard silence >= pauseEndingABlock else { return }
-        await endSegment(on: source, epoch: epoch)
+        guard speech[source]?.paused == true ||
+                (silence >= manager.pauseEndingUtterance && transcript.hasPartial(source.speaker))
+        else { return }
+        await endSegment(on: source, manager: manager, epoch: epoch)
     }
 
     /// Closes the block and asks the engine to commit, which clears the
     /// accumulation the next block would otherwise be appended to — the whole
     /// meeting decoded again on every chunk, into one paragraph per speaker.
-    private func endSegment(on source: Source, epoch: Int) async {
-        guard transcript.entries.contains(where: {
-            if case .speech(let block) = $0 {
-                return block.speaker == source.speaker && block.isProvisional
-            }
-            return false
-        }), let manager = managers[source] else { return }
+    private func endSegment(on source: Source, manager: LiveRecognizer, epoch: Int) async {
+        inputs[source]?.beginFinish()
         // Ignore callbacks queued by the previous decoder state, including
         // finish()'s flush callback. Apply its returned final text exactly once.
         callbackGeneration[source, default: 0] += 1
@@ -514,7 +562,9 @@ actor LiveTranscriptionCoordinator {
             received(final, from: source, epoch: epoch)
             transcript.endSegment(speaker: source.speaker, epoch: epoch)
             partials.reset(source.speaker)
+            if manager.usesSlidingWindow { speech[source] = Speech(sinceFinish: 0) }
             silentSeconds[source] = 0
+            decodedSomething[source]?.withLock { $0 = false }
             await installCallback(on: manager, source: source, epoch: epoch)
             publish()
         } catch {
@@ -637,7 +687,6 @@ actor LiveTranscriptionCoordinator {
     /// temporary disable and released at the end of the recording.
     private func stopPipeline(releaseSharedModels: Bool) {
         currentRemoteVoice = nil
-        pendingSinks = nil
         attach?(nil)
         let detached = detachPipeline()
         let oldManagers = detached.managers
@@ -655,8 +704,8 @@ actor LiveTranscriptionCoordinator {
         let oldLoad = loadTask
         oldLoad?.cancel()
         loadTask = nil
-        continuations.forEach { $0.finish() }
-        continuations.removeAll(keepingCapacity: false)
+        for input in inputs.values { input.ready.continuation.finish() }
+        inputs.removeAll(keepingCapacity: false)
         consumerTasks.forEach { $0.cancel() }
         consumerTasks.removeAll(keepingCapacity: false)
         let oldManagers = Array(managers.values)

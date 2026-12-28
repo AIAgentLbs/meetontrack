@@ -6,6 +6,147 @@ import Testing
 @testable import meetingcopilot
 
 struct LiveTranscriptTests {
+    private typealias Input = LiveTranscriptionCoordinator.AudioInput
+    private typealias Packet = LiveTranscriptionCoordinator.AudioPacket
+
+    private actor FakeRecognizer: LiveRecognizer {
+        nonisolated let usesSlidingWindow: Bool
+        nonisolated var pauseEndingUtterance: Double { usesSlidingWindow ? 13 : 2 }
+        private let emitsPartial: Bool
+        private let duringFinish: @Sendable () -> Void
+        private var callback: (@Sendable (String) -> Void)?
+        private(set) var frames: [Int] = []
+        private(set) var finishes: [Int] = []
+
+        init(windowed: Bool = true, emitsPartial: Bool = false, duringFinish: @escaping @Sendable () -> Void = {}) {
+            usesSlidingWindow = windowed
+            self.emitsPartial = emitsPartial
+            self.duringFinish = duringFinish
+        }
+
+        func setPartialCallback(_ callback: @escaping @Sendable (String) -> Void) async {
+            self.callback = callback
+        }
+
+        func process(_ buffer: sending AVAudioPCMBuffer) async throws {
+            frames.append(Int(buffer.frameLength))
+            if emitsPartial && frames.count == 1 { callback?("Ready") }
+        }
+
+        func finishUtterance() async throws -> String {
+            finishes.append(frames.count)
+            callback?("late flush callback")
+            if finishes.count == 1 { duringFinish() }
+            await Task.yield()
+            return finishes.count == 2 ? "" : "Ready?"
+        }
+
+        func cleanup() async {}
+    }
+
+    private func packet(_ milliseconds: Int, endingAt end: Int, loud: Bool = false) throws -> Packet {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let frames = AVAudioFrameCount(milliseconds * 16)
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+        buffer.frameLength = frames
+        buffer.floatChannelData![0].update(repeating: loud ? AudioLevel.speechThreshold : 0, count: Int(frames))
+        return Packet(buffer: buffer, end: Double(end) / 1000)
+    }
+
+    private func waitForAudio(_ ready: () async -> Bool) async throws {
+        for _ in 0..<200 {
+            if await ready() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let completed = await ready()
+        try #require(completed)
+    }
+
+    @Test("A windowed short reply flushes once at 1.2 s, with capture times and no lost restart audio")
+    func shortReplyBeforeFirstWindow() async throws {
+        let coordinator = LiveTranscriptionCoordinator(resolve: { .unavailable("fixture") })
+        await coordinator.beginRecording(enabled: true, update: { _ in }, attach: { _ in })
+        let mic = Input(), system = Input()
+        let burst = try (1...60).map {
+            try packet($0.isMultiple(of: 2) ? 11 : 9, endingAt: 5_000 + $0 * 10, loud: true)
+        } + [packet(1_200, endingAt: 6_800), packet(250, endingAt: 7_050), packet(3_000, endingAt: 10_050)]
+        let recognizer = FakeRecognizer {
+            for packet in burst { #expect(system.enqueue(packet)) }
+        }
+        await coordinator.startConsuming(
+            mic: mic, system: system, micManager: FakeRecognizer(), systemManager: recognizer,
+            remoteDiarizer: nil)
+        // The acoustic copy is decoded first but starts after the system voice.
+        let echo = try [packet(400, endingAt: 3_900, loud: true), packet(1_200, endingAt: 5_100)]
+        for packet in echo { #expect(mic.enqueue(packet)) }
+        try await waitForAudio { await coordinator.snapshot.entries.count == 1 }
+        let first = try [
+            packet(20, endingAt: 320, loud: true), packet(1_680, endingAt: 2_000),
+            packet(300, endingAt: 2_300, loud: true), packet(1_100, endingAt: 3_400),
+            packet(400, endingAt: 3_800, loud: true), packet(1_200, endingAt: 5_000),
+        ]
+        for packet in first { #expect(system.enqueue(packet)) }
+        try await waitForAudio { await recognizer.frames.count == first.count + burst.count }
+        let frames = await recognizer.frames
+        let finishes = await recognizer.finishes
+        #expect(frames == (first + burst).map { Int($0.buffer.frameLength) })
+        #expect(finishes == [6, 68]) // The second flush waits out the per-side cost limit.
+        let snapshot = await coordinator.snapshot
+        #expect(snapshot.status == .live)
+        #expect(snapshot.entries == [
+            .speech(.init(speaker: .them, text: "Ready?", startMilliseconds: 2_000,
+                          endMilliseconds: 3_800, isProvisional: false)),
+            .speech(.init(speaker: .you, text: "Ready?", startMilliseconds: 3_500,
+                          endMilliseconds: 3_900, isProvisional: false)),
+        ])
+        let segments = snapshot.entries.compactMap { entry -> Transcript.Segment? in
+            guard case .speech(let block) = entry, let end = block.endMilliseconds else { return nil }
+            return Transcript.Segment(speaker: block.speaker == .them ? "them" : "me",
+                                      start_ms: block.startMilliseconds, end_ms: end, text: block.text)
+        }
+        #expect(EchoFilter.dropEchoes(segments).map(\.speaker) == ["them"])
+        await coordinator.finishRecording()
+    }
+
+    @Test("Token silence still closes noisy windows at 13 s and streaming blocks at 2 s")
+    func tokenPauseFallback() async throws {
+        for windowed in [true, false] {
+            let coordinator = LiveTranscriptionCoordinator(resolve: { .unavailable("fixture") })
+            await coordinator.beginRecording(enabled: true, update: { _ in }, attach: { _ in })
+            let mic = Input()
+            let recognizer = FakeRecognizer(windowed: windowed, emitsPartial: true)
+            await coordinator.startConsuming(
+                mic: mic, system: Input(), micManager: recognizer, systemManager: FakeRecognizer(),
+                remoteDiarizer: nil)
+            let first = try packet(200, endingAt: 3_000, loud: true)
+            #expect(mic.enqueue(first))
+            try await waitForAudio { await coordinator.snapshot.entries.count == 1 }
+            let limit = windowed ? 13 : 2
+            for second in 1...limit {
+                let buffer = try packet(1_000, endingAt: 3_000 + second * 1_000, loud: windowed)
+                #expect(mic.enqueue(buffer))
+            }
+            try await waitForAudio {
+                guard case .speech(let block) = await coordinator.snapshot.entries.first else { return false }
+                return !block.isProvisional
+            }
+            let finishes = await recognizer.finishes
+            #expect(finishes == [limit + 1])
+            let snapshot = await coordinator.snapshot
+            guard case .speech(let block) = snapshot.entries.first else {
+                Issue.record("Missing final block")
+                return
+            }
+            #expect(!block.isProvisional)
+            #expect(block.text == "Ready?")
+            if windowed {
+                #expect(block.startMilliseconds == 2_800)
+                #expect(block.endMilliseconds == 16_000)
+            }
+            await coordinator.finishRecording()
+        }
+    }
+
     @Test("A decoder reset keeps a repeated phrase and leaves the other channel intact")
     func partialsAcrossUtterances() {
         var partials = CumulativePartials()
