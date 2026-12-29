@@ -388,7 +388,7 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.requests, [])
         self.assertEqual(list(self.folder.iterdir()), [])
 
-    def test_private_deletion_and_departing_uploader_cancel_only_their_jobs(self):
+    def test_only_the_departing_uploader_stops_queued_jobs(self):
         self.channels = (0,)
         with self.db:
             self.db.execute("UPDATE members SET role='member' WHERE email='one'")
@@ -399,17 +399,21 @@ class ServiceTest(unittest.TestCase):
         self.client.set_cookie("cloud", "web")
         other = self.submit("two")
         self.run_queue(1)
-        for action in ("/meetings/recording/delete", "/delete-account"):
-            with self.db:
-                self.db.execute("""INSERT INTO meetings(workspace,id,title,files,size,prefix,uploader,private)
-                                   VALUES('one','recording','Recording','[]',1,'one/input/','one',1)""")
-            job = self.submit()
-            self.assertEqual(self.client.post(action).status_code, 302)
-            self.run_queue()
-            self.assertEqual(self.call(job, "two").status_code, 404)
-            self.assertEqual([m for m, _, _ in self.requests], ["POST"])
+        with self.db:
+            self.db.execute("""INSERT INTO meetings(workspace,id,title,files,size,prefix,uploader,private)
+                               VALUES('one','recording','Recording','[]',1,'one/input/','one',1)""")
+        # A meeting arrives after its transcription, so its deletion concerns no job (another recording's answer stays).
+        kept = self.submit()
+        self.run_queue()
+        self.assertEqual(self.client.post("/meetings/recording/delete").status_code, 302)
+        self.assertEqual(self.call(kept).json["status"], "completed")
+        job = self.submit()
+        sent = len([m for m, _, _ in self.requests if m == "POST"])
+        self.assertEqual(self.client.post("/delete-account").status_code, 302)
+        self.run_queue()
+        self.assertEqual(self.call(job, "two").status_code, 404)
+        self.assertEqual(len([m for m, _, _ in self.requests if m == "POST"]), sent)
         self.assertEqual(self.call(other, "two").json["status"], "completed")
-        self.assertEqual(self.db.execute("SELECT sum(seconds) FROM speech_jobs").fetchone(), (62,))
 
     def test_account_deletion_drops_local_text_before_provider_cleanup(self):
         self.channels = (0,)

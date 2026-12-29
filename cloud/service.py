@@ -609,11 +609,9 @@ def create_app(database=DATABASE):
         with g.db:
             g.db.execute("BEGIN IMMEDIATE")
             user = require()
-            _, _, prefix, _, uploader, private, _, _ = meeting(user, mid)
+            _, _, prefix, _, uploader, _, _, _ = meeting(user, mid)
             if not (uploader or billing.is_owner(*user)):
                 abort(403)
-            if private:
-                speech.cancel(g.db, user[1], user[0])
             discard(prefix)
             g.db.execute("INSERT INTO deleted_meetings VALUES(?,?)", (user[1], mid))
             g.db.execute("DELETE FROM meetings WHERE workspace=? AND id=?", (user[1], mid))
