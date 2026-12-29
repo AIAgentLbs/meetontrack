@@ -82,7 +82,8 @@ class DeliveryRetry:
                     previous = dict(report)
                     for channel in channels:
                         previous[fields[channel]] = "pending"
-                    previous.pop("mail_error", None)
+                    if "email" in channels:
+                        previous.pop("mail_error", None)
                     # Persist uncertainty BEFORE the send; a crash must never
                     # trigger an unconfirmed automatic duplicate on restart.
                     report["last_delivery_request"] = request
@@ -97,6 +98,11 @@ class DeliveryRetry:
                     delivery = self.archive.deliver(detail, {**report, "pdf_path": str(pdf or "")},
                                                     previous=previous, channels=channels, manual=True)
                     report.update(delivery)
+                    if ("drive" in channels and acknowledged.get("drive_status") == "uploaded"
+                            and delivery.get("drive_status") != "uploaded"):
+                        # The job describes this failure, the report still points to the earlier upload.
+                        report.update({key: value for key, value in acknowledged.items()
+                                       if key.startswith("drive_") and key != "drive_error"})
                     report["delivery_checked_at"] = datetime.now(timezone.utc).isoformat()
                     report["last_delivery_result"] = delivery
                     write_json(path, report)

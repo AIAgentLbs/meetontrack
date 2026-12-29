@@ -100,6 +100,47 @@ class AfterArchiveTests(unittest.TestCase):
         self.assertEqual(self.sent, 1)
         self.assertTrue(self.report().get("delivery_started_at"))
 
+    def test_send_now_after_the_window_is_one_attempt_for_just_this_report(self):
+        self.archive.after.hold("m1")
+        self.archive.generate_report("m1")
+        path = self.reports / "m1" / "report.json"
+        old = iso(datetime.now(timezone.utc) - timedelta(days=4))
+        path.write_text(json.dumps({**self.report(), "generated_at": old}))
+        other = self.reports / "m2"
+        other.mkdir()
+        (other / "report.json").write_text(path.read_text())
+        (other / "after.json").write_text(json.dumps({"send_now_at": self.now - 4 * 86400}))
+        with patch.object(self.archive, "report_detail", wraps=self.archive.report_detail) as detail:
+            self.archive.retry_pending_deliveries()
+            self.assertEqual(self.sent, 0)
+            self.archive.after.send_now("m1")
+            self.due_retry()
+            self.assertEqual(self.sent, 1)
+            self.archive.after.send_now("m1")
+            self.due_retry()
+            self.archive.retry_pending_deliveries()
+            self.assertEqual(self.sent, 1)
+            self.assertTrue(all(call.args[0] == "m1" for call in detail.call_args_list))
+        self.assertTrue(self.report()["delivery_on_request"])
+        self.assertNotIn("delivery_retry_at", self.report())
+
+    def test_send_now_after_restart_on_request_failure_is_visible_and_never_retried(self):
+        self.archive.after.hold("m1")
+        self.archive.generate_report("m1", on_request=True)
+        self.archive.after = archive.AfterState(self.reports)  # No in-memory list of held reports.
+        self.archive.deliver.side_effect = None
+        self.archive.deliver.return_value = {"mail_status": "failed"}
+        self.archive.after.send_now("m1")
+        self.due_retry()
+        self.archive.deliver.assert_called_once()
+        self.archive.after.send_now("m1")
+        self.due_retry()
+        self.assertEqual(self.archive.retry_pending_deliveries(), 0)
+        self.archive.deliver.assert_called_once()
+        self.assertNotIn("delivery_retry_at", self.report())
+        health = self.archive.delivery_health()
+        self.assertEqual(health["channels"]["gmail"]["issues"], [{"meeting_id": "m1", "reason": "retry_expired"}])
+
     def test_held_report_with_the_crm_is_not_a_failure(self):
         """A held report waits on every channel, the CRM included: no delivery failure after 15 min (J, final M1)."""
         settings = {"email_enabled": True, "email_to": "synthetic@example.test", "twenty_enabled": True,

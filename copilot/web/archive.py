@@ -228,7 +228,7 @@ DRIVE_TRANSCRIPT = "transcript.txt"
 # MEETONTRACK-146: what the Twenty CRM channel leaves in report.json.
 TWENTY_OUTCOME = ("twenty_status", "twenty_note_id", "twenty_target", "twenty_candidates", "twenty_choice",
                   "twenty_withheld", "twenty_error", "twenty_next_step")
-DELIVERY_OUTCOME = ("drive_status", "drive_folder", "drive_folder_url", "drive_html_url", "drive_pdf_url",
+DELIVERY_OUTCOME = ("drive_status", "drive_error", "drive_folder", "drive_folder_url", "drive_html_url", "drive_pdf_url",
                     "drive_links_status", "mail_status", "gmail_message_id", "mail_error", "mail_unread",
                     "telegram_status", "telegram_message_id", "delivery_started_at", "delivery_attempts",
                     *TWENTY_OUTCOME)
@@ -1824,6 +1824,7 @@ class MeetingArchive:
                 # profile must not change mid-send); a slow Drive upload still blocks it.
                 try:
                     if sending:
+                        self.after.cancel(identity)
                         delivery = self.deliver(detail, meta, previous=previous_delivery)
                     elif deliver and not meta.get("delivery_on_request"):
                         # "unknown" (a send whose outcome was lost) stays: only the person resends it.
@@ -1891,18 +1892,19 @@ class MeetingArchive:
     def _report_meta(self, detail: dict, report_dir: Path, html_path: Path, pdf_path: Path | None, frames: int,
                      source_signature: str, *, deliver: bool, on_request: bool,
                      pdf_error: str = "") -> tuple[dict, dict, dict]:
-        previous_report = {**(detail.get("report") or {}),
-                           **_json(report_dir / "report.json", {}),
-                           **_json(report_dir / "delivery-receipts.json", {})}
+        receipts = _json(report_dir / "delivery-receipts.json", {})
+        previous_report = {**(detail.get("report") or {}), **_json(report_dir / "report.json", {}), **receipts}
         previous_delivery = dict(previous_report)
         if (previous_report.get("source_signature") != source_signature
                 and previous_report.get("drive_status") == "uploaded"):
             # A revised PDF must replace its Drive copy, but a previously
             # delivered email or Telegram message must never be resent.
             previous_delivery["drive_status"] = "pending"
+            if receipts.pop("drive_status", None):
+                _atomic_json(report_dir / "delivery-receipts.json", receipts)
         meta = {
             **{key: previous_report[key] for key in ("last_delivery_request", "last_delivery_result", "mail_error",
-                                                     "ready_at", "memo_check", "mail_to", "telegram_to")
+                                                     "drive_error", "ready_at", "memo_check", "mail_to", "telegram_to")
                if key in previous_report},
             "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "html": f"/api/archive/report/{detail['meeting_id']}/index.html",
@@ -1956,17 +1958,19 @@ class MeetingArchive:
     def _retry_report(self, path: Path, settings: dict, now: datetime) -> bool:
         """Retry one report's delivery; True when a delivery was attempted."""
         meta = _json(path, {})
-        if not isinstance(meta, dict) or meta.get("report_missing") or meta.get("delivery_on_request"):
-            return False  # Only the person's button sends it.
+        if not isinstance(meta, dict) or meta.get("report_missing"):
+            return False
         generated = _date(str(meta.get("delivery_started_at") or meta.get("generated_at") or ""))
-        if not generated or (now - generated).total_seconds() > self.delivery_retry_days * 86400:
-            return False  # The window runs from the first send, not from a later refresh.
-        retry_at = _date(str(meta.get("delivery_retry_at") or ""))
-        if retry_at and retry_at > now:
+        if not generated:
+            return False
+        on_request = meta.get("delivery_on_request") or now - generated > timedelta(days=self.delivery_retry_days)
+        if on_request and not self.after.requested(path.parent.name):
             return False
         attempts = int(meta.get("delivery_attempts") or 0)
-        if attempts >= AUTO_ATTEMPTS:
-            return False  # Shown to the person now; their button sends it again.
+        if not on_request:
+            retry_at = _date(str(meta.get("delivery_retry_at") or ""))
+            if (retry_at and retry_at > now) or attempts >= AUTO_ATTEMPTS:
+                return False
         wants_drive = delivery_enabled(settings, "drive")
         wants_mail = delivery_enabled(settings, "email") and meta.get("mail_status") != "unknown"
         wants_telegram = delivery_enabled(settings, "telegram") and meta.get("telegram_status") != "unknown"
@@ -1981,6 +1985,8 @@ class MeetingArchive:
             or wants_twenty
         )
         if not pending:
+            if on_request:
+                self.after.cancel(path.parent.name)
             return False
         ready_at = _date(str(meta.get("ready_at") or ""))
         ready_epoch = ready_at.timestamp() if ready_at else None
@@ -2016,17 +2022,22 @@ class MeetingArchive:
                     self.after.blocked(path.parent.name, ready_epoch)
                     return False  # A Hold pressed since the check above wins.
                 try:
+                    self.after.cancel(path.parent.name)
+                    if on_request:
+                        # MEETONTRACK-178: show this one outcome in delivery health without starting a new window.
+                        meta["delivery_on_request"] = True
+                        meta.setdefault("last_delivery_request", f"after-{taken}")
+                        meta.pop("delivery_retry_at", None)
                     meta.update(self.deliver(detail, meta, previous=meta))
                     meta.setdefault("delivery_started_at", now.isoformat(timespec="seconds"))
                     meta["delivery_checked_at"] = now.isoformat(timespec="seconds")
-                    # Three automatic attempts with backoff (MEETONTRACK-189 step 7);
-                    # after the last, no next attempt is promised.
-                    meta["delivery_attempts"] = attempts + 1
-                    if attempts + 1 < AUTO_ATTEMPTS:
-                        meta["delivery_retry_at"] = (now + timedelta(
-                            minutes=DELIVERY_RETRY_BACKOFF_MINUTES[attempts])).isoformat(timespec="seconds")
-                    else:
-                        meta.pop("delivery_retry_at", None)
+                    if not on_request:
+                        meta["delivery_attempts"] = attempts + 1
+                        if attempts + 1 < AUTO_ATTEMPTS:
+                            meta["delivery_retry_at"] = (now + timedelta(
+                                minutes=DELIVERY_RETRY_BACKOFF_MINUTES[attempts])).isoformat(timespec="seconds")
+                        else:
+                            meta.pop("delivery_retry_at", None)
                     _atomic_json(path, meta)
                     if _went(meta):
                         self.after.delivered(path.parent.name, taken)
@@ -2174,8 +2185,8 @@ class MeetingArchive:
                     "telegram_status": str(readable.get("telegram_status") or "unknown"),
                     "drive_status": str(readable.get("drive_status") or "pending"),
                     **{key: value for key, value in receipts.items()
-                       if key in {"mail_status", "gmail_message_id", "telegram_status", "telegram_message_id",
-                                  "twenty_status", "twenty_note_id"}},
+                       if key in {"drive_status", "drive_error", "mail_status", "gmail_message_id",
+                                  "telegram_status", "telegram_message_id", "twenty_status", "twenty_note_id"}},
                     "state_repaired_at": now.isoformat(timespec="seconds"),
                 }
                 repaired.pop("report_missing", None)
@@ -2498,6 +2509,8 @@ class MeetingArchive:
 
     def _gws_call(self, *args: str, timeout: int = 60, diagnostics: dict | None = None) -> dict | None:
         """Use the already-authorized Workspace CLI without exposing tokens."""
+        if diagnostics is not None:
+            diagnostics.pop("exit_code", None)  # A timeout has no exit code, even after a successful lookup.
         if self.delivery_settings.profile() == "custom":
             from google_api import delivery
             try:
@@ -2512,7 +2525,8 @@ class MeetingArchive:
             gws = self.delivery_settings.executable()
         except ValueError as error:
             if diagnostics is not None:
-                diagnostics.update(provider="gws", reason=str(error))
+                diagnostics.update(provider="gws", reason=str(error) if str(error) in {
+                    "google_not_connected", "google_connector_missing"} else "client_unavailable")
             return None
         try:
             # gws confines uploads/attachments to cwd. Keep it local to this
@@ -2527,6 +2541,8 @@ class MeetingArchive:
                 if diagnostics is not None:
                     diagnostics.update(MeetingArchive._delivery_failure("gws", result))
                 return None
+            if diagnostics is not None and args[0] == "drive":
+                diagnostics["exit_code"] = result.returncode  # Even a zero exit can have an invalid response.
             from google_context import json_payload
             payload = json_payload(result.stdout or "{}")
             return payload if isinstance(payload, dict) else None
@@ -2608,69 +2624,80 @@ class MeetingArchive:
                 break
         return {"provider": provider, "reason": reason, "exit_code": result.returncode}
 
-    def _gws_items(self, parent_id: str, name: str) -> list[dict]:
+    def _gws_items(self, parent_id: str, name: str, diagnostics: dict) -> list[dict] | None:
         escaped = name.replace("'", "\\'")
         params = json.dumps({
             "q": f"'{parent_id}' in parents and name = '{escaped}' and trashed = false",
             "fields": "files(id,name,mimeType,webViewLink)", "pageSize": 20,
         })
-        payload = self._gws_call("drive", "files", "list", "--params", params) or {}
-        return [item for item in payload.get("files", []) if isinstance(item, dict)]
+        diagnostics["step"] = "list"
+        payload = self._gws_call("drive", "files", "list", "--params", params, diagnostics=diagnostics)
+        items = (payload or {}).get("files")
+        if not isinstance(items, list) or any(not isinstance(item, dict) or not item.get("id") for item in items):
+            return None  # A failed lookup must never create a second folder or file.
+        return items
 
     def _upload_drive_report_gws(
-        self, reports_folder_id: str, folder_name: str, source: Path
+        self, reports_folder_id: str, folder_name: str, source: Path, diagnostics: dict
     ) -> tuple[str, dict[str, str]]:
         """Upload a private report tree with the user's existing Google token."""
-        folder = next(
-            (item for item in self._gws_items(reports_folder_id, folder_name)
-             if item.get("mimeType") == "application/vnd.google-apps.folder"), None
-        )
-        if not folder:
-            folder = self._gws_call(
+        # MEETONTRACK-300: keep only the operation and report-owned names, never the folder title.
+        diagnostics.update(provider="google_oauth" if self.delivery_settings.profile() == "custom" else "gws",
+                           reason="invalid_response")
+
+        def ensure_folder(parent: str, name: str) -> dict | None:
+            items = self._gws_items(parent, name, diagnostics)
+            if items is None:
+                return None
+            mime = "application/vnd.google-apps.folder"
+            folder = next((item for item in items if item.get("mimeType") == mime), None)
+            if folder:
+                return folder
+            diagnostics["step"] = "folder"
+            return self._gws_call(
                 "drive", "files", "create", "--json", json.dumps({
-                    "name": folder_name, "parents": [reports_folder_id],
-                    "mimeType": "application/vnd.google-apps.folder",
-                }), "--params", '{"fields":"id,name,mimeType,webViewLink"}',
+                    "name": name, "parents": [parent], "mimeType": mime,
+                }), "--params", '{"fields":"id,name,mimeType,webViewLink"}', diagnostics=diagnostics,
             )
+
+        folder = ensure_folder(reports_folder_id, folder_name)
         folder_id = str((folder or {}).get("id") or "")
         if not folder_id:
-            return "auth_required", {}
+            return ("failed" if diagnostics["step"] == "list" else "auth_required"), {}
         files = [source / "index.html", source / "meeting-report.pdf"]
         files.extend(sorted((source / "assets").glob("*.jpg")))
         files.extend(path for path in [source / DRIVE_TRANSCRIPT] if path.is_file())
         uploaded: dict[str, dict] = {}
         for path in files:
+            diagnostics.pop("file", None)
+            diagnostics.pop("exit_code", None)
+            if path.parent == source or re.fullmatch(r"frame-[0-9]+\.jpg", path.name):
+                diagnostics["file"] = path.name
             if not path.is_file():
+                diagnostics.update(step="upload", reason="client_failed")
                 return "failed", {}
             parent = folder_id
-            if path.parent.name == "assets":
-                assets = next(
-                    (item for item in self._gws_items(folder_id, "assets")
-                     if item.get("mimeType") == "application/vnd.google-apps.folder"), None
-                )
-                if not assets:
-                    assets = self._gws_call(
-                        "drive", "files", "create", "--json", json.dumps({
-                            "name": "assets", "parents": [folder_id],
-                            "mimeType": "application/vnd.google-apps.folder",
-                        }), "--params", '{"fields":"id,name,mimeType,webViewLink"}',
-                    )
+            if path.parent == source / "assets":
+                assets = ensure_folder(folder_id, "assets")
                 parent = str((assets or {}).get("id") or "")
                 if not parent:
                     return "failed", {}
-            existing = next(iter(self._gws_items(parent, path.name)), None)
+            items = self._gws_items(parent, path.name, diagnostics)
+            if items is None:
+                return "failed", {}
+            diagnostics["step"] = "upload"
             params = json.dumps({"fields": "id,name,webViewLink"})
-            if existing:
-                params = json.dumps({"fileId": existing["id"], "fields": "id,name,webViewLink"})
+            if items:
+                params = json.dumps({"fileId": items[0]["id"], "fields": "id,name,webViewLink"})
                 item = self._gws_call(
                     "drive", "files", "update", "--params", params,
-                    "--upload", str(path), timeout=180,
+                    "--upload", str(path), timeout=180, diagnostics=diagnostics,
                 )
             else:
                 item = self._gws_call(
                     "drive", "files", "create", "--json", json.dumps({
                         "name": path.name, "parents": [parent],
-                    }), "--params", params, "--upload", str(path), timeout=180,
+                    }), "--params", params, "--upload", str(path), timeout=180, diagnostics=diagnostics,
                 )
             if not item or not item.get("id"):
                 return "failed", {}
@@ -2682,6 +2709,7 @@ class MeetingArchive:
             "drive_html_url": str(html_file.get("webViewLink") or f"https://drive.google.com/file/d/{html_file['id']}/view"),
             "drive_pdf_url": str(pdf_file.get("webViewLink") or f"https://drive.google.com/file/d/{pdf_file['id']}/view"),
         }
+        diagnostics.clear()
         return "uploaded", links
 
     def deliver(self, detail: dict, report: dict, *, previous: dict | None = None, channels: set[str] | None = None, manual: bool = False) -> dict:
@@ -2727,7 +2755,7 @@ class MeetingArchive:
             if before:
                 held[field] = {key: receipts.get(key) for key in values}
                 receipts[field] = "unknown"
-            elif values[field] in {"sent", "unknown"}:
+            elif values[field] in {"sent", "unknown", "uploaded"} or values.get("drive_error"):
                 receipts.update({key: value for key, value in values.items() if value is not None})
             elif (held.get(field) or {}).get(field) == "sent":
                 # A confirmed resend failed: the earlier delivery still stands.
@@ -2747,16 +2775,15 @@ class MeetingArchive:
             drive_links = {}
 
         # Never select a shared ambient account or fall back to another provider.
-        try:
-            gws = self.delivery_settings.executable()
-        except ValueError:
-            gws = None
-        if self.delivery_settings.profile() == "custom":
-            gws = True  # Product-native OAuth, not a subprocess executable.
         recipient = str(settings.get("email_to") or "").strip() if allowed("email") else ""
-        google_account = str(settings.get("google_account") or recipient).strip()
-        if self.delivery_settings.profile() == "custom":
-            google_account = self.delivery_settings.own_google_status().get("account", "")
+        custom = self.delivery_settings.profile() == "custom"
+        google_account = (self.delivery_settings.own_google_status().get("account", "") if custom
+                          else str(settings.get("google_account") or recipient).strip())
+        try:
+            gws = custom or self.delivery_settings.executable()
+        except ValueError as exc:
+            gws = None
+            connector_error = "google_not_connected" if str(exc) == "google_not_connected" else "google_connector_missing"
         reports_folder_id = str(settings.get("drive_folder_id") or "").strip()
         if not allowed("drive") or not has_pdf:
             reports_folder_id, local_drive, remote = "", None, ""
@@ -2770,36 +2797,54 @@ class MeetingArchive:
 
         # The API upload is authoritative: delivery proceeds only after Google
         # returns private webViewLink values for both report files.
+        drive_error = None
         if drive_status == "uploaded":
-            if not drive_links and gws and reports_folder_id and has_pdf:
+            if not drive_links and gws and reports_folder_id:
+                drive_error = {}
                 refreshed, links = self._upload_drive_report_gws(
-                    reports_folder_id, folder_name, source
+                    reports_folder_id, folder_name, source, diagnostics=drive_error
                 )
                 if refreshed == "uploaded":
                     drive_links = links
                     drive_folder = links.get("drive_folder_url", drive_folder)
         elif gws and google_account and reports_folder_id:
+            drive_error = {}
             drive_status, drive_links = self._upload_drive_report_gws(
-                reports_folder_id, folder_name, source
+                reports_folder_id, folder_name, source, diagnostics=drive_error
             )
             drive_folder = drive_links.get("drive_folder_url", "")
         elif local_drive is not None and local_drive.parent.exists():
+            drive_error = {}
+
+            def copy_file(src, dst):
+                try:
+                    return shutil.copy2(src, dst)
+                except OSError:
+                    # copytree combines failures, so capture the safe name before it does.
+                    path = Path(src)
+                    if path.parent == source or re.fullmatch(r"frame-[0-9]+\.jpg", path.name):
+                        drive_error["file"] = path.name
+                    raise
+
+            step = "folder"
             try:
                 destination_path = local_drive / folder_name
                 private_dir(destination_path)
+                step = "upload"
                 for filename in ("index.html", "meeting-report.pdf", DRIVE_TRANSCRIPT):
                     if filename == DRIVE_TRANSCRIPT and not (source / filename).is_file():
                         continue
-                    shutil.copy2(source / filename, destination_path / filename)
+                    copy_file(source / filename, destination_path / filename)
                 source_assets = source / "assets"
                 if source_assets.is_dir():
                     shutil.copytree(
-                        source_assets, destination_path / "assets", dirs_exist_ok=True
+                        source_assets, destination_path / "assets", dirs_exist_ok=True, copy_function=copy_file
                     )
                 drive_status = "uploaded"
                 drive_folder = str(destination_path)
             except OSError:
                 drive_status = "failed"
+                drive_error.update(provider="local", step=step, reason="client_failed")
         elif remote:
             destination = f"{remote.rstrip('/')}/{folder_name}"
             command = [
@@ -2807,14 +2852,37 @@ class MeetingArchive:
                 "--include", "index.html", "--include", "meeting-report.pdf", "--include", DRIVE_TRANSCRIPT,
                 "--include", "assets/**", "--create-empty-src-dirs",
             ]
+            drive_error = {}
             try:
                 result = subprocess.run(
                     command, capture_output=True, text=True, timeout=180,
                     env=os.environ | ({"PATH": "/opt/homebrew/bin:/usr/bin:/bin"} if os.name != "nt" else {}),
                 )
                 drive_status = "uploaded" if result.returncode == 0 else "auth_required"
-            except (OSError, subprocess.TimeoutExpired):
+                if result.returncode:
+                    drive_error.update(self._delivery_failure("rclone", result), step="upload")
+            except (OSError, subprocess.TimeoutExpired) as exc:
                 drive_status = "failed"
+                drive_error.update(provider="rclone", step="upload", reason=(
+                    "timeout_outcome_unknown" if isinstance(exc, subprocess.TimeoutExpired) else "client_unavailable"))
+        elif local_drive is not None:
+            drive_status = "failed"
+            drive_error = {"provider": "local", "step": "folder", "reason": "client_unavailable"}
+        elif reports_folder_id:
+            drive_status = "auth_required"
+            drive_error = {"provider": "google_oauth" if custom else "gws", "step": "folder",
+                           "reason": "authorization_required" if gws else connector_error}
+
+        if drive_error is None:
+            saved = previous.get("drive_error")
+            drive_error = {key: saved[key] for key in ("provider", "reason", "step", "file", "exit_code")
+                           if key in saved} if isinstance(saved, dict) else {}
+        else:
+            if drive_error:
+                print(f"Drive upload failed: {drive_error}", flush=True)
+            # A failed resend records the failure alongside the earlier successful upload.
+            uploaded = manual and "uploaded" in (report.get("drive_status"), receipts.get("drive_status"))
+            receipt({"drive_status": "uploaded" if uploaded else drive_status, "drive_error": drive_error})
 
         mail_status = str(previous.get("mail_status") or "not_configured")
         gmail_message_id = previous.get("gmail_message_id")
@@ -3027,6 +3095,7 @@ class MeetingArchive:
         outcome = {
             **twenty,
             "drive_status": drive_status,
+            "drive_error": drive_error,
             "drive_folder": drive_folder,
             **drive_links,
             "drive_links_status": "ready" if drive_links else "unavailable",

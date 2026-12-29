@@ -373,11 +373,18 @@
     box.append(search, skip, create, list);
     return box;
   }
+  function driveReason(report) {
+    const reason = report?.drive_error?.reason;
+    // Other codes either have no translation or refer specifically to a mailbox.
+    return ["authorization_expired", "authorization_required", "authorization_missing", "permission_missing",
+      "google_not_connected", "google_connector_missing", "attachment_outside_working_directory"].includes(reason)
+      ? text("drive") + ": " + text(reason) : "";
+  }
   window.deliveryControls = meeting => {
     const root = document.createElement("section"); root.className="delivery-retry-controls";
     const status = document.createElement("p"); status.setAttribute("role","status");
     const error = meeting.report?.mail_error?.reason;
-    if(error) status.textContent=text(error);
+    status.textContent=[error && text(error), driveReason(meeting.report)].filter(Boolean).join(" · ");
     root.append(status);
     const channels=[["email","mail_status","retry"],["drive","drive_status","retryDrive"],["telegram","telegram_status","retryTelegram"]];
     if(meeting.report?.twenty_status) channels.push(["twenty","twenty_status","twentyRetry"]);
@@ -399,8 +406,12 @@
           while(job.state === "sending") {if(Date.now()>deadline) throw new Error("timeout_outcome_unknown"); await new Promise(resolve=>setTimeout(resolve,1500)); job=(await api("/api/delivery/job")).job; if(job.request_id!==request_id) throw new Error("delivery_busy");}
           if(job.error) throw new Error(job.error);
           const delivered=job.report?.[field];
-          status.textContent=["sent","uploaded"].includes(delivered) ? text("done") : text(job.report?.mail_error?.reason || "failed");
-          if(job.report) meeting.report={...meeting.report,...job.report};
+          const reason = channel === "drive" ? driveReason(job.report)
+            : channel === "email" && job.report?.mail_error?.reason && text(job.report.mail_error.reason);
+          status.textContent=["sent","uploaded"].includes(delivered) ? text("done") : reason || text("failed");
+          if(channel === "drive" && meeting.report.drive_status === "uploaded" && delivered !== "uploaded") {
+            meeting.report.drive_error = job.report?.drive_error;
+          } else if(job.report) meeting.report={...meeting.report,...job.report};
           root.dispatchEvent(new CustomEvent("delivery-complete", {bubbles:true, detail:meeting}));
           if(channel === "email" && delivered === "sent") button.textContent=text("resend");
         } catch(error) {status.textContent=text(error.message);}

@@ -363,6 +363,99 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(deliver.call_args.kwargs["previous"]["mail_status"], "sent")
         self.assertEqual(deliver.call_args.kwargs["previous"]["telegram_status"], "sent")
 
+    def drive_report(self):
+        source = self.archive.reports_root / "meeting-1"
+        source.mkdir()
+        (source / "index.html").write_text("synthetic")
+        self.pdf = source / "meeting-report.pdf"
+        self.pdf.write_bytes(b"%PDF-test")
+        return {"pdf_path": str(self.pdf), "generated_at": self.detail["started_at"]}
+
+    def test_drive_failure_keeps_only_the_failed_step_and_safe_diagnostics(self):
+        report = self.drive_report()
+        path = self.pdf.parent / "report.json"
+        report.update(mail_status="sent", delivery_attempts=2)
+        path.write_text(json.dumps(report))
+        empty = subprocess.CompletedProcess([], 0, '{"files":[]}', "")
+        created = subprocess.CompletedProcess([], 0, '{"id":"synthetic"}', "")
+        failed = subprocess.CompletedProcess([], 7, "https://private.test", "invalid_grant token=secret x@example.test")
+        with patch.object(self.archive, "report_detail", return_value=self.detail), \
+             patch.object(self.archive, "report_matches", return_value=True), \
+             patch("archive.subprocess.run", side_effect=[empty, created, empty, created, empty, failed]), \
+             patch("builtins.print") as log:
+            self.assertEqual(self.archive.retry_pending_deliveries(), 1)
+        stored = json.loads(path.read_text())
+        self.assertEqual((stored["drive_status"], stored["delivery_attempts"]), ("failed", 3))
+        error = {"provider": "gws", "step": "upload", "file": "meeting-report.pdf",
+                 "reason": "authorization_expired", "exit_code": 7}
+        self.assertEqual(stored["drive_error"], error)
+        receipts = self.pdf.parent / "delivery-receipts.json"
+        self.assertEqual(json.loads(receipts.read_text())["drive_error"], error)
+        logged = str(log.call_args_list)
+        self.assertIn("authorization_expired", logged)
+        for private in ("secret", "private.test", "@", self.detail["title"], str(self.pdf.parent)):
+            self.assertNotIn(private, logged)
+        with patch("archive.subprocess.run", side_effect=[empty, created, empty, created, empty, created]):
+            result = self.archive.deliver(self.detail, report, previous=stored)
+        self.assertEqual(result["drive_status"], "uploaded")
+        self.assertEqual(result["drive_error"], {})
+        self.assertFalse(json.loads(receipts.read_text()).get("drive_error"))
+
+    def test_drive_failed_list_is_never_an_empty_folder(self):
+        report = self.drive_report()
+        empty = subprocess.CompletedProcess([], 0, '{"files":[]}', "")
+        folder = subprocess.CompletedProcess([], 0, '{"id":"folder"}', "")
+        for before, step, name in (([], "list", None), ([empty], "folder", None), ([empty, folder], "list", "index.html")):
+            with self.subTest(step=step, file=name), patch("archive.subprocess.run", side_effect=[
+                    *before, subprocess.CompletedProcess([], 2, "private", "quota exceeded")]) as run:
+                result = self.archive.deliver(self.detail, report, channels={"drive"})
+                error = result["drive_error"]
+                self.assertEqual((error["step"], error.get("file"), error["reason"], error["exit_code"]),
+                                 (step, name, "rate_limited", 2))
+                self.assertEqual(run.call_count, len(before) + 1)
+
+    def test_drive_invalid_response_and_timeout_keep_only_the_failing_calls_exit_code(self):
+        report = self.drive_report()
+        empty = subprocess.CompletedProcess([], 0, '{"files":[]}', "")
+        with patch("archive.subprocess.run", side_effect=[empty, subprocess.CompletedProcess([], 0, "private", "")]):
+            error = self.archive.deliver(self.detail, report, channels={"drive"})["drive_error"]
+        self.assertEqual(error, {"provider": "gws", "step": "folder", "reason": "invalid_response", "exit_code": 0})
+        with patch("archive.subprocess.run", side_effect=[empty, subprocess.TimeoutExpired(["private"], 60)]):
+            error = self.archive.deliver(self.detail, report, channels={"drive"})["drive_error"]
+        self.assertEqual(error, {"provider": "gws", "step": "folder", "reason": "timeout_outcome_unknown"})
+
+    def test_drive_oauth_local_and_rclone_failures(self):
+        report = self.drive_report()
+
+        def upload():
+            return self.archive.deliver(self.detail, report, channels={"drive"})
+
+        with patch.object(self.archive.delivery_settings, "profile", return_value="custom"), \
+             patch.object(self.archive.delivery_settings, "own_google_status", return_value={"account": "x@example.test"}), \
+             patch("google_api.delivery", side_effect=ValueError("permission_missing")):
+            self.assertEqual(upload()["drive_error"], {"provider": "google_oauth", "step": "list", "reason": "permission_missing"})
+        settings = self.config / "delivery.json"
+        settings.write_text(json.dumps({"drive_local_path": str(self.config / "Drive")}))
+        with patch("archive.shutil.copy2", side_effect=OSError("secret")):
+            self.assertEqual(upload()["drive_error"], {"provider": "local", "step": "upload",
+                                                     "file": "index.html", "reason": "client_failed"})
+        settings.write_text(json.dumps({"drive_remote": "private:folder"}))
+        with patch("archive.subprocess.run", return_value=subprocess.CompletedProcess([], 5, "secret", "")):
+            result = upload()
+        self.assertEqual(result["drive_status"], "auth_required")
+        self.assertEqual(result["drive_error"], {"provider": "rclone", "step": "upload", "reason": "client_failed", "exit_code": 5})
+
+    def test_drive_local_asset_failure_names_only_the_generated_frame(self):
+        report = self.drive_report()
+        (self.config / "delivery.json").write_text(json.dumps({"drive_local_path": str(self.config / "Drive")}))
+        assets = self.pdf.parent / "assets"
+        assets.mkdir()
+        (assets / "frame-01.jpg").write_bytes(b"synthetic")
+        with patch("archive.shutil.copy2", side_effect=[None, None, OSError("private")]):
+            result = self.archive.deliver(self.detail, report, channels={"drive"})
+        self.assertEqual(result["drive_error"], {"provider": "local", "step": "upload",
+                                                 "file": "frame-01.jpg", "reason": "client_failed"})
+
     def test_delivery_diagnostics_never_persist_raw_output(self):
         result = subprocess.CompletedProcess([], 1, "private meeting text",
                                              "insufficient authentication scopes token=secret")
@@ -437,6 +530,9 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(result["mail_error"], {})
 
     def test_revised_report_refreshes_drive_without_resending_mail(self):
+        receipts = self.archive.reports_root / "meeting-1" / "delivery-receipts.json"
+        receipts.parent.mkdir()
+        receipts.write_text(json.dumps({"drive_status": "uploaded", "mail_status": "sent"}))
         detail = {
             **self.detail,
             "duration_seconds": 300,
@@ -452,6 +548,7 @@ class DeliveryTests(unittest.TestCase):
             pdf.write_bytes(b"%PDF-test")
 
         def delivery_result(_detail, _report, *, previous):
+            self.assertEqual(json.loads(receipts.read_text()), {"mail_status": "sent"})
             on_disk = json.loads((self.archive.reports_root / "meeting-1" / "report.json").read_text())
             self.assertEqual(on_disk["mail_status"], "sent")
             self.assertEqual(on_disk["telegram_status"], "sent")

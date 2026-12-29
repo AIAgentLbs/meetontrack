@@ -463,6 +463,24 @@ class AfterAPITests(unittest.TestCase):
         self.write_report(ready_at=local(self.now - 60), pdf_path=str(self.reports / "m1" / "meeting-report.pdf"),
                           generated_at=local(self.now - 60), **fields)
 
+    def test_old_held_send_now_does_not_repeat_mail_or_retry_a_failed_channel(self):
+        settings = {"email_to": "owner@example.test", "google_account": "sender@example.test", "drive_folder_id": "folder"}
+        (self.config / "delivery.json").write_text(json.dumps(settings))
+        self.ready_report(delivery_on_request=True)
+        with patch.object(server, "ARCHIVE", self.archive), patch.object(server, "DELIVERY_WAKE"), \
+                patch.object(self.archive.delivery_settings, "executable", return_value="/fake/gws"), \
+                patch.object(self.archive, "_upload_drive_report_gws", return_value=("failed", {})) as drive, \
+                patch.object(self.archive, "_gws_call", return_value={"id": "mail-1"}) as mail:
+            server.after_post("/api/after/hold", {"meeting_id": "m1"})
+            for _ in range(2):
+                self.assertEqual(server.after_post("/api/after/send", {"meeting_id": "m1"})[1], 200)
+                self.archive.retry_pending_deliveries(meeting_ids=self.archive.after.due())
+                self.archive.retry_pending_deliveries()
+        mail.assert_called_once()
+        self.assertEqual(mail.call_args.args[:2], ("gmail", "+send"))
+        drive.assert_called_once()
+        self.assertEqual(self.state(settings), "failed")
+
     def test_hold_while_the_report_is_sending_is_refused(self):
         """A Hold answered 200 is never followed by a send: during the send it answers 409 "sending" (A, final I1)."""
         self.serve()

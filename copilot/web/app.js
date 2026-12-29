@@ -1532,7 +1532,7 @@ function undeliveredLabel(item) {
   return t(`delivery.${family}.${["title", "date"].filter(key => values[key]).join("_") || "plain"}`, values);
 }
 
-// Mirrors DeliveryHealth.mail_auth_reasons: failures only a new sign-in fixes.
+// Mirrors DeliveryHealth.auth_reasons: failures only a new sign-in fixes.
 const deliveryAuthReasons = ["authorization_expired", "authorization_required", "authorization_missing", "permission_missing", "smtp_auth_failed"];
 
 function deliveryAuthChannels(channels) {
@@ -1568,7 +1568,8 @@ async function resendReport(item) {
     sent = job.request_id === request_id && job.state === "complete"
       && item.channels.some(channel => ["sent", "uploaded"].includes(job.report?.[fields[channel]]));
     auth = item.channels.some(channel => job.report?.[fields[channel]] === "auth_required")
-      || deliveryAuthReasons.includes(job.report?.mail_error?.reason);
+      || (item.channels.includes("email") && deliveryAuthReasons.includes(job.report?.mail_error?.reason))
+      || (item.channels.includes("drive") && deliveryAuthReasons.includes(job.report?.drive_error?.reason));
     // Still sending at the deadline: it may yet arrive, so never "Could not send" (MEETONTRACK-93).
     unsure = (job.state === "sending" && job.request_id === request_id)
       || item.channels.some(channel => job.report?.[fields[channel]] === "unknown");

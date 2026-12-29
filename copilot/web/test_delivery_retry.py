@@ -37,6 +37,25 @@ class RetryTests(unittest.TestCase):
         self.run_retry().assert_not_called()
         self.assertEqual(json.loads(self.path.read_text())["mail_status"],"sent")
 
+    def test_drive_failed_resend_keeps_the_earlier_copy_and_mail_error(self):
+        self.detail.update(title="Synthetic")
+        (self.archive.config_root / "delivery.json").write_text('{"drive_remote": "test:reports"}')
+        report = json.loads(self.path.read_text())
+        report.update(drive_status="uploaded", drive_folder="original", mail_error={"reason": "client_failed"})
+        self.path.write_text(json.dumps(report))
+        with patch.object(self.archive, "report_detail", return_value=self.detail), \
+             patch.object(self.archive, "report_matches", return_value=True), \
+             patch("archive.subprocess.run", side_effect=OSError("private")):
+            self.retry._run("call-1", "request-0123456789", {"drive"}, True)
+        stored = json.loads(self.path.read_text())
+        self.assertEqual((stored["drive_status"], stored["drive_folder"]), ("uploaded", "original"))
+        self.assertEqual(stored["mail_error"], report["mail_error"])
+        self.assertEqual(stored["drive_error"]["reason"], "client_unavailable")
+        self.assertEqual(self.retry.snapshot()["report"]["drive_status"], "failed")
+        receipts = json.loads((self.path.parent / "delivery-receipts.json").read_text())
+        self.assertEqual(receipts["drive_status"], "uploaded")
+        self.assertEqual(receipts["drive_error"], stored["drive_error"])
+
     def test_sent_message_requires_confirmation(self):
         self.path.write_text(json.dumps({"mail_status":"sent"}))
         self.run_retry().assert_not_called()

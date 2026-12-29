@@ -36,6 +36,7 @@ class AfterState:
         self.pause = pause
         self.lock = threading.Lock()
         self._blocked: dict[str, float | None] = {}
+        self._requested: set[str] = set()  # A new press, never a historical send_now_at (MEETONTRACK-178).
         self._sending: set[str] = set()  # reports between begin_send and end_send: a Hold can no longer stop them
         # Hold and Send now apply in the order they arrived: identity -> ticket of the last one applied.
         self._order: dict[str, int] = {}
@@ -89,6 +90,11 @@ class AfterState:
                 if ticket < self._order.get(identity, 0):
                     return  # a later Hold or Send now already applied: this older press changes nothing
                 self._order[identity] = ticket
+            if update["held"]:
+                self._requested.discard(identity)
+            elif state["send_now_at"] is None:
+                self._blocked.setdefault(identity, None)  # A hold can predate this process.
+                self._requested.add(identity)
             state.update(update)
         return apply
 
@@ -164,6 +170,10 @@ class AfterState:
             return {"open": False, "reason": "showing", "send_at": ready_at + self.pause}
         return {"open": True, "reason": "", "send_at": None}
 
+    def requested(self, identity: str) -> bool:
+        with self.lock:
+            return identity in self._requested
+
     def blocked(self, identity: str, ready_at: float | None) -> None:
         # ponytail: memory only; the 60 s full retry scan covers a restart.
         with self.lock:
@@ -172,6 +182,7 @@ class AfterState:
     def cancel(self, identity: str) -> None:
         with self.lock:
             self._blocked.pop(identity, None)
+            self._requested.discard(identity)
 
     def due(self) -> set[str]:
         with self.lock:
