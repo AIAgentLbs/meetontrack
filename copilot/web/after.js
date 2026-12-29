@@ -103,7 +103,7 @@ const AFTER_WAITS = ["draft", "preparing", "showing", "changes"]; // states in w
 // Once it is being sent nothing can stop it: no Send now, no Do not send.
 const AFTER_ACTIONS = Object.fromEntries(AFTER_WAITS.map(state => [state, ["send_now", "hold"]]));
 Object.assign(AFTER_ACTIONS, { held: ["send_now"], edited: ["send_again"], failed: ["retry"] });
-const AFTER_RESEND = new Set(["email", "telegram", "drive"]); // what Send again and Retry can send; the CRM note stays
+const AFTER_RESEND = new Set(["email", "telegram", "drive"]);
 const AFTER_RETRY = new Set(["failed", "unknown"]); // Retry resends these; "unknown" says it may already have arrived
 
 // The send block: the headline from the server's send state (the gate), the rules, who gets it, what can be done.
@@ -111,7 +111,7 @@ function afterSend(after) {
   const send = after?.send || { state: "draft" };
   const { state } = send;
   const channels = send.channels || [];
-  const resend = channels.filter(row => AFTER_RESEND.has(row.channel));
+  const resend = channels.filter(row => AFTER_RESEND.has(row.channel) || (row.channel === "twenty" && row.can_update));
   // Send again needs a channel it can resend (ruling C11); Retry resends only the failed ones (ruling C9).
   const stuck = state === "edited" ? !resend.length : state === "failed" && !resend.some(row => AFTER_RETRY.has(row.status));
   // The pause is over: the report goes within seconds and a Hold can no longer stop it (final review I1).
@@ -201,7 +201,9 @@ async function afterJob(job) {
     await new Promise(resolve => setTimeout(resolve, AFTER_JOB_MS));
     job = (await getJSON("/api/delivery/job")).job;
   }
-  if (job?.request_id !== id || !job.error) return "";
+  if (job?.request_id !== id) return "";
+  if (job.report?.twenty_status === "failed") return t("after.ch.failed_plain", { channel: t("after.channel.twenty") });
+  if (!job.error) return "";
   return t(job.error === "report_not_ready" ? "after.not_ready" : "error.generic");
 }
 
@@ -383,7 +385,9 @@ function afterSendBlock(after, send) {
     if (action === "send_now") row.append(afterButton(t("after.send_now"), "", "send_now", () => void afterPost("send_now", "/api/after/send", {}, true)));
     if (action === "hold") row.append(afterButton(t("after.hold"), "ql", "hold", () => void afterPost("hold", "/api/after/hold")));
     if (action === "send_again") {
-      nodes.push(textNode("p", "after-again", t("after.send_again_note")));
+      if (channels.some(item => ["email", "telegram"].includes(item.channel))) {
+        nodes.push(textNode("p", "after-again", t("after.send_again_note")));
+      }
       row.append(afterButton(t("after.send_again"), "", "send_again", () => void afterPost("send_again", "/api/after/send-again", {}, true)));
     }
     if (action === "retry") {

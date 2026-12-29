@@ -35,7 +35,7 @@ class AfterState:
         self.clock = clock
         self.pause = pause
         self.lock = threading.Lock()
-        self._blocked: dict[str, float | None] = {}
+        self._blocked: dict[str, tuple[float | None, float]] = {}
         self._requested: set[str] = set()  # A new press, never a historical send_now_at (MEETONTRACK-178).
         self._sending: set[tuple[str, int]] = set()  # Cloud and ordinary delivery can overlap.
         # Hold and Send now apply in the order they arrived: identity -> ticket of the last one applied.
@@ -93,7 +93,7 @@ class AfterState:
             if update["held"]:
                 self._requested.discard(identity)
             elif state["send_now_at"] is None:
-                self._blocked.setdefault(identity, None)  # A hold can predate this process.
+                self._blocked.setdefault(identity, (None, 0))  # A hold can predate this process.
                 self._requested.add(identity)
             state.update(update)
         return apply
@@ -174,10 +174,10 @@ class AfterState:
         with self.lock:
             return identity in self._requested
 
-    def blocked(self, identity: str, ready_at: float | None) -> None:
+    def blocked(self, identity: str, ready_at: float | None, *, retry_at: float = 0) -> None:
         # ponytail: memory only; the 60 s full retry scan covers a restart.
         with self.lock:
-            self._blocked[identity] = ready_at
+            self._blocked[identity] = (ready_at, retry_at)
 
     def cancel(self, identity: str) -> None:
         with self.lock:
@@ -187,7 +187,8 @@ class AfterState:
     def due(self) -> set[str]:
         with self.lock:
             waiting = dict(self._blocked)
-        opened = {identity for identity, ready_at in waiting.items() if self.gate(identity, ready_at)["open"]}
+        opened = {identity for identity, (ready_at, retry_at) in waiting.items()
+                  if self.clock() >= retry_at and self.gate(identity, ready_at)["open"]}
         with self.lock:
             for identity in opened:
                 self._blocked.pop(identity, None)
@@ -255,6 +256,7 @@ def after_payload(archive, meeting_id: str, settings: dict, now: float) -> dict 
             target = str((report.get("telegram_to") if went else settings.get("telegram_target")) or "")
             row["to"] = "" if target == "me" else target
         elif name == "twenty":
+            row["can_update"] = went and bool(report.get("twenty_note_id"))
             target = report.get("twenty_target")
             row["to"] = str(target.get("name") or "") if isinstance(target, dict) else ""
         channels.append(row)

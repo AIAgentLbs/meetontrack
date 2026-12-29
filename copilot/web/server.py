@@ -3548,11 +3548,13 @@ def after_action(path: str, identity: str, payload: dict, ticket: int | None = N
         if not isinstance(payload.get("removed"), bool):
             raise ValueError("bad_removed")
         ARCHIVE.after.remove(identity, payload.get("key"), payload["removed"])
-    else:  # send-again: the CRM note is not sent again; Retry names only the failed channels (C9)
+    else:  # Send again updates a saved CRM note. Retry names only the failed channels (C9).
         from delivery_settings import enabled
         settings = ARCHIVE.delivery_settings.read()
         channels = [name for name in ("email", "telegram", "drive") if enabled(settings, name)]
         retry = "channels" in payload
+        if not retry and enabled(settings, "twenty"):
+            channels.append("twenty")
         if retry:
             asked = payload["channels"]
             if not isinstance(asked, list) or any(name not in channels for name in asked):
@@ -4730,6 +4732,7 @@ def main() -> None:
     threading.Thread(target=teleprompter_loop, name="teleprompter", daemon=True).start()
     archiver = threading.Thread(target=archive_loop, name="meeting-archive", daemon=True)
     archiver.start()
+    threading.Thread(target=ARCHIVE.backfill_participants, args=(PLANS.calendar,), name="calendar-backfill", daemon=True).start()
     delivery_worker = threading.Thread(target=delivery_loop, name="meeting-delivery", daemon=True)
     delivery_worker.start()
     health_worker = threading.Thread(target=delivery_health_loop, name="meeting-delivery-health", daemon=True)

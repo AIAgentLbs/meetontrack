@@ -73,13 +73,18 @@ class DeliveryRetry:
                         # Unreadable receipts may hide a send: ask before resending (MEETONTRACK-122).
                         receipts = {"mail_status": "unknown", "telegram_status": "unknown", "twenty_status": "unknown"}
                     acknowledged = {**report, **receipts}
+                    # Send again updates our note only. A missing id is never permission to create a duplicate.
+                    crm_status = acknowledged.get("twenty_status")
+                    if (crm_status in {"skipped", "unknown"} or (after and crm_status == "needs_choice")
+                            or ((after or crm_status == "sent") and not acknowledged.get("twenty_note_id"))):
+                        channels.discard("twenty")
                     if retry:  # After's Retry: a channel sent since the page showed it is not sent twice (C9)
                         channels = {c for c in channels if acknowledged.get(fields[c]) not in {"sent", "uploaded"}}
                     if not channels:
                         raise _Nothing
                     if not confirm and any(acknowledged.get(fields[c]) in {"sent", "uploaded", "unknown"} for c in channels):
                         raise ValueError("resend_confirmation_required")
-                    previous = dict(report)
+                    previous = dict(acknowledged)
                     for channel in channels:
                         previous[fields[channel]] = "pending"
                     if "email" in channels:
@@ -98,6 +103,10 @@ class DeliveryRetry:
                     delivery = self.archive.deliver(detail, {**report, "pdf_path": str(pdf or "")},
                                                     previous=previous, channels=channels, manual=True)
                     report.update(delivery)
+                    if ("twenty" in channels and crm_status == "sent"
+                            and delivery.get("twenty_status") == "failed"):
+                        # Like Drive, the previous copy still exists. Keep the failed update in the job.
+                        report.update({key: value for key, value in acknowledged.items() if key.startswith("twenty_")})
                     if ("drive" in channels and acknowledged.get("drive_status") == "uploaded"
                             and delivery.get("drive_status") != "uploaded"):
                         # The job describes this failure, the report still points to the earlier upload.

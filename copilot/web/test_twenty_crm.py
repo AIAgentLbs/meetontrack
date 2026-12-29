@@ -26,6 +26,7 @@ class FakeCRM:
         self.fields = fields
         self.fail = fail or {}
         self.calls = []
+        self.note = None
 
     def __call__(self, method, path, query=None, body=None):
         self.calls.append((method, path, query, body))
@@ -72,7 +73,17 @@ class FakeCRM:
         if path == "/notes" and method == "GET":
             return {"data": {"notes": [{"id": "n-old", "title": "Intro", "bodyV2": {"markdown": "We met."}}]}}
         if path == "/notes" and method == "POST":
-            return {"data": {"createNote": {"id": "note-1"}}}
+            self.note = {**body, "id": "note-1", "createdAt": "2026-11-11T12:00:00Z", "updatedAt": "2026-11-11T12:00:00Z"}
+            return {"data": {"createNote": self.note}}
+        if method == "GET" and path.startswith("/notes/"):
+            if not self.note or path != "/notes/" + self.note["id"]:
+                raise TwentyError("not_found")
+            return {"data": {"note": self.note}}
+        if path == "/notes" and method == "PATCH":
+            if flt != f'and(id[eq]:"{self.note["id"]}",updatedAt[eq]:"{self.note["updatedAt"]}")':
+                return {"data": {"updateNotes": []}}
+            self.note.update(body, updatedAt="2026-11-11T13:00:00Z")
+            return {"data": {"updateNotes": [self.note]}}
         if path == "/noteTargets":
             return {"data": {"createNoteTarget": {"id": "t-1"}}}
         if path == "/metadata/objects":
@@ -252,8 +263,57 @@ class TwentyClientTests(unittest.TestCase):
         before = []
         result = twenty_crm.deliver(self.client(fake), meeting_id="m-1", title="Sync", started=datetime(2026, 11, 11),
                                     attendees=["ann@example.com"], sections={"commitments": ["Ann sends the deck"]},
-                                    choice=options.get("choice"), money_filter=True, before_write=lambda: before.append(1))
+                                    choice=options.get("choice"), money_filter=True, before_write=lambda: before.append(1),
+                                    previous=options.get("previous"))
         return result, before
+
+    def test_resend_checks_version_and_does_not_replace_a_persons_edit(self):
+        fake = FakeCRM()
+        sent, _ = self.deliver(fake, choice={"object": "company", "id": "c1"})
+        other = {**sent, "twenty_note_workspace": "https://other.example.test/rest"}
+        self.assertEqual(self.deliver(fake, previous=other)[0]["twenty_status"], "failed")
+        self.assertFalse(fake.methods("GET", "/notes/note-1"))
+        for change in ({"updatedAt": "2026-11-11T13:00:00Z"}, {"updatedAt": None}):
+            fake.note.update(change)
+            for previous in (sent, {"twenty_note_id": "note-1"}):
+                result, before = self.deliver(fake, previous=previous)
+                self.assertEqual((result["twenty_status"], before), ("failed", []))
+        self.assertEqual(fake.methods("PATCH"), [])
+        self.assertEqual(len(fake.methods("POST", "/notes")), 1)
+
+    def test_resend_recreates_only_a_missing_note_at_the_saved_target(self):
+        fake = FakeCRM()
+        sent, _ = self.deliver(fake, choice={"object": "company", "id": "c1"})
+        fake.calls.clear()
+        for reason in ("timeout", "forbidden", "server_error", "invalid_response"):
+            fake.fail = {("GET", "/notes/"): reason}
+            result, before = self.deliver(fake, previous=sent)
+            self.assertEqual((result["twenty_status"], before), ("failed", []))
+        fake.fail = {("PATCH", "/notes"): "timeout"}
+        self.assertNotEqual(self.deliver(fake, previous=sent)[0]["twenty_status"], "sent")
+        self.assertEqual(fake.methods("POST"), [])
+        fake.fail = {}
+        fake.note = None
+        result, before = self.deliver(fake, previous={**sent, "twenty_note_id": "deleted"})
+        self.assertEqual((result["twenty_note_id"], before), ("note-1", [1]))
+        self.assertEqual(len(fake.methods("POST", "/notes")), 1)
+        self.assertEqual(fake.methods("POST", "/noteTargets")[0][3]["targetCompanyId"], "c1")
+
+    def test_legacy_unedited_note_and_an_edit_racing_the_patch(self):
+        fake = FakeCRM()
+        self.deliver(fake, choice={"object": "company", "id": "c1"})
+        legacy = {"twenty_note_id": "note-1"}
+        result, _ = self.deliver(fake, previous=legacy)
+        self.assertEqual(result["twenty_status"], "sent")
+        self.assertEqual(result["twenty_note_updated_at"], fake.note["updatedAt"])
+        def edit():
+            fake.note.update(title="Hand edited", updatedAt="2026-11-11T14:00:00Z")
+        raced = twenty_crm.deliver(self.client(fake), meeting_id="m-1", title="Sync", started=datetime(2026, 11, 11),
+                                    attendees=[], sections={}, choice=None, money_filter=True, before_write=edit,
+                                    previous=result)
+        self.assertNotEqual(raced["twenty_status"], "sent")
+        self.assertEqual(fake.note["title"], "Hand edited")
+        self.assertEqual(len(fake.methods("POST", "/notes")), 1)
 
     def test_note_and_targets_and_next_step_gate(self):
         crm = [person("p-1", "ann@example.com")], [{"id": "o-1", "name": "Pilot", "companyId": "c-1"}]

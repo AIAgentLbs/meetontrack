@@ -176,6 +176,26 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(stored["delivery_retry_at"])
         self.assertEqual(self.archive.delivery_health()["mail_pending"], 0)
 
+    def test_fast_retry_wakes_between_full_scans_and_only_retries_drive(self):
+        report = self.drive_report()
+        path = self.pdf.parent / "report.json"
+        path.write_text(json.dumps(report))
+        with patch.object(self.archive, "report_detail", return_value=self.detail), \
+             patch.object(self.archive, "report_matches", return_value=True), \
+             patch.object(self.archive, "_upload_drive_report_gws", return_value=("failed", {})) as drive, \
+             patch.object(self.archive, "_gws_call", return_value={"id": "mail-1"}) as mail, \
+             patch.object(self.archive, "_mark_self_send_unread", return_value=None):
+            self.assertEqual(self.archive.retry_pending_deliveries(), 1)
+            due = datetime.fromisoformat(json.loads(path.read_text())["delivery_retry_at"])
+            self.assertEqual(self.archive.retry_pending_deliveries(), 0)
+            self.archive.after.clock = lambda: due.timestamp() - 1
+            self.assertEqual(self.archive.after.due(), set())
+            self.archive.after.clock = lambda: due.timestamp()
+            self.assertEqual(self.archive.after.due(), {"meeting-1"})
+            self.assertTrue(self.archive._retry_report(path, self.archive.delivery_settings.read(), due))
+            self.assertEqual(drive.call_count, 2)
+            self.assertEqual([c.args[1] for c in mail.call_args_list].count("+send"), 1)
+
     def test_active_meeting_is_not_eligible_for_delivery(self):
         self.detail["status"] = "recording"
         self.assertFalse(self.archive._ready_for_delivery(self.detail))
@@ -541,6 +561,10 @@ class DeliveryTests(unittest.TestCase):
             "report": {
                 "source_signature": "outdated", "drive_status": "uploaded",
                 "mail_status": "sent", "telegram_status": "sent",
+                "delivery_attempts": 3,
+                "drive_folder_url": "https://drive.google.com/drive/folders/test",
+                "drive_html_url": "https://drive.google.com/file/d/test-html/view",
+                "drive_pdf_url": "https://drive.google.com/file/d/test-pdf/view",
             },
         }
 
@@ -557,7 +581,8 @@ class DeliveryTests(unittest.TestCase):
         with patch.object(self.archive, "report_detail", return_value=detail), \
              patch.object(self.archive, "_print_pdf", side_effect=print_pdf), \
              patch.object(self.archive, "deliver", side_effect=delivery_result) as deliver:
-            self.archive.generate_report("meeting-1")
+            refreshed = self.archive.generate_report("meeting-1")
+        self.assertTrue(refreshed["delivery_fast_retry"])
         previous = deliver.call_args.kwargs["previous"]
         self.assertEqual(previous["drive_status"], "pending")
         self.assertEqual(previous["mail_status"], "sent")

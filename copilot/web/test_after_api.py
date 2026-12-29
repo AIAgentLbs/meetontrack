@@ -144,6 +144,9 @@ class AfterAPITests(unittest.TestCase):
         payload = self.payload()
         self.assertEqual(payload["send"]["state"], "sent")
         self.assertEqual({c["at"] for c in payload["send"]["channels"]}, {started})
+        self.assertFalse(next(c for c in payload["send"]["channels"] if c["channel"] == "twenty")["can_update"])
+        self.write_report(**sent, twenty_note_id="note-1")
+        self.assertTrue(next(c for c in self.payload()["send"]["channels"] if c["channel"] == "twenty")["can_update"])
 
         # A CRM record the person must choose is never sent on its own: it does not hold "sent".
         self.write_report(**{**sent, "twenty_status": "needs_choice"})
@@ -311,7 +314,7 @@ class AfterAPITests(unittest.TestCase):
             status, body = self.request("POST", "/api/after/send-again", {"meeting_id": "m1"})
             self.assertEqual(status, 200)
             self.assertEqual(body["job"]["state"], "sending")
-            self.assertEqual(calls[0]["channels"], ["email", "telegram"])  # no Drive (off), never the CRM
+            self.assertEqual(calls[0]["channels"], ["email", "telegram", "twenty"])  # no Drive (off)
             self.assertIs(calls[0]["confirm"], True)
             self.assertEqual(calls[0]["meeting_id"], "m1")
             self.assertRegex(calls[0]["request_id"], r"^[0-9a-f]{32}$")
