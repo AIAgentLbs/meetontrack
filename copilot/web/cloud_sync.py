@@ -159,9 +159,12 @@ def upload(url, token, mid, fields):
     length = sum(c.stat().st_size if isinstance(c, Path) else len(c) for c in chunks)
     conn = connection(url)
     try:
-        conn.request("POST", "/api/meetings/" + mid, body=stream(chunks), headers={
-            "Content-Length": str(length), "Content-Type": "multipart/form-data; boundary=" + boundary,
-            "Authorization": "Bearer " + token})
+        try:
+            conn.request("POST", "/api/meetings/" + mid, body=stream(chunks), headers={
+                "Content-Length": str(length), "Content-Type": "multipart/form-data; boundary=" + boundary,
+                "Authorization": "Bearer " + token})
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The server can reply 410 or 413 before the recording finishes streaming.
         return conn.getresponse().status
     finally:
         conn.close()
@@ -196,6 +199,7 @@ class Cloud:
         self.attempt = None
         self.generation = 0
         self.wake = threading.Event()
+        self.last_refresh = 0
         self.next_refresh = 0
         self.pending = {}
         self.work = threading.Condition()
@@ -342,8 +346,9 @@ class Cloud:
                 save_preferences(self.config, {"cloud_status": status})
             if status["reason"] == "expired":
                 self.usage.clear()
-        if not previous and status["features"]["sync"]:
-            self.restore()
+        if status["features"]["sync"]:
+            self.last_refresh = time.time()
+            self.restore(audio_only=previous)
 
     def rejected(self, account, code, feature=None):
         with self.lock:
@@ -393,13 +398,24 @@ class Cloud:
                 self.next_refresh = min(self.next_refresh, time.monotonic() + max(1, until - time.time()))
             self.wake.wait(max(0, min(self.next_refresh, next_flush) - time.monotonic()))
 
+    def ready_at(self, mid):
+        report = _json(self.archive.reports_root / mid / "report.json", {})
+        ready = _date(report.get("ready_at"))
+        return ready.timestamp() if ready else None
+
     def schedule(self, mid, delay=0):
+        after = self.archive.after
+        gate = after.gate(mid, self.ready_at(mid))
+        if not gate["open"]:
+            if gate["send_at"] is None:
+                return
+            delay = max(delay, gate["send_at"] - after.clock())
         with self.work:
             due = time.monotonic() + delay
             self.pending[mid] = min(due, self.pending.get(mid, due))
             self.work.notify()
 
-    def restore(self):
+    def restore(self, audio_only=False):
         prefs = interface_preferences(self.config)
         if not prefs.get("cloud_sync") or not prefs.get("cloud_account") or not prefs.get("cloud_since"):
             return
@@ -409,12 +425,25 @@ class Cloud:
                     continue
                 path = report.with_name("cloud.json")
                 saved = _json(path, {})
-                if (saved.get("status") in ("uploaded", "audio_local")
-                        and saved.get("report_version") == report.stat().st_mtime_ns):
+                same = saved.get("workspace") == prefs["cloud_account"]["workspace"]
+                if same and saved.get("deleted"):
+                    continue
+                if audio_only and (not same or saved.get("status") != "audio_local"):
+                    continue
+                if same and saved.get("report_version") == report.stat().st_mtime_ns and (
+                        saved.get("status") == "uploaded" or self.waiting_for_space(saved, prefs, path)):
                     continue
                 self.schedule(report.parent.name, max(0, saved.get("retry_at", 0) - time.time()))
             except (OSError, ValueError, TypeError, AttributeError):
                 continue
+
+    def waiting_for_space(self, saved, prefs, path):
+        if saved.get("status") != "audio_local":
+            return False
+        status = prefs.get("cloud_status", {})
+        limit = status.get("limits", {}).get("storage_bytes")
+        return self.last_refresh <= path.stat().st_mtime or (
+            limit is not None and limit - status["usage"]["storage_bytes"] < saved.get("needed_bytes", 0))
 
     def uploads(self, stop):
         self.restore()
@@ -443,6 +472,13 @@ class Cloud:
         path = archive.reports_root / mid / "cloud.json"
         previous = _json(path, {})
         marker = {"workspace": account["workspace"]}
+        if previous.get("workspace") != account["workspace"]:
+            previous = {}
+        if previous.get("deleted"):
+            return
+        if not archive.after.gate(mid, self.ready_at(mid))["open"]:
+            self.schedule(mid)
+            return
         with tempfile.TemporaryDirectory() as temp:
             with archive.report_gate(mid):
                 with archive.lock:
@@ -466,8 +502,8 @@ class Cloud:
                         shutil.copyfile(value, files[name])
             fingerprint = digest(files)
             marker["digest"] = fingerprint.decode()
-            if (previous.get("workspace") == account["workspace"] and previous.get("digest") == marker["digest"]
-                    and previous.get("status") in ("uploaded", "audio_local")):
+            if previous.get("digest") == marker["digest"] and (
+                    previous.get("status") == "uploaded" or self.waiting_for_space(previous, prefs, path)):
                 return
             try:
                 no_audio = False
@@ -482,10 +518,19 @@ class Cloud:
                     if state := blocked_upload(current):
                         _atomic_json(path, dict(marker, status=state))
                         return
-                    _atomic_json(path, dict(marker, status="uploading"))
-                    code = upload(account["url"], token, mid, {**files, "digest": fingerprint}.items())
+                    if archive.after.begin_send(mid, self.ready_at(mid)) is None:
+                        if no_audio:
+                            _atomic_json(path, previous)
+                        self.schedule(mid)
+                        return
+                    try:
+                        _atomic_json(path, dict(marker, status="uploading"))
+                        code = upload(account["url"], token, mid, {**files, "digest": fingerprint}.items())
+                    finally:
+                        archive.after.end_send(mid)
                     if code != 413 or not any(k.startswith("audio-") for k in files):
                         break
+                    audio_bytes = sum(v.stat().st_size for k, v in files.items() if k.startswith("audio-"))
                     files = {k: v for k, v in files.items() if not k.startswith("audio-")}
                     no_audio = True
                     fingerprint = digest(files)
@@ -493,13 +538,18 @@ class Cloud:
                 code = 503
             except ValueError:
                 code = 401
+        if code == 410:
+            _atomic_json(path, {"workspace": account["workspace"], "deleted": True})
+            return
         if code in (200, 201):
             marker["status"] = "audio_local" if no_audio else "uploaded"
+            if no_audio and code == 201:  # Replacements may already have audio credited against quota.
+                marker["needed_bytes"] = audio_bytes
             self.usage.record("upload_done")
         else:
             marker["status"] = {401: "expired", 402: "waiting", 413: "full"}.get(code, "failed")
             self.usage.record("upload_failed")
-            if code >= 500 or code in (401, 402, 408, 429):
+            if code >= 500 or code in (401, 402, 408, 409, 429):
                 delay = min(3600, previous.get("delay", 15) * 2)
                 marker.update(delay=delay, retry_at=time.time() + delay)
                 if code not in (401, 402):

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import boto3
 from flask import Flask, Response, abort, g, redirect, render_template, request
-from werkzeug.exceptions import HTTPException
+from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
 import billing
 import device
@@ -50,9 +50,16 @@ CREATE TABLE IF NOT EXISTS sessions(
   FOREIGN KEY(email,workspace) REFERENCES members ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS uploads(
   prefix TEXT PRIMARY KEY, workspace TEXT UNIQUE, size INTEGER, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS deleted_meetings(
+  workspace TEXT REFERENCES workspaces ON DELETE CASCADE,
+  id TEXT, PRIMARY KEY(workspace,id));
 CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(workspace UNINDEXED,mid UNINDEXED,title,transcript);
 CREATE TRIGGER IF NOT EXISTS unindex_meeting AFTER DELETE ON meetings BEGIN
   DELETE FROM search WHERE workspace=old.workspace AND mid=old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS discard_retained_audio AFTER DELETE ON meetings
+WHEN old.audio_prefix IS NOT NULL BEGIN
+  INSERT INTO uploads(prefix,expires) VALUES(old.audio_prefix,0);
 END;
 """
 DATABASE = "/data/cloud.sqlite"
@@ -70,7 +77,8 @@ def initialize(db):
     for table, columns in (
         ("sessions", ("computer TEXT", "last_used INTEGER")),
         ("meetings", ("digest TEXT", "prefix TEXT", "key_id TEXT", "started_at INTEGER", "seconds INTEGER",
-                      "uploader TEXT", "private INTEGER NOT NULL DEFAULT 0")),
+                      "uploader TEXT", "private INTEGER NOT NULL DEFAULT 0",
+                      "audio_prefix TEXT", "audio_key_id TEXT", "audio_size INTEGER")),
     ):
         existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
         for column in columns:
@@ -352,14 +360,14 @@ def create_app(database=DATABASE):
 
     def meeting(user, mid):
         email, workspace = user
-        return g.db.execute("""SELECT title,files,prefix,key_id,uploader=?,private FROM meetings
+        return g.db.execute("""SELECT title,files,prefix,key_id,uploader=?,private,audio_prefix,audio_key_id FROM meetings
             WHERE workspace=? AND id=? AND (private=0 OR uploader=?)""",
             (email, workspace, mid, email)).fetchone() or abort(404)
 
     @app.get("/meetings/<mid>")
     def detail(mid):
         user = require()
-        title, files, _, _, uploader, private = meeting(user, mid)
+        title, files, _, _, uploader, private, _, _ = meeting(user, mid)
         return render_template("account.html", mid=mid, title=title, files=json.loads(files),
                                uploader=uploader, private=private,
                                deletable=uploader or billing.is_owner(*user))
@@ -379,9 +387,11 @@ def create_app(database=DATABASE):
 
     @app.get("/files/<mid>/<path:name>")
     def file(mid, name):
-        _, files, prefix, key_id, _, _ = meeting(require(), mid)
+        _, files, prefix, key_id, _, _, audio_prefix, audio_key = meeting(require(), mid)
         if name not in json.loads(files):
             abort(404)
+        if audio_prefix and name.startswith("audio-"):
+            prefix, key_id = audio_prefix, audio_key
         return download(s3, bucket, prefix + name, key_id, keys)
 
     def discard(prefix):
@@ -418,12 +428,17 @@ def create_app(database=DATABASE):
             next_cleanup = time.time() + 60
             cleanup()
 
+    def check_deleted(workspace, mid):
+        if g.db.execute("SELECT 1 FROM deleted_meetings WHERE workspace=? AND id=?", (workspace, mid)).fetchone():
+            abort(410)
+
     def allowance(workspace, mid, email):
+        check_deleted(workspace, mid)
         plan = entitlement(g.db, workspace)
         if not plan["features"]["sync"]:
             abort(app.make_response((dict(error="plan_inactive"), 402)))
-        old = g.db.execute("SELECT prefix,digest,size,uploader,private FROM meetings WHERE workspace=? AND id=?",
-                           (workspace, mid)).fetchone()
+        old = g.db.execute("""SELECT prefix,digest,size,uploader,private,files,key_id,audio_prefix,audio_key_id,audio_size
+                             FROM meetings WHERE workspace=? AND id=?""", (workspace, mid)).fetchone()
         if old and old[4] and old[3] != email:
             abort(404)
         cap = plan["limits"]["storage_bytes"]
@@ -458,7 +473,11 @@ def create_app(database=DATABASE):
         request.max_content_length = min(UPLOAD_LIMIT, max(TEXT_LIMIT, UPLOAD_LIMIT if free is None else free) + 1024 * 1024)
         if request.content_length > request.max_content_length:
             abort(413)
-        checksum = request.form.get("digest")
+        request.max_form_parts = 4096
+        try:
+            checksum = request.form.get("digest")
+        except RequestEntityTooLarge:
+            abort(400)  # The body fits. Dropping audio cannot fix a multipart parser limit.
         if checksum is not None:
             if not re.fullmatch("[a-fA-F0-9]{64}", checksum):
                 abort(400)
@@ -499,6 +518,21 @@ def create_app(database=DATABASE):
                                 (prefix, workspace, size, int(time.time()) + 3600)).rowcount:
                 abort(409)
         try:
+            audio_prefix = audio_key = None
+            audio_size = sum(n for name, n in sizes.items() if name.startswith("audio-"))
+            if old and not audio:
+                # Encrypted files authenticate their original path. Keep the audio there across text edits.
+                files, key, retained, retained_key, audio_size = old[5:]
+                tracks = [name for name in json.loads(files) if name.startswith("audio-")]
+                if tracks:
+                    audio_prefix, audio_key = (retained, retained_key) if retained else (old[0], key)
+                    if audio_size is None:  # Older rows only recorded the combined size.
+                        audio_size = 0
+                        for name in tracks:
+                            head = s3.head_object(Bucket=bucket, Key=audio_prefix + name)
+                            audio_size += int(head["Metadata"]["size"]) if audio_key else head["ContentLength"]
+                    names.extend(tracks)
+                    size += audio_size
             transcript = ""
             for name, part in parts:
                 if name == "transcript.txt":
@@ -518,13 +552,21 @@ def create_app(database=DATABASE):
                         AND (private=0 OR uploader=?) RETURNING uploader,private""",
                         (workspace, mid, old[0], email)).fetchone()
                     if not previous:
+                        check_deleted(workspace, mid)
                         abort(409)
                     uploader, private = previous[0] or email, previous[1]
-                    discard(old[0])
+                    if audio_prefix == old[0]:
+                        for name in ("index.html", "transcript.txt", "assets/"):
+                            discard(old[0] + name)
+                    else:
+                        discard(old[0])
+                        if audio_prefix:  # The replacement still owns the audio queued by the delete trigger.
+                            g.db.execute("DELETE FROM uploads WHERE prefix=?", (audio_prefix,))
                 g.db.execute("""INSERT INTO meetings(workspace,id,title,files,size,digest,prefix,key_id,
-                    started_at,seconds,uploader,private) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    started_at,seconds,uploader,private,audio_prefix,audio_key_id,audio_size)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (workspace, mid, title, json.dumps(names), size, checksum, prefix, next(iter(keys), None),
-                     started, seconds, uploader, private))
+                     started, seconds, uploader, private, audio_prefix, audio_key, audio_size))
                 g.db.execute("INSERT INTO search VALUES(?,?,?,?)", (workspace, mid, title, transcript))
         except Exception as error:
             with g.db:
@@ -554,10 +596,11 @@ def create_app(database=DATABASE):
         with g.db:
             g.db.execute("BEGIN IMMEDIATE")
             user = require()
-            _, _, prefix, _, uploader, _ = meeting(user, mid)
+            _, _, prefix, _, uploader, _, _, _ = meeting(user, mid)
             if not (uploader or billing.is_owner(*user)):
                 abort(403)
             discard(prefix)
+            g.db.execute("INSERT INTO deleted_meetings VALUES(?,?)", (user[1], mid))
             g.db.execute("DELETE FROM meetings WHERE workspace=? AND id=?", (user[1], mid))
         cleanup()
         return redirect("/")

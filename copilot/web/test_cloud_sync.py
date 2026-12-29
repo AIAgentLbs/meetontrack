@@ -295,6 +295,7 @@ class UploadTest(unittest.TestCase):
         self.cloud.begin({"id": "a", "url": URL, "token": TOKEN}, pasted=True)
         self.store.get.return_value = self.store.set.call_args.args[0]
         self.archive.after_report = self.cloud.schedule
+        self.archive.after.pause = 0
         case.finalize()
         self.assertTrue(self.marker.with_name("index.html").exists())
         self.cloud.sync(self.mid)
@@ -336,8 +337,98 @@ class UploadTest(unittest.TestCase):
         self.assertEqual(len({f["digest"] for f in fields}), 3)
         self.assertIn(b"Updated", fields[-1]["transcript.txt"])
 
-    def test_audio_stays_local_after_413_and_no_third_attempt(self):
-        self.send.side_effect = [413, 201]
+    def test_deleted_meeting_is_silent_and_final_even_after_rebuild_or_restart(self):
+        self.cloud.pending.clear()
+        self.send.return_value = 410
+        self.cloud.sync(self.mid)
+        self.assertFalse(self.saved().get("status"))
+        self.assertFalse(self.cloud.pending)
+        self.marker.with_name("index.html").write_text("Rebuilt")
+        restarted = cloud_sync.Cloud(self.config, self.archive, RELEASE)
+        restarted.restore()
+        self.assertFalse(restarted.pending)
+        restarted.sync(self.mid)
+        self.send.assert_called_once()
+
+    def test_hold_blocks_finalization_restart_retry_and_last_moment_upload(self):
+        import server
+        self.cloud.pending.clear()
+        self.archive.after.hold(self.mid)
+        self.case.write_final([{"speaker": "me", "start_ms": 0, "end_ms": 1000, "text": "Updated"}])
+        self.case.finalize()
+        self.cloud.restore()
+        self.assertNotIn(self.mid, self.cloud.pending)
+        self.cloud.sync(self.mid)
+        self.send.assert_not_called()
+        with patch.object(server, "ARCHIVE", self.archive), patch.object(server, "CLOUD", self.cloud):
+            server.after_action("/api/after/send", self.mid, {})
+        self.assertIn(self.mid, self.cloud.pending)
+        self.cloud.pending.clear()
+        self.send.return_value = 503
+        self.cloud.sync(self.mid)
+        self.assertIn(self.mid, self.cloud.pending)
+        self.archive.after.hold(self.mid)
+        self.cloud.sync(self.mid)
+        self.send.assert_called_once()
+        self.archive.after.send_now(self.mid)
+
+        def unlock():
+            self.archive.after.hold(self.mid)
+            return self.store.get.return_value
+
+        self.store.get.side_effect = unlock
+        self.cloud.sync(self.mid)
+        self.send.assert_called_once()
+
+    def test_cloud_waits_for_preview_and_rechecks_hold_before_text_fallback(self):
+        after = self.archive.after
+        after.pause = 30
+        self.cloud.pending.clear()
+        self.cloud.schedule(self.mid)
+        self.assertGreater(self.cloud.pending[self.mid], time.monotonic())
+        self.cloud.sync(self.mid)
+        self.send.assert_not_called()
+        after.send_now(self.mid)
+        self.send.return_value = 413
+        digest = cloud_sync.digest
+
+        def hold_before_fallback(files):
+            if "audio-0.m4a" not in files:
+                after.hold(self.mid)
+            return digest(files)
+
+        with patch("cloud_sync.digest", hold_before_fallback):
+            self.cloud.sync(self.mid)
+        self.send.assert_called_once()
+        self.assertFalse(self.saved().get("status"))
+
+    def test_cloud_remains_in_flight_when_ordinary_delivery_finishes(self):
+        after = self.archive.after
+
+        def deliver():
+            after.begin_send(self.mid, None)
+            after.end_send(self.mid)
+
+        def upload(*args):
+            worker = threading.Thread(target=deliver)
+            worker.start()
+            worker.join()
+            with self.assertRaisesRegex(ValueError, "sending"):
+                after.hold(self.mid)
+            return 201
+
+        self.send.side_effect = upload
+        self.cloud.sync(self.mid)
+        self.send.assert_called_once()
+        after.hold(self.mid)
+
+    def test_audio_stays_local_after_413_until_space_returns(self):
+        full = account()
+        full["limits"]["storage_bytes"] = full["usage"]["storage_bytes"]
+        self.http.return_value = (200, full)
+        self.cloud.refresh()
+        self.cloud.pending.clear()
+        self.send.side_effect = [413, 201, 200]
         self.cloud.sync(self.mid)
         self.cloud.sync(self.mid)
         self.assertEqual(self.saved()["status"], "audio_local")
@@ -347,6 +438,23 @@ class UploadTest(unittest.TestCase):
         self.assertNotEqual(first["digest"], second["digest"])
         self.assertTrue(first["audio-0.m4a"].exists())
         self.assertIn("audio_local", [m.get("cloud_status") for m in self.archive.list_meetings()])
+        self.cloud.refresh()
+        self.assertFalse(self.cloud.pending)
+        self.http.return_value = (200, account())
+        self.cloud.refresh()
+        self.assertIn(self.mid, self.cloud.pending)
+        self.cloud.sync(self.mid)
+        self.assertIn("audio-0.m4a", dict(self.send.call_args.args[-1]))
+        self.assertEqual(self.saved()["status"], "uploaded")
+
+    def test_busy_workspace_retries_with_backoff(self):
+        self.cloud.pending.clear()
+        self.send.side_effect = [409, 200]
+        self.cloud.sync(self.mid)
+        self.assertGreater(self.cloud.pending.get(self.mid, 0), time.monotonic())
+        self.assertGreater(self.saved()["retry_at"], time.time())
+        self.cloud.sync(self.mid)
+        self.assertEqual(self.saved()["status"], "uploaded")
 
     def test_402_restart_waiting_and_renewal(self):
         self.send.return_value = 402
@@ -424,6 +532,13 @@ class UploadTest(unittest.TestCase):
 
 
 class TransportTest(unittest.TestCase):
+    def test_server_rejects_deleted_meeting_before_body_finishes(self):
+        conn = Mock()
+        conn.request.side_effect = BrokenPipeError()
+        conn.getresponse.return_value.status = 410
+        with patch("cloud_sync.connection", return_value=conn):
+            self.assertEqual(cloud_sync.upload(URL, TOKEN, "m", [("audio-0.wav", b"sound")]), 410)
+
     def test_metadata_is_sent_as_form_data_and_not_as_files(self):
         conn = Mock()
         conn.getresponse.return_value.status = 201

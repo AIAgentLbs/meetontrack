@@ -37,7 +37,7 @@ class AfterState:
         self.lock = threading.Lock()
         self._blocked: dict[str, float | None] = {}
         self._requested: set[str] = set()  # A new press, never a historical send_now_at (MEETONTRACK-178).
-        self._sending: set[str] = set()  # reports between begin_send and end_send: a Hold can no longer stop them
+        self._sending: set[tuple[str, int]] = set()  # Cloud and ordinary delivery can overlap.
         # Hold and Send now apply in the order they arrived: identity -> ticket of the last one applied.
         self._order: dict[str, int] = {}
         self._tickets = itertools.count(1)
@@ -100,7 +100,7 @@ class AfterState:
 
     def hold(self, identity: str, ticket: int | None = None) -> None:
         def apply(state: dict) -> None:
-            if identity in self._sending:
+            if any(mid == identity for mid, _ in self._sending):
                 raise ValueError("sending")
             self._ordered(identity, ticket, {"held": True, "send_now_at": None})(state)
         self._change(identity, apply)
@@ -150,12 +150,12 @@ class AfterState:
         with self.lock:
             if not self._gate(self._read(identity), ready_at)["open"]:
                 return None
-            self._sending.add(identity)
+            self._sending.add((identity, threading.get_ident()))
             return self.clock()
 
     def end_send(self, identity: str) -> None:
         with self.lock:
-            self._sending.discard(identity)
+            self._sending.discard((identity, threading.get_ident()))
 
     def _gate(self, state: dict, ready_at: float | None) -> dict:
         now = self.clock()
