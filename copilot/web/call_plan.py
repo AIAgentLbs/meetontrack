@@ -23,7 +23,7 @@ KINDS = {"question", "risk", "objection"}
 STATUSES = {"open", "resolved", "clarify"}
 MEMO_LIMIT = 60_000
 PROTOCOL_LINE = re.compile(
-    r"(?im)^[ \t>*#•`_+-]*(?:\d+[.)][ \t]*)?[*_`]*(PLAN_UPDATE|SIGNAL_UPDATE|QUESTION_CAPTURE)\b(.*)$"
+    r"(?im)^[ \t>*#•`_+-]*(?:\d+[.)][ \t]*)?[*_`]*(PLAN_UPDATE|SIGNAL_UPDATE|QUESTION_CAPTURE|SITE_CAPTURE)\b(.*)$"
 )
 
 
