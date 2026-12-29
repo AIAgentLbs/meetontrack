@@ -133,12 +133,15 @@ struct RetranscriptionTests {
         nonisolated let model = "test"
         nonisolated let input: TranscriptionInput = .perTrack
 
+        private let offline: Bool
+        init(offline: Bool = false) { self.offline = offline }
         private var onPrepare: (@Sendable () async -> Void)?
         func onFirstPrepare(_ action: @escaping @Sendable () async -> Void) { onPrepare = action }
         func prepare() async throws {
             let action = onPrepare
             onPrepare = nil
             await action?()
+            if offline { throw TranscriptionDeferred(kind: .network, reason: "offline") }
             throw CannotPrepare()
         }
         func release() async {}
@@ -387,30 +390,44 @@ struct RetranscriptionTests {
 
     // MARK: - one session, two processes
 
-    @Test("The wake handoff cannot enqueue a session already picked up by the network scan",
-          .enabled(if: Config.transcriptionEnabled()), .timeLimit(.minutes(1)))
-    func wakeDuringPendingScan() async throws {
+    @Test("Overlapping wake and network scans retry only a deferred job, once",
+          .enabled(if: Config.transcriptionEnabled()), .timeLimit(.minutes(1)),
+          arguments: ["same", "slash", "deferred", "failed", "no-return"])
+    func wakeDuringPendingScan(_ scenario: String) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let dir = root.appendingPathComponent("call", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try JSONSerialization.data(withJSONObject: ["files": ["mic": "mic.caf"], "stop_reason": "system-sleep"])
             .write(to: dir.appendingPathComponent("meta.json"))
-        let engine = BrokenEngine()
+        let engine = BrokenEngine(offline: scenario == "deferred" || scenario == "no-return")
         let coordinator = TranscriptionCoordinator(engine: engine, onStop: { nil })
-        await engine.onFirstPrepare { await coordinator.enqueue(dir) }
+        await engine.onFirstPrepare {
+            switch scenario {
+            case "same": await coordinator.enqueue(dir)
+            case "slash": await coordinator.enqueue(URL(fileURLWithPath: dir.path, isDirectory: false))
+            case "deferred", "failed":
+                await coordinator.resumePending(root: root)
+                await coordinator.resumePending(root: root)
+            default: break
+            }
+        }
         let statuses = AsyncStream<TranscriptionCoordinator.Status>.makeStream()
         await coordinator.setStatusHandler { status in
             statuses.continuation.yield(status)
             if case .transcribing = status { return }
             statuses.continuation.finish()
         }
-        await coordinator.resumePending(root: root)
+        if scenario == "same" {
+            await coordinator.resumePending(root: root)
+        } else {
+            await coordinator.enqueue(dir)
+        }
         var starts = 0
         for await status in statuses.stream {
             if case .transcribing = status { starts += 1 }
         }
-        #expect(starts == 1)
+        #expect(starts == (scenario == "deferred" ? 2 : 1))
     }
 
     /// The claim is only worth having if it goes away again. A run that leaves

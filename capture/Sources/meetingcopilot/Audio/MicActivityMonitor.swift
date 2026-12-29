@@ -97,9 +97,10 @@ enum MicActivityMonitor {
         var allHolders: [String]
         var hasOutput = false
         var available = true
-        /// Full app IDs for quit notifications. A tap prefix can match several apps.
-        /// A bundleless holder still counts as a possible handoff.
+        /// Every non-ignored holder can take over, including a bundleless process.
         var appBundleIDs = Set<String?>()
+        /// Only listed call apps can start a recording and end it by quitting.
+        var callAppIDs = Set<String>()
         static let unavailable = Result(active: false, names: [], families: [], allHolders: [], available: false)
     }
 
@@ -144,13 +145,16 @@ enum MicActivityMonitor {
         var names: [String] = []
         var families: [String] = []
         var appBundleIDs = Set<String?>()
+        var callAppIDs = Set<String>()
         for holder in holders {
             if alwaysIgnored.contains(holder.bundleID) { continue }
             if ignoring.contains(holder.bundleID) || ignoring.contains(holder.name)
                 || (!holder.rawName.isEmpty && ignoring.contains(holder.rawName)) { continue }
+            let id = holder.bundleID.isEmpty ? nil : AudioProcesses.family(of: holder, knownApps: [])
+            appBundleIDs.insert(id)
             if !callApps.isEmpty && !AudioProcesses.belongs(holder, to: callApps) { continue }
             names.append(holder.name)
-            appBundleIDs.insert(holder.bundleID.isEmpty ? nil : AudioProcesses.family(of: holder, knownApps: []))
+            if let id { callAppIDs.insert(id) }
             if let family = AudioProcesses.family(of: holder, knownApps: callApps),
                !families.contains(family) {
                 families.append(family)
@@ -162,7 +166,7 @@ enum MicActivityMonitor {
             families: families,
             allHolders: holders.map(\.name),
             hasOutput: AudioProcesses.matching(families: families, in: processes).contains { $0.runningOutput },
-            appBundleIDs: appBundleIDs
+            appBundleIDs: appBundleIDs, callAppIDs: callAppIDs
         )
     }
 }

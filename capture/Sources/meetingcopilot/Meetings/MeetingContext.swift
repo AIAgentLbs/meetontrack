@@ -69,7 +69,7 @@ struct MeetingContext {
             scheduledStart: meeting?.start,
             scheduledEnd: meeting?.end
         )
-        micAppIDs = Set(mic.appBundleIDs.compactMap { $0 })
+        micAppIDs = mic.callAppIDs
     }
 
     /// The part of a session folder's name that follows the timestamp, or nil

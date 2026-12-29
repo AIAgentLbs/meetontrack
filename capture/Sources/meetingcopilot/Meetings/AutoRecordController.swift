@@ -107,6 +107,7 @@ final class AutoRecordController {
     private var sampling: Task<Void, Never>?
     private var pendingQuit: (session: RecordingSession, bundleID: String)?
     private var sleeping = false
+    private var sleepTicks = 0
     private var wakeWaiters: [CheckedContinuation<Void, Never>] = []
     private var micActiveSince: Date?
     private var micIdleSince: Date?
@@ -174,6 +175,7 @@ final class AutoRecordController {
     // must never start another session, even if it returns after didWake.
     func willSleep() {
         sleeping = true
+        sleepTicks = 0
         sampling?.cancel()
         pendingQuit = nil
         if let session = currentSession?() {
@@ -195,7 +197,7 @@ final class AutoRecordController {
 
     func applicationTerminated(_ bundleID: String) {
         guard !sleeping, let session = currentSession?(), session.trigger != .manual,
-              session.context.micAppIDs.contains(bundleID) else { return }
+              !session.isPaused, session.micAppIDs.contains(bundleID) else { return }
         pendingQuit = (session, bundleID)
         // A handoff can happen between ticks. Ask again, off the main thread.
         sampleMic(loadSettings())
@@ -204,7 +206,11 @@ final class AutoRecordController {
     func keepRecording() { countdown.keepRecording(now: now()) }
 
     // Web Stop pauses first for Undo. An older deadline must not beat its manual stop.
-    func notePause() { countdown.pending = nil }
+    func notePause() {
+        sampling?.cancel()
+        pendingQuit = nil
+        countdown.pending = nil
+    }
 
     /// The user started a recording by hand — don't treat it as ours.
     func noteManualStart() {
@@ -229,7 +235,12 @@ final class AutoRecordController {
     // MARK: -
 
     func tick() {
-        guard !sleeping else { return }
+        if sleeping {
+            // Count running ticks, since wall time also includes time asleep.
+            sleepTicks += 1
+            guard TimeInterval(sleepTicks) * Self.tick >= 120 else { return }
+            didWake()
+        }
         let settings = loadSettings()
         guard enabled, settings.enabled else {
             countdown.reset()
@@ -278,6 +289,9 @@ final class AutoRecordController {
             return
         }
         if let session = currentSession?() {
+            if session.trigger == .calendar, session.micAppIDs.isEmpty, mic.available, mic.active {
+                session.micAppIDs = mic.callAppIDs
+            }
             evaluateStop(session: session, settings: settings, now: now, mic: mic)
         } else {
             countdown.reset()
@@ -419,14 +433,15 @@ final class AutoRecordController {
         case .sleep: return "system-sleep"
         case .appQuit(let id, let mic):
             // Core Audio can still list the exiting app's helper. Any other holder wins.
-            guard micAppIDs.contains(id), mic.available, !mic.active || mic.appBundleIDs == [id] else { return nil }
+            guard micAppIDs.contains(id), mic.available,
+                  mic.appBundleIDs.isEmpty || mic.appBundleIDs == [id] else { return nil }
             return "call-app-quit"
         }
     }
 
     private func stopImmediately(_ session: RecordingSession, on signal: EndSignal) {
         guard let reason = Self.immediateStop(
-            trigger: session.trigger, micAppIDs: session.context.micAppIDs, signal: signal) else { return }
+            trigger: session.trigger, micAppIDs: session.micAppIDs, signal: signal) else { return }
         resetMicTiming()
         countdown.reset()
         lastDecision = localised("stopped — the call ended", "остановила — звонок кончился")

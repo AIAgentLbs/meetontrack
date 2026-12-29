@@ -241,9 +241,16 @@ struct WorkspaceStopTests {
         #expect(starts == [.micActivity])
     }
 
-    @Test("A sleep stop holds the final transcription until wake, even if wake wins the race")
-    func transcriptionAfterWake() async {
-        let controller = AutoRecordController(settings: .init(), calendar: nil)
+    @Test("Wake or two minutes of running ticks release transcription and restart detection",
+          arguments: [false, true])
+    func transcriptionAfterWake(missingWake: Bool) async {
+        var settings = Config.AutoRecordSettings()
+        settings.startDelay = 0
+        let held = mic("test.Browser")
+        let controller = AutoRecordController(settings: settings, calendar: nil, loadSettings: { settings },
+                                              checkMic: { _ in held }, skips: { [] })
+        var starts = 0
+        controller.startRecording = { _, _ in starts += 1 }
         controller.willSleep()
         var started = false
         var ready = false
@@ -254,14 +261,24 @@ struct WorkspaceStopTests {
         }
         while !started { await Task.yield() }
         #expect(!ready)
-        controller.didWake()
+        if missingWake {
+            for _ in 0..<23 { controller.tick() }
+            #expect(starts == 0)
+        } else {
+            controller.didWake()
+        }
+        controller.tick()
+        #expect(starts == 1)
+        if starts == 0 { controller.didWake() } // Release the waiter even if the fallback regresses.
         await waiting.value
         #expect(ready)
+        controller.didWake()
         await controller.waitUntilAwake()
     }
 
     @Test("Only the original app quitting ends the call immediately",
-          arguments: ["browser", "native", "manual", "no-holder", "handoff", "overlap", "unavailable", "replaced"])
+          arguments: ["browser", "native", "manual", "no-holder", "handoff", "overlap", "unavailable", "replaced",
+                      "web-stop", "pending-quit", "unlisted", "unlisted-overlap"])
     func callAppQuit(_ scenario: String) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -293,6 +310,17 @@ struct WorkspaceStopTests {
         case "browser": sample = original // A helper is still visible to Core Audio.
         case "handoff": sample = mic("test.Calls2")
         case "overlap": sample = mic(app, "test.BrowserPreview")
+        case "unlisted":
+            sample = mic("test.Other")
+            #expect(!sample.active)
+        case "unlisted-overlap": sample = mic(app, "test.Other")
+        case "web-stop", "pending-quit":
+            if scenario == "pending-quit" {
+                sample = .unavailable
+                controller.applicationTerminated(app)
+            }
+            controller.notePause()
+            session?.pause()
         case "unavailable", "replaced": sample = .unavailable
         default: break
         }
@@ -306,6 +334,32 @@ struct WorkspaceStopTests {
         let ends = ["browser", "native", "unavailable"].contains(scenario)
         #expect(stops == (ends ? ["call-app-quit"] : []))
         #expect(controller.countdown.pending == nil)
+    }
+
+    @Test("A calendar start binds only the first active call app after the event starts")
+    func calendarFirstMic() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = try RecordingSession(root: root, trigger: .calendar)
+        let settings = Config.AutoRecordSettings()
+        var sample = MicActivityMonitor.Result.unavailable
+        let controller = AutoRecordController(settings: settings, calendar: nil, loadSettings: { settings },
+                                              checkMic: { _ in sample })
+        var stops: [String] = []
+        controller.currentSession = { session }
+        controller.stopRecording = { reason, _ in stops.append(reason) }
+        controller.tick()
+        sample = mic("test.Other")
+        controller.tick()
+        sample = mic("test.Browser.helper.Renderer")
+        controller.tick()
+        sample = mic("test.Calls2")
+        controller.tick()
+        sample = mic()
+        controller.applicationTerminated("test.Calls2")
+        #expect(stops.isEmpty)
+        controller.applicationTerminated("test.Browser")
+        #expect(stops == ["call-app-quit"])
     }
 
     @Test("App quit applies the minimum to the actual recording, with no trailing wait")

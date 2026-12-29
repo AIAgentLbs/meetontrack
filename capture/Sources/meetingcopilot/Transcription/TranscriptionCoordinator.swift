@@ -39,6 +39,7 @@ actor TranscriptionCoordinator {
 
     private var queue: [URL] = []
     private var draining = false
+    private var resumeAfterDrain: URL?
     private var engine: TranscriptionEngine?
     /// The choice `engine` was built for, so a changed choice gets a new one.
     private var engineChoice: STTChoice?
@@ -65,11 +66,13 @@ actor TranscriptionCoordinator {
         statusHandler = handler
     }
 
+    private func isQueued(_ dir: URL) -> Bool { queue.contains { $0.path == dir.path } }
+
     /// Queue a finished session. With transcription disabled in config, the
     /// on_stop hook still fires — it just gets an untranscribed folder.
     func enqueue(_ sessionDir: URL) {
         // On wake the network's pending scan can reach the same recording first.
-        guard !queue.contains(sessionDir),
+        guard !isQueued(sessionDir),
               !FileManager.default.fileExists(atPath: sessionDir.appendingPathComponent("transcript.json").path)
         else { return }
         guard Config.transcriptionEnabled() else {
@@ -97,8 +100,10 @@ actor TranscriptionCoordinator {
     /// oldest-first is a name sort.
     func resumePending(root: URL) {
         guard Config.transcriptionEnabled() else { return }
+        // A network return can precede the active request reporting that it was offline.
+        if draining { resumeAfterDrain = root }
         let pending = Self.pendingSessions(in: root)
-        for dir in pending where !queue.contains(dir) {
+        for dir in pending where !isQueued(dir) {
             queue.append(dir)
         }
         if !pending.isEmpty {
@@ -148,6 +153,7 @@ actor TranscriptionCoordinator {
     }
 
     private func drain() async {
+        var hadDeferral = false
         while let dir = queue.first {
             // Keep the active folder visible to both enqueue and resumePending across awaits.
             defer { queue.removeFirst() }
@@ -162,6 +168,7 @@ actor TranscriptionCoordinator {
                 // next `resumePending` offers it again once the owner is done.
                 log(dir, "\(busy)")
             } catch let deferred as TranscriptionDeferred {
+                hadDeferral = true
                 recordDeferred(deferred, for: dir)
             } catch {
                 log(dir, "transcription failed: \(error)")
@@ -170,8 +177,14 @@ actor TranscriptionCoordinator {
             }
         }
         await releaseEngine()
-        publish(lastFailure.map { .failed(session: $0) } ?? .idle)
         draining = false
+        let root = resumeAfterDrain
+        resumeAfterDrain = nil
+        if hadDeferral, let root {
+            resumePending(root: root)
+            if draining { return }
+        }
+        publish(lastFailure.map { .failed(session: $0) } ?? .idle)
         // An enqueue that landed between the loop exiting and the release
         // finishing would otherwise sit until the next enqueue.
         drainIfIdle()
