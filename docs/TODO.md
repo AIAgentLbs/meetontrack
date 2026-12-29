@@ -38,7 +38,7 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
 - [ ] MEETONTRACK-202 (merged, Ready to deploy, P1): recordings with no speech are hidden and never ask for delivery; a new one goes to Trash only when both tracks are proven empty. Check on the owner's Mac after the release.
 - [ ] MEETONTRACK-205 (merged, Ready to deploy, P1): the memo on Home opens in its own dialog; setup warnings take at most a third of the window.
 - [ ] MEETONTRACK-292 (ships no release, in Review, P2): CI reruns itself up to four times when no macOS runner is free; the preferences browser test waits for the language save.
-- [ ] MEETONTRACK-300 (P2): a failed Drive upload leaves no reason in the report or the log; keep the last error per channel.
+- [ ] [MEETONTRACK-300](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-300/) (P2, Ready to deploy): a failed Drive upload leaves no reason in the report or the log; keep the last error per channel.
 - [ ] MEETONTRACK-281 (merged, Ready to deploy, P1): partial pictures are cleaned up, a confirmed call window keeps its picture when the AI check runs out of time, dropped pictures are counted by reason. Check on a real Mac call.
 - [ ] MEETONTRACK-285 (merged, Ready to deploy, P1): a picture of another browser tab is dropped before the AI sees it; a speaker needs a participant tile or a name known from this call. Check on a real Mac call.
 - [ ] MEETONTRACK-195 (merged, Ready to deploy, P1): live hints from the first minute when the recording has a call link, a guest or a calendar event with guests; the prepared memo binds by the event time. Check on a real Mac call.
@@ -60,7 +60,7 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
 - [ ] [MEETONTRACK-172](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-172/): `test_call_plan` fails outside European time zones.
 - [ ] [MEETONTRACK-173](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-173/): Do not record: recorder-owned skip by event under the start lock, then re-enable (off since R35, `server.SKIP_RECORDING_ENABLED`).
 - [ ] [MEETONTRACK-174](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-174/): Home: memo citations, goal links, first-use Google guide focus (last Codex pass on the Home polish, R40).
-- [ ] [MEETONTRACK-178](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-178/): After view: Send now on a report held past the 3-day delivery window does nothing and shows no reason.
+- [ ] [MEETONTRACK-178](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-178/) (Ready to deploy): After view: Send now on a report held past the 3-day delivery window does nothing and shows no reason.
 - [ ] [MEETONTRACK-179](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-179/): After view: the "How recipients will see it" read-only preview of the outgoing report (spec, deferred from plan 4).
 - [ ] [MEETONTRACK-180](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-180/): After delivery: participants.json with a 90-day backfill, CRM note update on Send again, and a 1-minute first retry.
 - [ ] [MEETONTRACK-181](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-181/): Remove code the new After screen left unreachable (status filters, Preparation tab, tab bars, transcript Hide/Show, Swap panels), plus the memo check that shows "waiting" on old calls that never become ready.
@@ -120,7 +120,7 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
 - [ ] [MEETONTRACK-245](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-245/) (merged, Ready to deploy, P1): lines said while the far-side track was lost carry the neutral label instead of a guest's name; in Zoom speaker view the main tile names its own turn. Check on a real Zoom call.
 - [ ] [MEETONTRACK-246](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-246/) (Review, released in 0.1.49, high): the owner's name from Settings, filled once from the Gmail send-as names and changeable; never from speech recognition.
 - [ ] [MEETONTRACK-247](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-247/) (Backlog, medium): talks and webinars: theses and Q&A in the summary, dominant speaker named.
-- [ ] [MEETONTRACK-248](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-248/) (Backlog, medium): fact check looks for the answer in the next ~10 minutes before 'not answered'.
+- [ ] [MEETONTRACK-248](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-248/) (Ready to deploy, medium): fact check looks for the answer in the next ~10 minutes before 'not answered'.
 - [MEETONTRACK-208](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-208/) updated 2026-12-10 with roster noise from the same talk (OCR variants, slide titles as people).
 - [ ] [MEETONTRACK-240](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-240/) (Review, released in 0.1.50, low, e61588c + 0754cff SIGINT root cause: stack dump on slow exit, free port, 60 s for one test, LocalVQE tests skip): release checks flaky at 0.1.43 and 0.1.49: bundled server slow to exit in check_macos_candidate (fixed port 43987), installer test 30 s timeout under load, fresh-clone swift test lacks LocalVQE in .build/localvqe.
 - [ ] [MEETONTRACK-239](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-239/) (Backlog): glossary of the user's product and people names to correct speech recognition (Orgfold heard as "Workfold").
