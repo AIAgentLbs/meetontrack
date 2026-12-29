@@ -3529,6 +3529,7 @@ def after_action(path: str, identity: str, payload: dict, ticket: int | None = N
         ARCHIVE.after.hold(identity, ticket)
     elif path == "/api/after/send":
         ARCHIVE.after.send_now(identity, ticket)
+        CLOUD.schedule(identity)
         DELIVERY_WAKE.set()
     elif path == "/api/after/editing":
         # Typing started: the report waits before the text is saved (the save follows 1 s after the last key).

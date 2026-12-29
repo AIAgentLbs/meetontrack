@@ -35,8 +35,8 @@ class TeamTest(unittest.TestCase):
     def plan(self, seats, name="team", status="active"):
         with self.db:
             self.db.execute("""UPDATE billing SET plan=?,status=?,seats=?,trial_start=NULL,
-                until=?,subscription='sub',customer='customer' WHERE workspace=?""",
-                (name, status, seats, int(time.time()) + 30 * 86400, self.workspace))
+                until=?,subscription='sub',customer='customer',checked=? WHERE workspace=?""",
+                (name, status, seats, int(time.time()) + 30 * 86400, int(time.time()), self.workspace))
 
     def invite(self, email=address):
         with redirect_stdout(io.StringIO()) as log:
@@ -129,7 +129,7 @@ class TeamTest(unittest.TestCase):
         self.assertEqual(guest.post("/invite", data=dict(token=token)).status_code, 410)
         self.assertNotIn(b"expired@example.invalid", self.owner.get("/members").data)
         with patch("time.time", return_value=time.time() + 61):
-            guest.get("/")
+            self.maintenance()
         self.assertEqual(self.db.execute("SELECT count(*) FROM invitations").fetchone(), (0,))
 
         def reserve(i):
@@ -205,7 +205,7 @@ class TeamTest(unittest.TestCase):
     def test_private_files_search_replacement_and_removal(self):
         member = self.join()
         auth = self.app_token(member)
-        self.assertEqual(self.put(member, auth, title="Hidden", text="Confidential").status_code, 201)
+        self.assertEqual(self.put(member, auth, title="Hidden", text="Confidential", audio=b"sample").status_code, 201)
         path = "/meetings/call"
         self.assertNotIn(b'name="private"', self.owner.get(path).data)
         self.assertEqual(self.owner.post(path + "/private", data=dict(private=1)).status_code, 404)
@@ -218,7 +218,7 @@ class TeamTest(unittest.TestCase):
         self.assertEqual(member.get("/files/call/transcript.txt").data, b"Confidential")
         for url in ("/", "/meetings", "/meetings?q=confidential"):
             self.assertNotIn(b"Hidden", self.owner.get(url).data)
-        for url in (path, "/files/call/transcript.txt"):
+        for url in (path, "/files/call/transcript.txt", "/files/call/audio-0.wav"):
             self.assertEqual(self.owner.get(url).status_code, 404)
         self.assertEqual(self.owner.post(path + "/delete").status_code, 404)
         for digest in (checksum, service.digest("overwrite")):
@@ -247,6 +247,27 @@ class TeamTest(unittest.TestCase):
         for client, mid, status in ((member, "a", 403), (member, "b", 302), (self.owner, "c", 302)):
             self.assertEqual(client.post(f"/meetings/{mid}/delete").status_code, status)
         self.assertEqual(self.count(), 1)
+
+    def test_deleted_private_meeting_stays_deleted_across_retries_and_rebuilds(self):
+        member = self.join()
+        auth = self.app_token(member)
+        first, changed = service.digest("first"), service.digest("changed")
+        self.assertEqual(self.put(member, auth, audio=b"sound", digest=first).status_code, 201)
+        self.assertEqual(member.post("/meetings/call/private", data=dict(private=1)).status_code, 302)
+        self.assertEqual(self.put(member, auth, audio=b"sound", digest=changed).status_code, 200)
+        self.assertEqual(self.owner.get("/files/call/audio-0.wav").status_code, 404)
+        self.assertEqual(member.post("/meetings/call/delete").status_code, 302)
+        for checksum in (first, changed, service.digest("rebuilt")):
+            self.assertEqual(self.put(member, auth, audio=b"sound", digest=checksum).status_code, 410)
+        self.assertEqual(self.put(self.owner, self.auth).status_code, 410)
+        self.assertEqual(self.count(), 0)
+        for name in ("transcript.txt", "audio-0.wav"):
+            self.assertEqual(self.owner.get("/files/call/" + name).status_code, 404)
+        self.assertEqual(self.db.execute("SELECT * FROM deleted_meetings").fetchall(), [(self.workspace, "call")])
+        other, headers, _ = self.login("another@example.invalid")
+        self.assertEqual(self.put(other, headers).status_code, 201)
+        self.assertEqual(self.owner.post("/delete-account", data=dict(owned=self.workspace)).status_code, 302)
+        self.assertFalse(self.db.execute("SELECT * FROM deleted_meetings").fetchall())
 
     def test_leave_and_last_owner(self):
         member = self.join()

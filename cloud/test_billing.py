@@ -12,12 +12,14 @@ from urllib.parse import parse_qs, urlsplit
 
 import stripe
 
+import stripe_setup
 import test_service
 from service import create_app
 
 
 class BillingTest(unittest.TestCase):
     login = test_service.CloudTest.login
+    put = test_service.CloudTest.put
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -39,7 +41,10 @@ class BillingTest(unittest.TestCase):
         self.client, self.auth, self.workspace = self.login("owner@example.invalid")
 
     def restart(self):
-        self.app = create_app(self.path)
+        with patch("service.threading.Thread") as thread:
+            self.app = create_app(self.path)
+            self.maintenance = thread.call_args.kwargs["args"][1]
+        self.maintenance()
         self.app.testing = True
 
     def respond(self, method, url, headers, post_data=None):
@@ -54,8 +59,19 @@ class BillingTest(unittest.TestCase):
             data = {"object": "billing_portal.session", "url": "https://portal.example.invalid/"}
         elif path.endswith("/expire"):
             data = {"object": "checkout.session", "status": "expired"}
+        elif path == "/v1/disputes/dp_one":
+            data = self.dispute
+        elif path == "/v1/charges/ch_one":
+            data = self.charge
+        elif path == "/v1/invoice_payments":
+            self.assertEqual(params["payment[type]"], ["payment_intent"])
+            self.assertEqual(params["payment[payment_intent]"], ["pi_one"])
+            self.assertEqual(params["status"], ["paid"])
+            self.assertEqual(params["expand[0]"], ["data.invoice"])
+            data = {"object": "list", "url": path, "has_more": False, "data": [self.payment]}
         elif method == "delete":
             data = {"object": "subscription", "status": "canceled"}
+            self.subs[:] = [s for s in self.subs if path != "/v1/subscriptions/" + s["id"]]
         else:
             self.assertEqual(params["customer"], ["cus_one"])
             rows = {"/v1/subscriptions": self.subs, "/v1/invoices": self.invoices,
@@ -76,9 +92,9 @@ class BillingTest(unittest.TestCase):
                         start_date=self.now, items={"data": [self.item]}, cancel_at_period_end=False, cancel_at=None)
         self.subs.append(self.sub)
 
-    def event(self, kind="customer.subscription.updated", secret=None):
+    def event(self, kind="customer.subscription.updated", secret=None, obj=None):
         body = json.dumps({"object": "event", "id": "evt_repeat", "type": kind, "extra": " "*70000,
-                           "data": {"object": {"customer": "cus_one", "status": "canceled", "id": "sub_old"}}})
+                           "data": {"object": obj or {"customer": "cus_one", "status": "canceled", "id": "sub_old"}}})
         signature = stripe.WebhookSignature.generate_signature_header(body, secret or self.secret)
         return self.client.post("/stripe/webhook", data=body, content_type="application/json",
                                 headers={"Stripe-Signature": signature}).status_code
@@ -217,6 +233,160 @@ class BillingTest(unittest.TestCase):
             self.assertEqual(self.event(), 204)
         self.assertIn("sub_other", logged.output[0])
 
+    def test_pending_checkout_and_duplicate_plans(self):
+        trial = self.account()["plan"]
+        self.purchase()
+        self.sub.update(status="incomplete", latest_invoice={"hosted_invoice_url": "https://invoice.example.invalid/"})
+        self.assertIn(b"invoice.example.invalid", self.checkout("team", seats=2).data)
+        self.assertEqual(self.account()["plan"], trial)
+        self.sub["latest_invoice"] = None
+        self.assertIn(b"portal.example.invalid", self.checkout("team", seats=2).data)
+        self.assertEqual(sum(m == "post" and p == "/v1/checkout/sessions" for m, p, _ in self.requests), 1)
+        self.sub.update(status="active")
+        self.assertEqual(self.event(), 204)
+        team = dict(self.item, price={"id": "team_month"}, quantity=3)
+        self.subs.append(dict(self.sub, id="sub_team", items={"data": [team]}))
+        with self.assertLogs(self.app.logger, level="ERROR") as logged:
+            self.assertEqual(self.event(), 204)
+        self.assertIn("sub_one", logged.output[0])
+        self.assertIn("keeping sub_team", logged.output[0])
+        self.assertEqual(self.account()["plan"]["seats"], 3)
+        self.assertFalse(any(m == "delete" for m, _, _ in self.requests))
+
+    def test_missed_renewal_and_stripe_outage(self):
+        self.purchase()
+        self.assertEqual(self.event(), 204)
+        end = self.item["current_period_end"]
+        self.item["current_period_end"] += 30 * 86400
+        self.http.reset_mock()
+        self.http.side_effect = stripe.APIConnectionError("offline")
+        with patch("time.time", return_value=end + 1):
+            with self.assertLogs(self.app.logger, level="WARNING"):
+                self.assertTrue(self.account()["plan"]["active"])
+            self.restart()
+            account = self.app.test_client().get("/api/account", headers=self.auth).json
+            self.assertTrue(account["features"]["transcription"])
+            self.http.assert_called_once()
+        with patch("time.time", return_value=end + 301):
+            self.assertIn(b"Billing is unavailable", self.client.get("/account?billing=return").data)
+            self.assertEqual(self.http.call_count, 2)
+        self.http.side_effect = self.respond
+        with patch("time.time", return_value=end + 86401):
+            self.assertEqual(self.put(self.client, self.auth).status_code, 201)
+            self.assertEqual(self.account()["plan"]["until"], self.item["current_period_end"])
+            self.assertEqual(self.http.call_count, 3)
+
+    def test_recovered_at_grace_deadline(self):
+        self.purchase()
+        self.assertEqual(self.event(), 204)
+        end = self.item["current_period_end"]
+        self.item["current_period_end"] += 30 * 86400
+        self.http.side_effect = stripe.APIConnectionError("offline")
+        with patch("time.time", return_value=end + 86400 - 120), self.assertLogs(self.app.logger):
+            self.assertTrue(self.account()["features"]["sync"])
+        self.http.side_effect = self.respond
+        self.http.reset_mock()
+        with patch("time.time", return_value=end + 86401):
+            self.assertEqual(self.put(self.client, self.auth).status_code, 201)
+            self.assertTrue(self.account()["features"]["transcription"])
+            self.http.assert_called_once()
+
+    def test_missing_checkout_and_manual_payment_without_webhooks(self):
+        self.purchase()
+        self.item["current_period_end"] = self.now + 30 * 86400
+        self.http.reset_mock()
+        with patch("time.time", return_value=self.now + 15 * 86400):
+            self.assertEqual(self.put(self.client, self.auth).status_code, 201)
+            self.assertEqual(self.account()["plan"]["name"], "personal")
+            self.http.assert_called_once()
+            self.sub.update(status="past_due", latest_invoice={"next_payment_attempt": None})
+            self.assertEqual(self.event("invoice.payment_failed"), 204)
+            self.assertFalse(self.account()["plan"]["active"])
+        self.sub.update(status="active")
+        self.http.reset_mock()
+        with patch("time.time", return_value=self.now + 17 * 86400):
+            self.assertTrue(self.account()["plan"]["active"])
+            self.assertEqual(self.put(self.client, self.auth, mid="next").status_code, 201)
+            self.http.assert_called_once()
+
+    def test_current_period_refund_after_adjustment(self):
+        self.purchase()
+        self.item["current_period_start"] = self.now
+        end = self.item["current_period_end"]
+        invoice = dict(object="invoice", id="in_cycle", amount_paid=1900, status="paid",
+                       billing_reason="subscription_cycle", period_start=self.now, period_end=end,
+                       parent={"subscription_details": {"subscription": "sub_one"}})
+        self.sub.update(latest_invoice=dict(invoice, id="in_adjustment", amount_paid=0,
+                                            billing_reason="subscription_update"))
+        self.payment = dict(object="invoice_payment", invoice=invoice, amount_paid=1900, status="paid")
+        self.charge = dict(object="charge", id="ch_one", customer="cus_one", payment_intent="pi_one", refunded=True)
+        self.assertEqual(self.event(), 204)
+        for start, stop, amount in [(self.now - 86400, self.now, 1900), (self.now, end, 900)]:
+            invoice["lines"] = {"data": [dict(amount=1900, period=dict(start=start, end=stop))]}
+            self.payment["amount_paid"] = amount
+            self.assertEqual(self.event("charge.refunded", obj=self.charge), 204)
+            self.assertTrue(self.account()["plan"]["active"])
+        self.payment["amount_paid"] = 1900
+        self.assertEqual(self.event("charge.refunded", obj=self.charge), 204)
+        self.assertFalse(self.subs)
+        self.assertEqual(self.put(self.client, self.auth).status_code, 402)
+
+    def test_idle_maintenance_cancels_and_reconciles(self):
+        self.purchase()
+        self.item["current_period_end"] = self.now + 30 * 86400
+        with patch("time.time", return_value=self.now + 3601):
+            self.restart()
+            with sqlite3.connect(self.path) as db:
+                self.assertEqual(db.execute("SELECT subscription FROM billing").fetchone(), ("sub_one",))
+        self.http.side_effect = stripe.APIConnectionError("offline")
+        with self.assertLogs(self.app.logger):
+            self.assertEqual(self.client.post("/delete-account", data={"owned": self.workspace}).status_code, 302)
+            self.restart()
+        self.assertTrue(self.subs)
+        self.http.side_effect = self.respond
+        self.maintenance()
+        self.assertFalse(self.subs)
+        with sqlite3.connect(self.path) as db:
+            self.assertFalse(db.execute("SELECT * FROM deletions").fetchall())
+
+    def test_refund_and_dispute_only_reverse_the_affected_subscription(self):
+        self.purchase()
+        invoice = dict(object="invoice", id="in_one", amount_paid=1900, status="paid",
+                       parent={"subscription_details": {"subscription": "sub_one"}})
+        self.sub.update(latest_invoice=invoice)
+        self.assertEqual(self.event(), 204)
+        self.payment = dict(object="invoice_payment", invoice=invoice, amount_paid=1900, status="paid")
+        self.charge = dict(object="charge", id="ch_one", customer="cus_one", payment_intent="pi_one", refunded=False)
+        self.dispute = dict(object="dispute", id="dp_one", charge="ch_one", status="under_review")
+        refund = dict(self.charge, customer="cus_other", refunded=True)
+        dispute = dict(self.dispute, status="lost")
+        for kind, obj in (("charge.refunded", refund), ("charge.dispute.created", dispute),
+                          ("charge.dispute.closed", dispute)):
+            self.requests.clear()
+            self.assertEqual(self.event(kind, obj=obj), 204)
+            self.assertIn("/v1/subscriptions", [p for _, p, _ in self.requests])
+            self.assertIn(kind, stripe_setup.EVENTS)
+            self.assertTrue(self.account()["features"]["sync"])
+        self.charge["refunded"] = True
+        self.payment["invoice"] = dict(invoice, id="in_old")
+        self.assertEqual(self.event("charge.refunded", obj=refund), 204)
+        self.assertTrue(self.account()["features"]["sync"])
+        self.payment["invoice"] = invoice
+        self.assertEqual(self.event("charge.refunded", obj=dict(refund, refunded=False)), 204)
+        self.assertEqual(self.account()["features"], {"sync": False, "transcription": False})
+        self.assertEqual(self.event("charge.refunded", obj=refund), 204)
+        self.charge["refunded"] = False
+        self.subs.append(dict(self.sub, id="sub_next"))
+        self.assertEqual(self.event(), 204)
+        self.dispute["status"] = "lost"
+        self.assertEqual(self.event("charge.dispute.closed", obj=dispute), 204)
+        self.assertTrue(self.account()["plan"]["active"])
+        invoice["parent"]["subscription_details"]["subscription"] = "sub_next"
+        self.assertEqual(self.event("charge.dispute.closed", obj=dict(dispute, status="won")), 204)
+        self.assertFalse(self.account()["plan"]["active"])
+        self.assertEqual([p for m, p, _ in self.requests if m == "delete"],
+                         ["/v1/subscriptions/sub_one", "/v1/subscriptions/sub_next"])
+
     def test_team_validation_and_customer_reuse(self):
         self.assertEqual(self.checkout("team").status_code, 400)
         self.assertEqual(self.checkout("personal", seats=2).status_code, 400)
@@ -255,6 +425,27 @@ class BillingTest(unittest.TestCase):
         self.assertEqual(member.post("/delete-account").status_code, 302)
         self.http.assert_not_called()
 
+    def test_interrupted_deletion_resumes_after_restart(self):
+        self.purchase()
+        self.assertEqual(self.event(), 204)
+        self.assertEqual(self.put(self.client, self.auth).status_code, 201)
+        with sqlite3.connect(self.path) as db:
+            db.execute("""CREATE TRIGGER interrupt BEFORE DELETE ON users BEGIN
+                           SELECT RAISE(ABORT, 'interrupted'); END""")
+        self.assertEqual(self.client.post("/delete-account", data={"owned": self.workspace}).status_code, 302)
+        self.assertFalse(self.subs)
+        self.assertEqual(self.client.get("/api/account", headers=self.auth).status_code, 401)
+        self.assertEqual(self.client.post("/app-token").status_code, 401)
+        with sqlite3.connect(self.path) as db:
+            db.execute("DROP TRIGGER interrupt")
+        self.restart()
+        self.assertEqual(self.app.test_client().get("/").status_code, 200)
+        with sqlite3.connect(self.path) as db:
+            for table in ("users", "workspaces", "meetings", "billing", "uploads", "deletions"):
+                self.assertFalse(db.execute(f"SELECT * FROM {table}").fetchall())
+        self.s3.get_paginator.assert_called_with("list_objects_v2")
+        self.assertEqual(sum(m == "delete" for m, _, _ in self.requests), 1)
+
     def test_delete_down_then_cancel(self):
         self.purchase()
         with sqlite3.connect(self.path) as db:
@@ -262,18 +453,23 @@ class BillingTest(unittest.TestCase):
         data = {"owned": self.workspace}
         def fail_cancel(method, *args, **kwargs):
             if method == "delete":
+                with sqlite3.connect(self.path) as db:
+                    self.assertFalse(db.execute("SELECT * FROM sessions").fetchall())
                 raise stripe.APIConnectionError("offline")
             return self.respond(method, *args, **kwargs)
 
         self.http.side_effect = fail_cancel
         with self.assertLogs(self.app.logger):
             response = self.client.post("/delete-account", data=data)
-        self.assertEqual(response.status_code, 503)
-        self.assertIn(b"try again", response.data)
+        self.assertEqual(response.status_code, 302)
         self.s3.get_paginator.assert_not_called()
-        self.assertEqual(self.account()["usage"]["storage_bytes"], 1)
+        self.assertEqual(self.client.get("/api/account", headers=self.auth).status_code, 401)
+        self.assertEqual(self.client.post("/delete-account", data=data).status_code, 401)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT size FROM meetings").fetchone(), (1,))
         self.http.side_effect = self.respond
-        self.assertEqual(self.client.post("/delete-account", data=data).status_code, 302)
+        with patch("time.time", return_value=self.now + 120):
+            self.maintenance()
         self.assertEqual(self.requests[-1][:2], ("delete", "/v1/subscriptions/sub_one"))
         self.assertEqual(self.client.get("/api/account", headers=self.auth).status_code, 401)
         self.assertEqual(self.event(), 204)

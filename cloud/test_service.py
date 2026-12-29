@@ -9,6 +9,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 import boto3
@@ -34,7 +35,10 @@ class CloudTest(unittest.TestCase):
             os.environ.pop("S3_ENDPOINT", None)
             os.environ.pop("CLOUD_ENCRYPTION_KEY", None)
             os.environ.update(settings)
-            app = create_app(self.path)
+            with patch("service.threading.Thread") as thread:
+                app = create_app(self.path)
+                self.maintenance = thread.call_args.kwargs["args"][1]
+                self.maintenance()
         app.testing = True
         return app
 
@@ -270,6 +274,41 @@ class CloudTest(unittest.TestCase):
         self.assertNotIn(b"Hello", client.get("/meetings?q=hello").data)
         self.assertEqual(client.get("/api/account", headers=auth).json["usage"]["storage_bytes"], 100)
 
+    def test_text_fallback_replaces_report_but_keeps_encrypted_audio_and_its_size(self):
+        first, second = [base64.b64encode(os.urandom(32)).decode() for _ in range(2)]
+        self.app = self.application(CLOUD_ENCRYPTION_KEY=first)
+        client, auth, workspace = self.login("fallback@example.invalid")
+        audio = b"x" * 90
+        self.assertEqual(self.put(client, auth, audio=audio, digest=service.digest("first")).status_code, 201)
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE workspaces SET quota=10 WHERE id=?", (workspace,))
+        rotated = self.application(CLOUD_ENCRYPTION_KEY=second + "," + first).test_client()
+        rotated.set_cookie("cloud", client.get_cookie("cloud").value)
+        self.assertEqual(self.put(rotated, auth, text="New", audio=audio, digest=service.digest("full")).status_code, 413)
+        for text in ("New", "Updated"):
+            self.assertEqual(self.put(rotated, auth, text=text, digest=service.digest(text)).status_code, 200)
+            self.assertEqual(rotated.get("/files/call/transcript.txt").data, text.encode())
+            self.assertEqual(rotated.get("/files/call/audio-0.wav").data, audio)
+            usage = rotated.get("/api/account", headers=auth).json["usage"]
+            self.assertEqual(usage["storage_bytes"], len(text) + len(audio))
+            self.assertEqual(self.count(), 2)
+        self.assertEqual(rotated.post("/meetings/call/delete").status_code, 302)
+        self.assertEqual(self.count(), 0)
+
+    def test_screenshot_part_limit_is_separate_from_storage_quota(self):
+        client, auth, workspace = self.login("frames@example.invalid")
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE workspaces SET quota=50000000000 WHERE id=?", (workspace,))
+        files = {f"assets/frame-{i:04d}.jpg": (io.BytesIO(b"x"), "frame.jpg") for i in range(995)}
+        files["index.html"] = (io.BytesIO(b"page"), "report")
+        with patch("service.store"):
+            result = self.put(client, auth, title="Frames", seconds="600", started_at="1",
+                              digest=service.digest("frames"), **files)
+        self.assertEqual(result.status_code, 201)
+        result = self.put(client, auth, "over", **{f"field{i}": "x" for i in range(4097)})
+        self.assertEqual((result.status_code, result.json), (400, {"error": "invalid_request"}))
+        result.request.input_stream.close()
+
     def test_parallel_uploads_and_stale_reservation(self):
         client, auth, workspace = self.login("one@example.invalid")
         other, other_auth, _ = self.login("two@example.invalid")
@@ -455,6 +494,28 @@ class CloudTest(unittest.TestCase):
             db.execute("DROP TABLE workspaces")
         self.assertEqual(client.get("/health").status_code, 503)
 
+    def test_backup_forgets_deleted_transcript_words(self):
+        client, auth, workspace = self.login("erase@example.invalid")
+        # Simulate the old index with a stale posting and a surviving meeting.
+        with sqlite3.connect(self.path) as db:
+            db.execute("INSERT INTO search(search,rank) VALUES('secure-delete',0)")
+        self.assertEqual(self.put(client, auth, "old", text="zirquaveld").status_code, 201)
+        self.assertEqual(client.post("/meetings/old/delete").status_code, 302)
+        self.assertEqual(self.put(client, auth, text="vexquillora").status_code, 201)
+        with sqlite3.connect(self.path) as db:
+            statements = []
+            db.set_trace_callback(statements.append)
+            service.initialize(db)
+            service.initialize(db)
+            self.assertEqual(sum("'rebuild'" in sql for sql in statements), 1)
+        self.assertIn(b"vexquillora", client.get("/meetings?q=vexquillora").data)
+        self.assertEqual(client.post("/delete-account", data={"owned": workspace}).status_code, 302)
+        with patch("sys.argv", ["service.py", "backup", self.path + ".copy"]):
+            service.main(self.path)
+        backup = Path(self.path + ".copy").read_bytes()
+        for word in (b"zirquaveld", b"vexquillora"):
+            self.assertFalse(word in backup, word)
+
     def test_existing_database_migration(self):
         old = self.path + ".old"
         now = int(time.time())
@@ -466,17 +527,25 @@ class CloudTest(unittest.TestCase):
             for kind in ("web", "app"):
                 db.execute("INSERT INTO sessions VALUES(?,'user@example.invalid','w',?,?)",
                            (service.digest(kind), kind, now + 86400))
-            db.execute("""INSERT INTO meetings VALUES('w','old','Legacy','["transcript.txt"]',3)""")
+            db.execute("""INSERT INTO meetings VALUES('w','old','Legacy','["transcript.txt","audio-0.wav"]',8)""")
             service.initialize(db)
             service.initialize(db)
             self.assertEqual(db.execute("SELECT count(*) FROM search").fetchone(), (1,))
         self.s3.put_object(Bucket="meetings", Key="w/old/transcript.txt", Body=b"old")
+        self.s3.put_object(Bucket="meetings", Key="w/old/audio-0.wav", Body=b"sound")
         self.path = old
         client = self.application().test_client()
         client.set_cookie("cloud", "web")
         self.assertIn(b"Legacy", client.get("/meetings?q=legacy").data)
         self.assertEqual(client.get("/files/old/transcript.txt").data, b"old")
-        self.assertEqual(client.get("/api/account", headers={"Authorization": "Bearer app"}).status_code, 200)
+        auth = {"Authorization": "Bearer app"}
+        self.assertEqual(client.get("/api/account", headers=auth).status_code, 200)
+        self.assertEqual(self.put(client, auth, "old", text="New", digest=service.digest("new")).status_code, 200)
+        self.assertEqual(client.get("/files/old/audio-0.wav").data, b"sound")
+        self.assertEqual(client.get("/api/account", headers=auth).json["usage"]["storage_bytes"], 8)
+        self.assertEqual(self.put(client, auth, "old", audio=b"updated", digest=service.digest("all")).status_code, 200)
+        self.assertEqual(client.get("/files/old/audio-0.wav").data, b"updated")
+        self.assertEqual(self.count(), 2)
 
 
 if __name__ == "__main__":

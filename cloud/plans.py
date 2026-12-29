@@ -5,6 +5,8 @@ import time
 
 from flask import current_app
 
+GRACE = 86400
+
 
 def billing_enabled():
     if current_app:
@@ -22,6 +24,12 @@ def speech_seconds(db, workspace, since):
                       (workspace, since)).fetchone()[0]
 
 
+def subscription_active(status, until, cancel, retry, now):
+    grace = 0 if cancel else GRACE
+    return now < (until or 0) + grace and (
+        status in ("active", "trialing") or status == "past_due" and now < (retry or 0) + grace)
+
+
 def entitlement(db, workspace):
     quota, = db.execute("SELECT quota FROM workspaces WHERE id=?", (workspace,)).fetchone()
     stored, = db.execute("SELECT coalesce(sum(size),0) FROM meetings WHERE workspace=?", (workspace,)).fetchone()
@@ -31,6 +39,9 @@ def entitlement(db, workspace):
     seats = until = seconds = None
     cancel = False
     if billing_enabled():
+        from billing import reconcile
+
+        reconcile(workspace)
         trial, name, status, seats, start, until, cancel, retry = db.execute("""
             SELECT trial_start, plan, status, seats, started, until, cancel, retry
             FROM billing WHERE workspace=?""", (workspace,)).fetchone()
@@ -41,11 +52,9 @@ def entitlement(db, workspace):
         else:
             since = max(since, start or 0)
             # Stripe tells about a renewal or a retry some time after it happened.
-            grace = 0 if cancel else 86400
-            active = name != "none" and now < (until or 0) + grace and (
-                status in ("active", "trialing") or status == "past_due" and now < (retry or 0) + grace)
+            active = name != "none" and subscription_active(status, until, cancel, retry, now)
             if active and now >= until:
-                until += grace  # The app switches off at this time by itself.
+                until += GRACE  # The app switches off at this time by itself.
             if status == "unpaid":
                 status = "past_due"
             elif status not in ("active", "trialing", "past_due", "canceled"):

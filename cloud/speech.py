@@ -9,12 +9,13 @@ import shutil
 import sqlite3
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from flask import Blueprint, g, jsonify, request
 
+from elevenlabs import ElevenLabs, RETENTION
 from plans import entitlement
 
 
@@ -72,13 +73,32 @@ def result(data):
     return reply
 
 
+def cancel(db, workspace, uploader=None):
+    # Neither desktop sends a meeting ID. Include unowned jobs from before the migration.
+    scope = "workspace=? AND (uploader=? OR uploader IS NULL OR ? IS NULL)"
+    args = (workspace, uploader, uploader)
+    db.execute(f"UPDATE speech_uploads SET created=0 WHERE {scope}", args)
+    db.execute(f"""UPDATE speech_remote SET collected=1 WHERE id IN
+                   (SELECT id FROM speech_jobs WHERE {scope})""", args)
+    # Keep metered seconds, but no text or account identity.
+    db.execute(f"UPDATE speech_jobs SET reply=NULL, expires=NULL, uploader=NULL WHERE {scope}", args)
+
+
 def register(app, database, require):
     speech = Blueprint("speech", __name__, url_prefix="/stt/v2")
-    base = urlsplit(os.getenv("SPEECH_URL", "").rstrip("/"))
-    key, model = os.getenv("SPEECH_KEY"), os.getenv("SPEECH_MODEL")
-    configured = base.scheme == "https" and base.hostname and key and model
+    engine = "elevenlabs" if os.getenv("SPEECH_ENGINE") == "elevenlabs" else "assemblyai"
+    model = os.getenv("SPEECH_MODEL")
+
+    def settings(name):
+        prefix = "SPEECH" if engine == name else name.upper()
+        url = urlsplit(os.getenv(prefix + "_URL", "").rstrip("/"))
+        return url, os.getenv(prefix + "_KEY") if url.scheme == "https" and url.hostname else None
+
+    base, key = settings("assemblyai")
+    eleven_base, eleven_key = settings("elevenlabs")
+    configured = model and (eleven_key if engine == "elevenlabs" else key)
     uploads = Path(str(database) + ".speech")
-    if configured:
+    if key or eleven_key:
         uploads.mkdir(mode=0o700, exist_ok=True)
     with closing(sqlite3.connect(database, timeout=60)) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS speech_uploads(
@@ -90,11 +110,49 @@ def register(app, database, require):
             settled INTEGER NOT NULL DEFAULT 0, collected INTEGER NOT NULL DEFAULT 0)""")
         db.execute("BEGIN IMMEDIATE")
         columns = {row[1] for row in db.execute("PRAGMA table_info(speech_jobs)")}
-        for column, kind in (("reply", "TEXT"), ("expires", "INTEGER")):
+        for column, kind in (("reply", "TEXT"), ("expires", "INTEGER"), ("uploader", "TEXT")):
             if column not in columns:
                 db.execute(f"ALTER TABLE speech_jobs ADD COLUMN {column} {kind}")
 
-    def provider(method, path, body=None, length=None):
+        if "uploader" not in {row[1] for row in db.execute("PRAGMA table_info(speech_uploads)")}:
+            db.execute("ALTER TABLE speech_uploads ADD COLUMN uploader TEXT")
+            db.execute("ALTER TABLE speech_uploads ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0")
+        # A previous version may have revoked membership without stopping queued work.
+        for owned, in db.execute("SELECT owned FROM deletions"):
+            for workspace in json.loads(owned):
+                cancel(db, workspace)
+
+        if "engine" not in {row[1] for row in db.execute("PRAGMA table_info(speech_remote)")}:
+            db.execute("ALTER TABLE speech_remote ADD COLUMN engine TEXT NOT NULL DEFAULT 'assemblyai'")
+            # Earlier ElevenLabs jobs were the only ones with local channel payloads.
+            for path in uploads.glob("*.*"):
+                db.execute("UPDATE speech_remote SET engine='elevenlabs' WHERE remote=?", (path.name.split(".")[0],))
+
+    reserved = {}
+    lock = threading.RLock()
+
+    @contextmanager
+    def reserve(path, size):
+        with lock:
+            total = sum(reserved.values())
+            for other in uploads.iterdir():
+                if other not in reserved and other != path:
+                    try:
+                        total += other.stat().st_size
+                    except FileNotFoundError:
+                        pass
+            if total + size > SPOOL_LIMIT:
+                raise OSError
+            reserved[path] = size
+        try:
+            yield
+        finally:
+            with lock:
+                del reserved[path]
+
+    def assemblyai(method, path, body=None, length=None):
+        if not key:
+            raise ProviderError
         headers = {"Authorization": key}
         if isinstance(body, dict):
             headers["Content-Type"] = "application/json"
@@ -120,6 +178,11 @@ def register(app, database, require):
             pass
         raise ProviderError
 
+    # The apps speak the AssemblyAI format, so that engine is a plain proxy. Others translate.
+    eleven = ElevenLabs(eleven_base, eleven_key, model, uploads, ProviderError, reserve, lock) if uploads.exists() else None
+    providers = {"assemblyai": assemblyai, "elevenlabs": eleven}
+    provider = providers[engine]
+
     @speech.errorhandler(401)
     def unauthorized(error):
         return dict(error="unauthorized"), 401
@@ -128,6 +191,7 @@ def register(app, database, require):
     def too_large(error):
         return dict(error="too_large"), 413
 
+    @speech.errorhandler(sqlite3.Error)
     @speech.errorhandler(ProviderError)
     def unavailable(error):
         return dict(error="speech_unavailable"), 502
@@ -142,34 +206,34 @@ def register(app, database, require):
         if not configured:
             return dict(error="not_configured"), 503
 
-    def waiting():
-        total = 0
-        for path in uploads.iterdir():
-            try:
-                total += path.stat().st_size
-            except FileNotFoundError:
-                pass  # Sent to the provider meanwhile.
-        return total
-
     @speech.post("/upload")
     def speech_upload():
-        _, workspace = require("app")
+        email, workspace = require("app")
         if refusal := denied(workspace):
             return refusal
         request.max_content_length = UPLOAD_LIMIT
         if request.content_length is None:
             return dict(error="length_required"), 411
-        # ponytail: two uploads that start together can both pass. Each stays under the request limit.
-        if waiting() + request.content_length > SPOOL_LIMIT:
-            return dict(error="busy"), 503
         # There is no provider DELETE for an upload without a transcript ID.
         handle = secrets.token_hex(32)
         path = uploads / handle
         try:
-            with path.open("xb") as file:
+            with reserve(path, request.content_length), path.open("xb") as file:
+                with g.db:
+                    g.db.execute("BEGIN IMMEDIATE")
+                    require("app")
+                    # A slow upload may outlast the 15 minutes a finished one is kept.
+                    g.db.execute("INSERT INTO speech_uploads(id,workspace,created,uploader) VALUES(?,?,?,?)",
+                                 (handle, workspace, int(time.time()) + 86400, email))
                 shutil.copyfileobj(request.stream, file, 256 * 1024)
             with g.db:
-                g.db.execute("INSERT INTO speech_uploads VALUES(?,?,?)", (handle, workspace, int(time.time())))
+                if not g.db.execute("UPDATE speech_uploads SET created=? WHERE id=? AND created>0",
+                                    (int(time.time()), handle)).rowcount:
+                    path.unlink(missing_ok=True)
+                    return dict(error="invalid_upload"), 400
+        except (OSError, sqlite3.Error):
+            path.unlink(missing_ok=True)
+            return dict(error="busy"), 503
         except Exception:
             path.unlink(missing_ok=True)
             raise
@@ -177,7 +241,7 @@ def register(app, database, require):
 
     @speech.post("/transcript")
     def speech_submit():
-        _, workspace = require("app")
+        email, workspace = require("app")
         if refusal := denied(workspace):
             return refusal
         body = request.get_json(silent=True)
@@ -185,31 +249,54 @@ def register(app, database, require):
             return dict(error="invalid_upload"), 400
         now = int(time.time())
         with g.db:
-            row = g.db.execute("""DELETE FROM speech_uploads WHERE id=? AND workspace=? AND created>?
-                                RETURNING id""", (body["audio_url"], workspace, now - 900)).fetchone()
+            # Keep ownership visible while the provider request is in flight.
+            row = g.db.execute("""UPDATE speech_uploads SET claimed=1,created=? WHERE id=? AND workspace=? AND created>?
+                                  AND NOT claimed AND (uploader=? OR uploader IS NULL) RETURNING id""",
+                               (now, body["audio_url"], workspace, now - 900, email)).fetchone()
             if not row:
                 return dict(error="invalid_upload"), 400
         path = uploads / row[0]
+        job = secrets.token_hex(16)
+        audio = None
         try:
             with path.open("rb") as file:
                 audio = provider("POST", "/upload", file, os.fstat(file.fileno()).st_size).get("upload_url")
-        except FileNotFoundError:
-            return dict(error="invalid_upload"), 400
+            if not isinstance(audio, str) or not audio:
+                raise ProviderError
+            if not g.db.execute("SELECT 1 FROM speech_uploads WHERE id=? AND created>0", row).fetchone():
+                raise ProviderError
+            remote = provider("POST", "/transcript", options(body, audio, model)).get("id")
+            if not isinstance(remote, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,200}", remote):
+                raise ProviderError
+            with g.db:
+                g.db.execute("INSERT INTO speech_remote(id,remote,created,engine) VALUES(?,?,?,?)",
+                             (job, remote, now, engine))
+                owned = g.db.execute("""INSERT INTO speech_jobs(id,workspace,created,uploader)
+                                        SELECT ?,workspace,?,? FROM speech_uploads WHERE id=? AND created>0""",
+                                     (job, now, email, row[0]))
+                if provider is eleven:
+                    if not owned.rowcount:
+                        raise ProviderError
+                    g.db.execute("INSERT INTO eleven_channels(job,channel,state) VALUES(?,-1,'ready')", (remote,))
+        except (OSError, sqlite3.Error, ProviderError) as exc:
+            if provider is eleven and audio:
+                for payload in uploads.glob(f"{audio}.*"):
+                    payload.unlink(missing_ok=True)
+            if isinstance(exc, FileNotFoundError):
+                return dict(error="invalid_upload"), 400
+            raise ProviderError from exc
         finally:
             path.unlink(missing_ok=True)
-        if not isinstance(audio, str) or not audio.startswith("https://"):
-            raise ProviderError
-        remote = provider("POST", "/transcript", options(body, audio, model)).get("id")
-        if not isinstance(remote, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,200}", remote):
-            raise ProviderError
-        job = secrets.token_hex(16)
-        with g.db:
-            g.db.execute("INSERT INTO speech_remote(id,remote,created) VALUES(?,?,?)", (job, remote, now))
-            g.db.execute("""INSERT INTO speech_jobs(id,workspace,created)
-                            SELECT ?,id,? FROM workspaces WHERE id=?""", (job, now, workspace))
+            with g.db:
+                g.db.execute("DELETE FROM speech_uploads WHERE id=?", row)
+        if provider is eleven:
+            try:
+                eleven.dispatch()
+            except (sqlite3.Error, RuntimeError, OSError):
+                pass  # The job is committed. Maintenance will dispatch it.
         return dict(id=job, status="queued")
 
-    def poll(db, job, remote):
+    def poll(db, job, remote, provider):
         reply = result(provider("GET", "/transcript/" + remote))
         if reply["status"] in ("completed", "error"):
             with db:
@@ -218,30 +305,37 @@ def register(app, database, require):
                                (math.ceil(reply.get("audio_duration", 0)), job))
         return reply
 
-    def remove(db, job, remote):
+    def remove(db, job, remote, provider):
         provider("DELETE", "/transcript/" + remote)
-        with db:
-            db.execute("DELETE FROM speech_remote WHERE id=?", (job,))
+        if provider is assemblyai:
+            with db:
+                db.execute("DELETE FROM speech_remote WHERE id=?", (job,))
 
     @speech.get("/transcript/<job>")
     def speech_poll(job):
-        _, workspace = require("app")
-        row = g.db.execute("""SELECT remote, reply, expires FROM speech_jobs LEFT JOIN speech_remote USING(id)
-                            WHERE id=? AND workspace=?""", (job, workspace)).fetchone()
+        email, workspace = require("app")
+        row = g.db.execute("""SELECT remote, reply, expires, engine FROM speech_jobs LEFT JOIN speech_remote USING(id)
+                            WHERE id=? AND workspace=? AND (uploader=? OR uploader IS NULL)
+                            AND (reply IS NOT NULL OR collected=0)""", (job, workspace, email)).fetchone()
         if row and row[1] and row[2] > time.time():
             return json.loads(row[1])
         if not row or not row[0]:
             return dict(error="not_found"), 404
-        if not configured:
+        remote, provider = row[0], providers[row[3]]
+        if not provider or (provider is assemblyai and not key):
             return dict(error="not_configured"), 503
-        remote = row[0]
-        reply = poll(g.db, job, remote)
+        reply = poll(g.db, job, remote, provider)
         if reply["status"] not in ("completed", "error"):
+            if provider is eleven and not eleven_key:
+                return dict(error="not_configured"), 503
             return reply
         # A lost response can be retried briefly without another paid submission.
         with g.db:
-            g.db.execute("UPDATE speech_jobs SET reply=?,expires=? WHERE id=?",
-                         (json.dumps(reply), int(time.time()) + 300, job))
+            if not g.db.execute("""UPDATE speech_jobs SET reply=?,expires=? WHERE id=? AND reply IS NULL
+                                   AND EXISTS (SELECT 1 FROM speech_remote WHERE id=speech_jobs.id AND NOT collected)""",
+                                (json.dumps(reply), int(time.time()) + 300, job)).rowcount:
+                cached = g.db.execute("SELECT reply FROM speech_jobs WHERE id=?", (job,)).fetchone()
+                return json.loads(cached[0]) if cached and cached[0] else (dict(error="not_found"), 404)
         response = jsonify(reply)
 
         @response.call_on_close
@@ -250,8 +344,8 @@ def register(app, database, require):
                 with closing(sqlite3.connect(database, timeout=60)) as db:
                     with db:
                         db.execute("UPDATE speech_remote SET collected=1 WHERE id=?", (job,))
-                    remove(db, job, remote)
-            except (ProviderError, sqlite3.Error):
+                    remove(db, job, remote, provider)
+            except (ProviderError, sqlite3.Error, OSError):
                 pass  # The worker retries from the durable row.
 
         return response
@@ -267,32 +361,24 @@ def register(app, database, require):
                 except FileNotFoundError:
                     pass
             with db:
-                db.execute("DELETE FROM speech_uploads WHERE created<=?", (now - 900,))
+                db.execute("DELETE FROM speech_uploads WHERE created>0 AND created<=?", (now - 900,))
                 db.execute("UPDATE speech_jobs SET reply=NULL,expires=NULL WHERE expires<=?", (now,))
-            rows = db.execute("""SELECT r.id,remote,settled, collected OR j.id IS NULL OR r.created<=?
+            eleven.maintain()
+            rows = db.execute("""SELECT r.id,remote,engine,settled, collected OR j.id IS NULL OR r.created<=?
                                  FROM speech_remote r LEFT JOIN speech_jobs j USING(id)
-                                 ORDER BY r.created""", (now - 86400 + 120,)).fetchall()
-            for job, remote, settled, expired in rows:
+                                 ORDER BY r.created""", (now - RETENTION,)).fetchall()
+            for job, remote, name, settled, expired in rows:
+                provider = providers[name]
                 if not settled:
                     try:
-                        poll(db, job, remote)
+                        poll(db, job, remote, provider)
                     except ProviderError:
                         pass  # Still attempt deletion at the retention deadline.
                 if expired:
                     try:
-                        remove(db, job, remote)
+                        remove(db, job, remote, provider)
                     except ProviderError:
                         pass  # The row stays until deletion succeeds.
 
     app.register_blueprint(speech)
-    if configured:
-        threading.Thread(target=maintain, args=(app, cleanup), name="speech-cleanup", daemon=True).start()
-
-
-def maintain(app, cleanup):
-    while True:
-        try:
-            cleanup()
-        except (sqlite3.Error, OSError):
-            app.logger.warning("Speech cleanup will retry")
-        time.sleep(60)
+    return (eleven.purge_deleted, cleanup) if eleven else (None, None)
