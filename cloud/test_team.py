@@ -35,8 +35,8 @@ class TeamTest(unittest.TestCase):
     def plan(self, seats, name="team", status="active"):
         with self.db:
             self.db.execute("""UPDATE billing SET plan=?,status=?,seats=?,trial_start=NULL,
-                until=?,subscription='sub',customer='customer' WHERE workspace=?""",
-                (name, status, seats, int(time.time()) + 30 * 86400, self.workspace))
+                until=?,subscription='sub',customer='customer',checked=? WHERE workspace=?""",
+                (name, status, seats, int(time.time()) + 30 * 86400, int(time.time()), self.workspace))
 
     def invite(self, email=address):
         with redirect_stdout(io.StringIO()) as log:
@@ -129,7 +129,7 @@ class TeamTest(unittest.TestCase):
         self.assertEqual(guest.post("/invite", data=dict(token=token)).status_code, 410)
         self.assertNotIn(b"expired@example.invalid", self.owner.get("/members").data)
         with patch("time.time", return_value=time.time() + 61):
-            guest.get("/")
+            self.maintenance()
         self.assertEqual(self.db.execute("SELECT count(*) FROM invitations").fetchone(), (0,))
 
         def reserve(i):

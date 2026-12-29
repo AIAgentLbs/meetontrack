@@ -206,14 +206,18 @@ def create_app(database=DATABASE):
         billing.init_db(db)
     db.close()
 
+    def connection():
+        db = sqlite3.connect(database, timeout=60)
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA secure_delete=ON")
+        return db
+
     @app.before_request
     def connect():
         if request.method == "POST" and request.headers.get("Origin", url) != url:
             abort(403)
         try:
-            g.db = sqlite3.connect(database, timeout=60)
-            g.db.execute("PRAGMA foreign_keys=ON")
-            g.db.execute("PRAGMA secure_delete=ON")
+            g.db = connection()
         except sqlite3.Error:
             if request.endpoint == "health":
                 return dict(ok=False), 503
@@ -261,8 +265,8 @@ def create_app(database=DATABASE):
             abort(403)
         return user
 
-    billing.register(app, url, require)
-    purge_speech = speech.register(app, database, require)
+    stripe_api = billing.register(app, url, require)
+    purge_speech, speech_cleanup = speech.register(app, database, require)
 
     def issue(email, workspace, kind, computer=None):
         if g.db.execute("SELECT 1 FROM deletions WHERE email=?", (email,)).fetchone():
@@ -406,6 +410,8 @@ def create_app(database=DATABASE):
         g.db.execute("INSERT OR REPLACE INTO uploads(prefix,expires) VALUES(?,0)", (prefix,))
 
     def cleanup():
+        if purge_speech:
+            purge_speech()
         with g.db:  # Expired rows still hold email addresses.
             for table in ("links", "devices", "invitations"):
                 g.db.execute(f"DELETE FROM {table} WHERE expires<=?", (time.time(),))
@@ -427,15 +433,6 @@ def create_app(database=DATABASE):
                 g.db.execute("DELETE FROM uploads WHERE prefix=?", (prefix,))
 
     team.register(app, url, dev, session, require, sign_in, cleanup)
-    next_cleanup = 0
-
-    @app.before_request
-    def maintenance():
-        nonlocal next_cleanup
-        if time.time() >= next_cleanup and request.endpoint != "health":
-            next_cleanup = time.time() + 60
-            finish_deletions()
-            cleanup()
 
     def check_deleted(workspace, mid):
         if g.db.execute("SELECT 1 FROM deleted_meetings WHERE workspace=? AND id=?", (workspace, mid)).fetchone():
@@ -612,9 +609,11 @@ def create_app(database=DATABASE):
         with g.db:
             g.db.execute("BEGIN IMMEDIATE")
             user = require()
-            _, _, prefix, _, uploader, _, _, _ = meeting(user, mid)
+            _, _, prefix, _, uploader, private, _, _ = meeting(user, mid)
             if not (uploader or billing.is_owner(*user)):
                 abort(403)
+            if private:
+                speech.cancel(g.db, user[1], user[0])
             discard(prefix)
             g.db.execute("INSERT INTO deleted_meetings VALUES(?,?)", (user[1], mid))
             g.db.execute("DELETE FROM meetings WHERE workspace=? AND id=?", (user[1], mid))
@@ -631,11 +630,15 @@ def create_app(database=DATABASE):
                 abort(409)
             # Freeze the confirmed scope and revoke sessions and devices before contacting Stripe.
             g.db.execute("INSERT INTO deletions VALUES(?,?)", (email, json.dumps(owned)))
+            for workspace, in g.db.execute("SELECT workspace FROM members WHERE email=?", (email,)):
+                speech.cancel(g.db, workspace, None if workspace in owned else email)
             g.db.execute("DELETE FROM members WHERE email=?", (email,))
             for workspace in owned:
                 g.db.execute("DELETE FROM members WHERE workspace=?", (workspace,))
                 g.db.execute("DELETE FROM invitations WHERE workspace=?", (workspace,))
         g.web_user = None
+        if purge_speech:
+            purge_speech()
         finish_deletions()  # Accepted already: a failure here is not the person's to repeat.
         cleanup()
         return logout()
@@ -656,8 +659,6 @@ def create_app(database=DATABASE):
             g.db.execute("DELETE FROM events WHERE account=?", (digest(email),))
             g.db.execute("DELETE FROM devices WHERE email=?", (email,))
             g.db.execute("DELETE FROM users WHERE email=?", (email,))
-        if purge_speech:
-            purge_speech()
 
     @app.post("/logout")
     def logout():
@@ -667,7 +668,29 @@ def create_app(database=DATABASE):
         response.delete_cookie("cloud")
         return response
 
+    def maintenance():
+        with app.app_context(), closing(connection()) as g.db:
+            if stripe_api:
+                stripe_api()
+            finish_deletions()
+            cleanup()
+            if stripe_api:
+                billing.reconcile()
+        if speech_cleanup:
+            speech_cleanup()
+
+    # Gunicorn runs one worker with threaded requests. One clock owns all durable retries.
+    threading.Thread(target=maintain, args=(app, maintenance), name="maintenance", daemon=True).start()
     return app
+
+
+def maintain(app, maintenance):
+    while True:
+        try:
+            maintenance()
+        except Exception as error:
+            app.logger.warning("Maintenance will retry (%s)", type(error).__name__)
+        time.sleep(60)
 
 
 def main(database=DATABASE):

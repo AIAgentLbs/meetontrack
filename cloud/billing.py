@@ -2,11 +2,12 @@
 import hashlib
 import os
 import time
+from contextlib import nullcontext
 
 import stripe
 from flask import abort, current_app, g, render_template, request
 
-from plans import billing_enabled, entitlement, subscription_active
+from plans import GRACE, billing_enabled, entitlement, subscription_active
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS trial_emails(hash TEXT PRIMARY KEY);
@@ -57,6 +58,35 @@ def subscriptions(customer):
     return [s for s in result.auto_paging_iter() if s.status not in ("canceled", "incomplete_expired")]
 
 
+def reconcile(workspace=None):
+    now = int(time.time())
+    query = """SELECT customer, checked, status, trial_start, until, retry, cancel FROM billing
+               WHERE customer IS NOT NULL AND EXISTS
+               (SELECT 1 FROM members WHERE members.workspace=billing.workspace)"""
+    rows = (g.db.execute(query + " AND workspace=?", (workspace,)) if workspace else g.db.execute(query))
+    for customer, checked, status, trial, until, retry, cancel in rows.fetchall():
+        due = trial + 14 * 86400 if trial else until
+        if status == "past_due" and retry:
+            due = min(due, retry)
+        active = status in ("active", "trialing")
+        interval = 86400 if active and due and now < due else 3600
+        boundary = due and checked < due <= now
+        if due and not cancel and (active or status == "past_due") and now >= due:
+            # A check during grace cannot authorize withdrawal at the deadline.
+            if now < due + GRACE:
+                interval = 300
+            elif checked < due + GRACE:
+                boundary = True
+        if not boundary and now - checked < interval:
+            continue
+        # Seat and upload checks can already be inside a write transaction.
+        with nullcontext() if g.db.in_transaction else g.db:
+            try:
+                refresh(customer, checked=checked)
+            except stripe.StripeError:
+                current_app.logger.warning("Stripe renewal check failed for customer %s", customer)
+
+
 def refresh(customer, *, checked=None, reversed_payment=None, lost=False):
     # Concurrent requests for an expired period share the first Stripe read, even if it fails.
     now = int(time.time())
@@ -76,8 +106,18 @@ def refresh(customer, *, checked=None, reversed_payment=None, lost=False):
             sub = details and next((s for s in live if s.id == details.subscription), None)
             if not sub:
                 continue
-            if lost or (sub.latest_invoice and sub.latest_invoice.id == invoice.id
-                        and payment.amount_paid == invoice.amount_paid and invoice.status == "paid"):
+            item, = sub.items.data
+            lines = getattr(invoice, "lines", None)
+            if lines:
+                # Stripe's invoice header is the billing window. Lines carry the service period.
+                current = any(line.amount > 0 and line.period.end == item.current_period_end
+                              and line.period.start == item.current_period_start for line in lines.data)
+            elif getattr(invoice, "period_end", None):
+                current = (invoice.period_end == item.current_period_end and
+                           invoice.period_start == getattr(item, "current_period_start", sub.start_date))
+            else:
+                current = sub.latest_invoice and sub.latest_invoice.id == invoice.id
+            if lost or (current and invoice.status == "paid" and payment.amount_paid == invoice.amount_paid > 0):
                 g.stripe.subscriptions.cancel(sub.id)
                 live.remove(sub)
                 # The reversal can arrive before the first subscription webhook.
@@ -227,7 +267,8 @@ def register(app, url, require):
             else:
                 customer = api.customers.create({"email": email},
                     options={"idempotency_key": "workspace-" + workspace}).id
-                g.db.execute("UPDATE billing SET customer=? WHERE workspace=?", (customer, workspace))
+                g.db.execute("UPDATE billing SET customer=?, checked=? WHERE workspace=?",
+                             (customer, int(time.time()), workspace))
             session = api.checkout.sessions.create({
                 "customer": customer, "mode": "subscription",
                 # The proof of consent stays with the subscription in Stripe, also after account deletion.
@@ -272,3 +313,5 @@ def register(app, url, require):
                 g.db.execute("BEGIN IMMEDIATE")
                 refresh(customer, reversed_payment=reversed_payment, lost=lost)
         return "", 204
+
+    return stripe_api

@@ -2,9 +2,7 @@
 import calendar
 import os
 import time
-from contextlib import nullcontext
 
-import stripe
 from flask import current_app
 
 GRACE = 86400
@@ -41,22 +39,12 @@ def entitlement(db, workspace):
     seats = until = seconds = None
     cancel = False
     if billing_enabled():
-        query = """SELECT trial_start, plan, status, seats, started, until, cancel, retry,
-                          customer, subscription, checked FROM billing WHERE workspace=?"""
-        trial, name, status, seats, start, until, cancel, retry, customer, sub, checked = db.execute(
-            query, (workspace,)).fetchone()
-        due = min(until, retry) if retry and until else until
-        if sub and customer and due and now >= due and (checked < due or checked <= now - 300):
-            from billing import refresh
+        from billing import reconcile
 
-            # Seat and upload checks can already be inside a write transaction.
-            with nullcontext() if db.in_transaction else db:
-                try:
-                    refresh(customer, checked=checked)
-                except stripe.StripeError:
-                    current_app.logger.warning("Stripe renewal check failed for subscription %s", sub)
-                trial, name, status, seats, start, until, cancel, retry, *_ = db.execute(
-                    query, (workspace,)).fetchone()
+        reconcile(workspace)
+        trial, name, status, seats, start, until, cancel, retry = db.execute("""
+            SELECT trial_start, plan, status, seats, started, until, cancel, retry
+            FROM billing WHERE workspace=?""", (workspace,)).fetchone()
         if trial is not None:
             since, until, seconds = trial, trial + 14 * 86400, 3 * 3600
             active = now < until

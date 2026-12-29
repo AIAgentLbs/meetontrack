@@ -35,7 +35,10 @@ class CloudTest(unittest.TestCase):
             os.environ.pop("S3_ENDPOINT", None)
             os.environ.pop("CLOUD_ENCRYPTION_KEY", None)
             os.environ.update(settings)
-            app = create_app(self.path)
+            with patch("service.threading.Thread") as thread:
+                app = create_app(self.path)
+                self.maintenance = thread.call_args.kwargs["args"][1]
+                self.maintenance()
         app.testing = True
         return app
 

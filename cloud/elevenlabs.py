@@ -465,9 +465,15 @@ class ElevenLabs:
     def purge_deleted(self):
         with self.lock, self.connect() as db, db:
             rows = db.execute("""SELECT remote FROM speech_remote r LEFT JOIN speech_jobs j USING(id)
-                                 WHERE engine='elevenlabs' AND j.id IS NULL""").fetchall()
+                                 WHERE engine='elevenlabs' AND (j.id IS NULL OR r.collected)""").fetchall()
             for job, in rows:
                 self.discard(db, job)
+            for handle, in db.execute("SELECT id FROM speech_uploads WHERE created=0").fetchall():
+                try:
+                    (self.folder / handle).unlink(missing_ok=True)
+                except OSError:
+                    continue
+                db.execute("DELETE FROM speech_uploads WHERE id=?", (handle,))
 
     def delete(self, job):
         with self.lock, self.connect() as db, db:

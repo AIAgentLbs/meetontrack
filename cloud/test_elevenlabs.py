@@ -15,6 +15,7 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 import elevenlabs
+import stripe
 from elevenlabs import ElevenLabs, utterances
 from service import SCHEMA, create_app, digest
 
@@ -366,6 +367,49 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual([x[0] for x in self.requests], ["POST", "DELETE", "DELETE"])
         self.cleanup()
         self.assertEqual(len(self.requests), 3)
+
+    def test_delete_while_billing_is_down_stops_speech(self):
+        with patch("billing.stripe.StripeClient") as stripe_client:
+            self.restart(STRIPE_SECRET_KEY="test")
+        with self.db:
+            self.db.execute("UPDATE billing SET customer='cus', checked=? WHERE workspace='one'", (int(time.time()),))
+        self.submit()
+        self.run_queue(1)
+        self.call("upload", data=b"stereo")
+        with self.db:
+            self.db.execute("UPDATE sessions SET kind='web' WHERE workspace='one'")
+        self.client.set_cookie("cloud", "one")
+        api = stripe_client.return_value.v1
+        api.checkout.sessions.list.side_effect = stripe.APIConnectionError("offline")
+        with self.assertLogs("service"):
+            self.assertEqual(self.client.post("/delete-account", data=dict(owned="one")).status_code, 302)
+        self.assertTrue(self.db.execute("SELECT * FROM deletions").fetchall())
+        self.run_queue()
+        self.assertEqual(self.requests, [])
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_private_deletion_and_departing_uploader_cancel_only_their_jobs(self):
+        self.channels = (0,)
+        with self.db:
+            self.db.execute("UPDATE members SET role='member' WHERE email='one'")
+            self.db.execute("INSERT INTO members VALUES('two','one','owner')")
+            self.db.execute("UPDATE sessions SET workspace='one' WHERE email='two'")
+            self.db.execute("""INSERT INTO sessions(hash,email,workspace,kind,expires)
+                               VALUES(?,'one','one','web',?)""", (digest("web"), int(time.time()) + 600))
+        self.client.set_cookie("cloud", "web")
+        other = self.submit("two")
+        self.run_queue(1)
+        for action in ("/meetings/recording/delete", "/delete-account"):
+            with self.db:
+                self.db.execute("""INSERT INTO meetings(workspace,id,title,files,size,prefix,uploader,private)
+                                   VALUES('one','recording','Recording','[]',1,'one/input/','one',1)""")
+            job = self.submit()
+            self.assertEqual(self.client.post(action).status_code, 302)
+            self.run_queue()
+            self.assertEqual(self.call(job, "two").status_code, 404)
+            self.assertEqual([m for m, _, _ in self.requests], ["POST"])
+        self.assertEqual(self.call(other, "two").json["status"], "completed")
+        self.assertEqual(self.db.execute("SELECT sum(seconds) FROM speech_jobs").fetchone(), (62,))
 
     def test_account_deletion_drops_local_text_before_provider_cleanup(self):
         self.channels = (0,)

@@ -115,7 +115,7 @@ class SpeechTest(unittest.TestCase):
     def test_refuse_before_streaming(self):
         reply = self.client.post("/stt/v2/upload")
         self.assertEqual((reply.status_code, reply.json), (401, {"error": "unauthorized"}))
-        with patch.dict(os.environ, {**self.env, "SPEECH_MODEL": ""}):
+        with patch.dict(os.environ, {**self.env, "SPEECH_MODEL": ""}), patch("speech.threading.Thread"):
             client = create_app(self.path).test_client()
             reply = client.post("/stt/v2/upload", headers={"Authorization": "Bearer one"})
             self.assertEqual((reply.status_code, reply.json), (503, {"error": "not_configured"}))
@@ -211,6 +211,18 @@ class SpeechTest(unittest.TestCase):
         self.assertEqual(list(directory.iterdir()), [])
         self.assertEqual(self.call("transcript", json={"audio_url": handle}).status_code, 400)
         self.assertEqual(self.calls, [])
+
+    def test_upload_slower_than_the_expiry_is_kept(self):
+        def slow(source, target, size):
+            target.write(source.read())
+            target.flush()
+            later = time.time() + 1000
+            os.utime(target.name, (later, later))  # still being written
+            with patch("speech.time.time", return_value=later):
+                self.cleanup()
+
+        with patch("speech.shutil.copyfileobj", slow):
+            self.assertEqual(self.upload().status_code, 200)
 
     def test_provider_errors_and_delete_retry(self):
         self.status = 500

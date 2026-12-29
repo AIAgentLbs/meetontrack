@@ -6,6 +6,7 @@ from flask import abort, g, redirect, render_template, request, url_for
 
 import billing
 import device
+import speech
 from plans import billing_enabled, entitlement
 
 SCHEMA = """
@@ -153,5 +154,6 @@ def register(app, url, dev, session, require, sign_in, cleanup):
                 abort(409, description="The last owner cannot leave.")
             if not g.db.execute("DELETE FROM members WHERE workspace=? AND email=?", (workspace, target)).rowcount:
                 abort(404)
+            speech.cancel(g.db, workspace, target)
         cleanup()
         return redirect("/" if target == email else "/members")
