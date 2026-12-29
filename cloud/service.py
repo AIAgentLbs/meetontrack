@@ -272,7 +272,7 @@ def create_app(database=DATABASE):
             row = g.db.execute("DELETE FROM links WHERE hash=? AND expires>? RETURNING email",
                                (digest(request.form["token"]), time.time())).fetchone()
             if not row:
-                abort(401)
+                abort(401, "This link has expired or was already used. Sign in again.")
             email, = row
             membership = g.db.execute("SELECT workspace FROM members WHERE email=? ORDER BY rowid LIMIT 1",
                                       (email,)).fetchone()
@@ -499,6 +499,8 @@ def create_app(database=DATABASE):
     @app.errorhandler(HTTPException)
     def api_error(error):
         if not request.path.startswith("/api/"):
+            if error.code == 401 and request.method == "GET":
+                return redirect("/", 303)
             return error if error.response else (render_template("error.html", error=error), error.code)
         codes = {400: "invalid_request", 401: "unauthorized", 403: "forbidden",
                  409: "upload_busy", 411: "length_required", 413: "storage_full", 429: "rate_limited"}

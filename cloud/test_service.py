@@ -62,6 +62,8 @@ class CloudTest(unittest.TestCase):
         reply = self.app.test_client().post("/login", data=dict(email="a@example.invalid"))
         self.assertEqual(reply.status_code, 429)
         self.assertIn(b"Wait a minute", reply.data)
+        reply = self.app.test_client().get("/computers")
+        self.assertEqual((reply.status_code, reply.location), (303, "/"))
 
     def count(self):
         return self.s3.list_objects_v2(Bucket="meetings")["KeyCount"]
