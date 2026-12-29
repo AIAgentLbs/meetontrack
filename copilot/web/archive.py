@@ -40,6 +40,7 @@ from meeting_titles import default_app
 from live_translation import echoes
 from after_state import AfterState
 from calendar_meetings import CalendarUnavailable, _guests
+from interface_preferences import interface_preferences
 from respell import original_segments, respell_segments
 from zoom_participants import (ZOOM_OCR_SPEAKERS, label_frames, shared_frame, tile_names,
                                zoom_label_counts, zoom_segments)
@@ -350,6 +351,13 @@ class MeetingArchive:
         self._final_wait_since = self.delivery_monitor.first_seen("final_wait_since")
         private_dir(self.archive_root, recover=True)
         private_dir(self.reports_root, recover=True)
+
+    @property
+    def glossary(self) -> list[dict]:
+        values = getattr(self._index_state, "values", {})
+        if "$glossary" not in values:
+            values["$glossary"] = interface_preferences(self.config_root / "config.json").get("glossary", [])
+        return values["$glossary"]
 
     @property
     def journal(self) -> list[dict]:
@@ -1298,7 +1306,7 @@ class MeetingArchive:
         annotated = self.annotate_speakers({**result, "segments": segments}, canonical=snapshot)
         annotated["fact_checks"] = with_speakers(annotated["fact_checks"], annotated["segments"])  # corrections reach rows
         # Names spelled as the meeting knows them (MEETONTRACK-218); each line keeps original_text.
-        annotated["transcript"] = respell_segments(annotated, annotated.pop("segments"))
+        annotated["transcript"] = respell_segments(annotated, annotated.pop("segments"), self.glossary)
         return self._library_detail(annotated)
 
     def _final_wait_from(self) -> datetime:
