@@ -25,7 +25,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
-from speaker_edits import SpeakerEdits, carry_corrections, segment_id, _seconds
+from speaker_edits import SpeakerEdits, base_speaker, carry_corrections, segment_id, _seconds
 from fact_check import with_speakers
 from memo_check import NOT_CHECKED, current as memo_current
 from delivery_health import DeliveryHealth, drive_links_ready
@@ -40,7 +40,8 @@ from meeting_titles import default_app
 from live_translation import echoes
 from after_state import AfterState
 from respell import meeting_names, original_segments, respell_segments
-from zoom_participants import ZOOM_OCR_SPEAKERS, label_frames, shared_frame, tile_names, zoom_label_counts, zoom_segments
+from zoom_participants import (TILE_SPEAKERS, ZOOM_OCR_SPEAKERS, label_frames, shared_frame, tile_names,
+                               zoom_label_counts, zoom_segments)
 
 try:
     from PIL import Image, ImageChops, ImageFilter, ImageStat
@@ -348,12 +349,17 @@ class MeetingArchive:
         if snapshot.get("capture_warnings") and not snapshot.get("report"):
             snapshot = {**snapshot, "segments": guard_lost_audio(snapshot["segments"], snapshot["capture_warnings"])}
         if snapshot.get("frames"):
-            owners = self.owner_names()
+            owners = self.meeting_owners(snapshot)
             aliases = self._tile_names(snapshot, snapshot["segments"], owners)
             snapshot = {**snapshot, "segments": zoom_segments(snapshot["segments"], snapshot["frames"], owners, aliases)}
         annotated = self.speaker_edits.annotate(snapshot, not_by_id=not_by_id)
         if snapshot.get("frames"):
             label_frames(annotated["frames"], aliases)
+            # Keep presentation-only corrections out of the report's source signature.
+            for frame, source in zip(annotated["frames"], snapshot["frames"]):
+                for key in ("speaker", "participant_labels"):
+                    if frame.get(key) != source.get(key):
+                        frame.setdefault("original_labels", {})[key] = source.get(key)
         return annotated
 
     @property
@@ -1035,6 +1041,7 @@ class MeetingArchive:
                 interval = snapshot.get("logical_interval") or {}
                 header.update(explicit_boundary=True, interval_start=interval.get("start"), interval_end=interval.get("end"))
             header["final_transcript"] = str(snapshot.get("final_transcript") or "")
+            header["self_name"] = (snapshot.get("speaker_names") or {}).get("self")
             header["has_words"] = _has_words(snapshot)
             header["trash_state"] = snapshot.get("trash_state")
             header["attendee_version"] = self._attendee_version(snapshot)
@@ -1156,6 +1163,7 @@ class MeetingArchive:
             "recording_dir": (recording or {}).get("dir") or capture_directory,
             "audio_file": self._audio_file(recording),
             "transcript": segments,
+            "speaker_names": snapshot.get("speaker_names", {}),
             "capture_warnings": list(snapshot.get("capture_warnings") or []),
             "journal": collapse_links(sorted(journal, key=lambda i: str(i.get("created_at") or ""))),
             "frames": sorted(frames, key=lambda i: str(i.get("captured_at") or "")),
@@ -1572,7 +1580,8 @@ class MeetingArchive:
         host = hosts.pop()
         speakers = _json(Path(str(detail.get("recording_dir") or "")) / "speakers.json", {})
         me = str(((speakers.get("speakers") or {}).get("me") or {}).get("name") or "") if isinstance(speakers, dict) else ""
-        mine = {me, *(str(item.get("speaker") or "") for item in detail.get("transcript", [])
+        mine = {me, (detail.get("speaker_names") or {}).get("self"),
+                *(str(item.get("speaker") or "") for item in detail.get("transcript", [])
                       if item.get("source") == "microphone")}
         if any(name and name.split()[0].casefold() == host.split()[0].casefold() for name in mine):
             return
@@ -1734,6 +1743,7 @@ class MeetingArchive:
                 lost_focus = sharpness < peak / 2
                 if preview is None or (text != prior and not (lost_focus and not text)):
                     continue
+                # The last view of a drawing stays. A local threshold would repeat a slide for every camera tile.
                 if max(ImageStat.Stat(ImageChops.difference(preview, picture)).mean) > 3:
                     continue
                 # Prefer the last view unless it lost focus. Compare against the sharpest, not a gradual blur.
@@ -2031,6 +2041,7 @@ class MeetingArchive:
             **({"pdf_error": pdf_error} if pdf_error else {}),
             "included_frames": len(frames),
             "included_frame_ids": [frame.get("id") for frame in frames],
+            "included_frame_indexes": [detail["frames"].index(frame) for frame in frames],
             "drive_status": "pending",
             # Keep sent markers durable even if the process exits during
             # a slow Drive refresh; a restart must not resend the memo.
@@ -2509,9 +2520,37 @@ class MeetingArchive:
             material["after"] = detail["after_edits"]
         if detail.get("remote_attendees"):  # the roster shows invitees (MEETONTRACK-197); absent keeps old signatures
             material["remote_attendees"] = detail["remote_attendees"]
-        return hashlib.sha256(
-            json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")
-        ).hexdigest()
+
+        def digest():
+            return hashlib.sha256(json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+        saved = (detail.get("report") or {}).get("source_signature")
+        frames = detail.get("frames", [])
+        if not any(frame.get("original_labels") for frame in frames):
+            return digest()
+        if saved and digest() == saved:
+            return saved  # A report already signed with display labels.
+        original = {}
+        for frame, shown in zip(material["frames"], frames):
+            frame.update(shown.get("original_labels", {}))
+            for name, raw in zip(shown.get("participant_labels") or [], frame.get("participant_labels") or []):
+                if name != raw:
+                    original[name] = raw
+            if shown.get("speaker") and shown["speaker"] != frame.get("speaker"):
+                original[shown["speaker"]] = frame.get("speaker")
+        signature = digest()
+        if saved and signature != saved and original:
+            # Legacy reports also used the uncorrected spelling for the speaker and its name-based ID.
+            for i, line in enumerate(material["segments"]):
+                if line.get("speaker_confidence") in TILE_SPEAKERS and (raw := original.get(line.get("speaker"))):
+                    old = {**line, "speaker": raw, "speaker_label": raw}
+                    old["speaker_id"] = base_speaker(old)[0]
+                    material["segments"][i] = old
+            if settled:
+                material["fact_checks"] = with_speakers(settled, material["segments"])
+            if digest() == saved:
+                return saved
+        return signature
 
     def _markers(self) -> list[Path]:
         return (self.recording_locations.markers() if self.recording_locations
@@ -3402,7 +3441,7 @@ class MeetingArchive:
         # Repeated remote Zoom chips also identify guests who never spoke (MEETONTRACK-197).
         zoom = [frame for frame in detail.get("frames") or [] if frame.get("participant_platform") == "zoom"]
         if zoom:
-            owners = self.owner_names()
+            owners = self.meeting_owners(detail)
             aliases = self._tile_names(detail, detail.get("transcript", []), owners)
             heard += [name for name, count in zoom_label_counts(zoom, owners, aliases).items()
                       if count >= 2 and self._known_speaker(name) and name not in heard]
@@ -3492,7 +3531,6 @@ class MeetingArchive:
         """MEETONTRACK-247: an unnamed voice can dominate a talk without identifying a person."""
         speech = Counter()
         names = {}
-        voices = {}
         for item in segments:
             size = len(str(item.get("text") or "").strip())
             if not size:
@@ -3500,24 +3538,22 @@ class MeetingArchive:
             name = str(item.get("speaker") or "").strip()
             voice = item.get("voice_id")
             manual = item.get("speaker_identity") == "manual"
+            key = f"voice:{voice}" if voice and item.get("speaker_identity") != "unverified" else ""
             if item.get("source") == "microphone" and not manual:
                 key = "self"
                 names[key] = name if cls._known_speaker(name) else "Я"
             elif (cls._known_speaker(name) and item.get("speaker_identity") != "unverified"
                   and (manual or not item.get("shared_voice"))
                   and item.get("speaker_confidence") not in {"calendar-one-on-one", "zoom-room-host", "spoken-mixed-block"}):
-                key = "name:" + name.casefold()
-                names[key] = name
-                if voice and not manual:
-                    voices.setdefault(voice, set()).add(key)
-            else:
-                key = f"voice:{voice}" if voice and item.get("speaker_identity") != "unverified" else ""
+                if not key or manual:
+                    key = "name:" + name.casefold()
+                if names.setdefault(key, name).casefold() != name.casefold():
+                    names[key] = ""  # Conflicting names on one channel cannot identify a speaker.
             speech[key] += size
         if not speech:
             return "", 0
         leader, size = speech.most_common(1)[0]
-        if not leader or list(speech.values()).count(size) > 1 or any(
-                leader in keys and len(keys) > 1 for keys in voices.values()):
+        if not leader or list(speech.values()).count(size) > 1 or names.get(leader) == "":
             return "", 0
         return names.get(leader, ""), size / sum(speech.values())
 
@@ -3531,9 +3567,17 @@ class MeetingArchive:
     def _front_participants(cls, detail: dict, owners=()) -> tuple[list[dict], str]:
         """Only observed names and explicitly supplied contacts are shown."""
         people: dict[str, dict] = {}
+        if saved := (detail.get("speaker_names") or {}).get("self"):
+            owners = [*owners, saved]
+        frames = detail.get("frames", [])
+        segments = detail.get("transcript", [])
+        aliases = cls._tile_names(detail, segments, owners)
+        spellings = Counter(n.casefold() for n in set(aliases.values()))
 
         def person(name: str) -> dict:
             key = name.strip().casefold()
+            if spellings[key] > 1:
+                key = name.strip()
             return people.setdefault(key, {"name": name.strip(), "speech": 0, "contacts": [], "seen": set(), "about": None})
 
         for item in detail.get("participants", []):
@@ -3559,9 +3603,6 @@ class MeetingArchive:
             if "@" not in name and len(name) <= 80 and cls._known_speaker(name):
                 person(name)["seen"].add("приглашение в календаре")
 
-        frames = detail.get("frames", [])
-        segments = detail.get("transcript", [])
-        aliases = cls._tile_names(detail, segments, owners)
         segments = zoom_segments(segments, frames, owners, aliases)
         for item in segments:
             name = str(item.get("speaker") or "").strip()
@@ -3783,13 +3824,21 @@ class MeetingArchive:
                          if line]
         return followups[:5]
 
-    def _meeting_people(self, detail: dict) -> tuple[list[str], str]:
+    def meeting_owners(self, detail: dict) -> list[str]:
+        saved = (detail.get("speaker_names") or {}).get("self")
+        # Live snapshots do not carry the edits saved in meeting.json.
+        if "speaker_names" not in detail and detail.get("meeting_id"):
+            saved = self._meeting_header(self.archive_root / _safe(detail["meeting_id"]) / "meeting.json").get("self_name")
         directory = detail.get("recording_dir")
         speakers = _json(Path(directory) / "speakers.json", {}) if directory else {}
         me = str(((speakers.get("speakers") or {}).get("me") or {}).get("name") or "") if isinstance(speakers, dict) else ""
-        owners = [detail.get("speaker_names", {}).get("self"), me, *self.owner_names()]
-        owners.extend(s.get("speaker") for s in detail.get("transcript", []) if s.get("source") == "microphone")
-        owners = [name.strip() for name in owners if self._known_speaker(name)]
+        owners = [saved, me, *self.owner_names()]
+        owners.extend(s.get("speaker") for s in detail.get("segments", detail.get("transcript", []))
+                      if s.get("source") == "microphone")
+        return list(dict.fromkeys(name.strip() for name in owners if self._known_speaker(name)))
+
+    def _meeting_people(self, detail: dict) -> tuple[list[str], str]:
+        owners = self.meeting_owners(detail)
         ranked, _ = self._front_participants(detail, owners)
         # Old recordings may have no self label. Only use a Zoom host also seen off the far track.
         source = detail.get("source_title") or detail.get("title") or ""

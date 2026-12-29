@@ -71,6 +71,17 @@ class RecorderNoteTests(unittest.TestCase):
         self.detail["after_edits"] = {"summary": "Reviewed."}
         self.assertEqual(self.archive.report_summary(self.detail), ["Reviewed."])
 
+    def test_named_and_unnamed_lines_of_one_voice_count_towards_the_same_talk(self):
+        voice = {"source": "system", "voice_id": "remote-1", "text": "a" * 4000}
+        lines = [dict(voice, speaker="Lina Mossvale"), voice,
+                 dict(voice, voice_id="remote-2", speaker="Tavi Quill", text="b" * 2000)]
+        self.detail.update(transcript=lines, journal=[{"category": "FACT", "text": text}
+                           for text in ("Main thesis", "Methods", "Thanks", "Bye")])
+        self.assertEqual(self.archive.speech_leader(lines), ("Lina Mossvale", .8))
+        self.assertEqual(self.archive.report_summary(self.detail)[:2], ["Main thesis", "Methods"])
+        lines[-1]["speaker"] = "Lina Mossvale"
+        self.assertEqual(self.archive.speech_leader(lines)[1], .8)
+
     def test_contiguous_recordings_keep_earlier_points_invitees_and_audio_warnings(self):
         later = self.recording / "later"
         later.mkdir()

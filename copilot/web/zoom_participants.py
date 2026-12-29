@@ -31,7 +31,7 @@ TILE_SPEAKERS = ZOOM_OCR_SPEAKERS | {"visual-voice-map", "zoom-one-on-one", "mee
 _ROLE = re.compile(r"\s*\((?:guest|host|co-host|me|гость|организатор|соорганизатор|я)\)$", re.I)
 
 
-def zoom_name(text: str) -> str:
+def zoom_name(text: str, *, zoom=True) -> str:
     """MEETONTRACK-296: the participants panel leaks buttons and cropped text into account chips."""
     text = _ROLE.sub("", " ".join(text.strip(" /%🔇🎙•-–—").split())).strip()
     if not re.search(r"\s[^\W\d_]\.$", text):  # Keep a surname initial.
@@ -40,9 +40,19 @@ def zoom_name(text: str) -> str:
         return ""
     prefix, _, rest = text.partition(" ")
     rest = rest.lstrip()
-    if len(prefix) <= 4 and prefix.isalpha() and prefix.islower() and rest[:1].isupper():
+    if zoom and prefix in {"il", "ail", "al", "all"} and rest[:1].isupper():
         text = rest
     return "" if text.casefold() in ZOOM_CONTROL_LABELS or text.casefold() in ZOOM_OVERLAYS else text
+
+
+def _clean_labels(labels, rows, zoom):
+    """Keep the original spellings if cleanup would collapse two distinct tiles."""
+    cleaned = {n: zoom_name(n, zoom=n in zoom) for n in labels}
+    keep = set()
+    for row in rows:
+        counts = Counter(cleaned[n] for n in row)
+        keep.update(n for n in row if cleaned[n] and counts[cleaned[n]] > 1)
+    return {n: n if n in keep else clean for n, clean in cleaned.items()}
 
 
 def _label_fragment_of(short: str, full: str) -> bool:
@@ -105,9 +115,12 @@ def _end_variant(a: str, b: str) -> bool:
 
 @lru_cache(maxsize=512)
 def snapped_labels(labels: frozenset[str], rows: tuple[frozenset[str], ...],
-                   trusted: frozenset[str] = frozenset()) -> tuple[tuple[str, str], ...]:
+                   trusted: frozenset[str] = frozenset(), voices=frozenset()) -> tuple[tuple[str, str], ...]:
     """MEETONTRACK-290: reuse only immutable OCR inputs and answers, never a frame or transcript."""
     counts = Counter(name for row in rows for name in row)
+    heard = {}
+    for name, voice in voices:
+        heard.setdefault(name, set()).add(voice)
     result = {}
     # MEETONTRACK-208: vote once per frame. Never chain near matches or join co-visible tiles.
     for label in sorted(labels, key=lambda n: (-counts[n], len(n), n)):
@@ -127,15 +140,20 @@ def snapped_labels(labels: frozenset[str], rows: tuple[frozenset[str], ...],
                 target = snap_zoom_label(label, rows) or label
         if target != label:
             together = set().union(*(row for row in rows if label in row))
-            if result.get(target, target) != target or any(result.get(n, n) == target for n in together):
+            if (result.get(target, target) != target or any(result.get(n, n) == target for n in together)
+                    or (label in heard and target in heard and len(heard[label] | heard[target]) > 1)):
                 target = label
+            elif label in heard:
+                heard[target] = heard[label]
         result[label] = target
     return tuple(result.items())
 
 
 def shared_frame(frame: dict) -> bool:
     """Old archives have the share banner in the OCR but no structured verdict."""
-    return bool(frame.get("shared_screen") or SHARING.search(str(frame.get("visual_text") or ""))
+    if isinstance(frame.get("shared_screen"), bool):
+        return frame["shared_screen"]
+    return bool(frame.get("kind") == "shared" or SHARING.search(str(frame.get("visual_text") or ""))
                 or SHARING.search(str(frame.get("window_title") or ""))
                 or re.search(r"\bshared (?:slides?|window|desktop|presentation)\b|демонстрация экрана",
                              str(frame.get("relevance") or ""), re.I))
@@ -144,12 +162,15 @@ def shared_frame(frame: dict) -> bool:
 def tile_names(frames, trusted=(), segments=()):
     """Map original OCR strings to observed spellings, including old transcript attributions."""
     spoken = [s["speaker"] for s in segments if s.get("speaker") and s.get("speaker_confidence") in TILE_SPEAKERS]
-    rows, raw, blocked = [], set(), set()
+    rows, raw, blocked, zoom = [], set(), set(), set()
     for frame in frames:
         names = {n for n in frame.get("participant_labels") or [] if isinstance(n, str)}
-        if frame.get("speaker"):
-            names.add(frame["speaker"])
+        speaker = frame.get("speaker")
+        if speaker:
+            names.add(speaker)
         raw.update(names)
+        if frame.get("participant_platform") == "zoom" or frame.get("speaker_confidence") in ZOOM_OCR_SPEAKERS:
+            zoom.update(names)
         if shared_frame(frame):
             # Meet and Teams mark the speaking tile themselves, a slide cannot fake it.
             marked = str(frame.get("speaker_confidence") or "").startswith(("meet-", "teams-"))
@@ -157,20 +178,34 @@ def tile_names(frames, trusted=(), segments=()):
             if spoken and "participant_labels" not in frame:
                 blocked.update(str(frame.get("visual_text") or "").splitlines())
             continue
-        title = zoom_name(str(frame.get("window_title") or "")).casefold()
-        titles = {n for n in names if title and zoom_name(n).casefold() == title}
-        blocked.update(titles)
-        names -= titles
-        rows.append(frozenset(filter(None, map(zoom_name, names))))
+        # A legacy speaker copied from the title has no tile evidence of its own.
+        if (speaker and not frame.get("speaker_confidence")
+                and zoom_name(speaker).casefold() == zoom_name(str(frame.get("window_title") or "")).casefold()):
+            blocked.add(speaker)
+            names.remove(speaker)
+        rows.append(names)
     trusted = [*trusted, *(s.get("speaker") for s in segments if s.get("speaker_identity") == "manual")]
     known = frozenset(n.strip() for n in trusted if isinstance(n, str) and n.strip() and "@" not in n)
-    blocked = set(map(zoom_name, blocked)) - set().union(*rows) - known
     raw.update(spoken)
+    voices = {(s.get("speaker"), s["voice_id"]) for s in segments if s.get("source") == "system"
+              and s.get("voice_id") and s.get("speaker_identity") != "unverified"}
+    voiced = {n for n, _ in voices if n}
+    multiple = len({v for _, v in voices}) > 1
+    # Before the live voice vote, keep highlighted candidates apart.
+    unmapped = set()
+    if multiple and any(not n for n, _ in voices):
+        unmapped = {f["speaker"] for f in frames if f.get("speaker") and not shared_frame(f)}
+    cleaned = _clean_labels(raw | voiced | blocked, rows + [voiced, unmapped] if multiple else rows, zoom)
+    rows = [frozenset(cleaned[n] for n in row if cleaned[n]) for row in rows]
+    blocked = {cleaned[n] for n in blocked} - set().union(*rows) - known
     if not any(rows):
-        rows = [frozenset([name]) for text in spoken if (name := zoom_name(text)) and name not in blocked]
-    cleaned = {n: zoom_name(n) for n in raw}
-    aliases = dict(snapped_labels(frozenset(cleaned.values()) - blocked - {""}, tuple(rows), known))
-    return {**{n: n for n in aliases.values()}, **{n: aliases.get(clean, "") for n, clean in cleaned.items()}}
+        rows = [frozenset([name]) for text in spoken if (name := cleaned[text]) and name not in blocked]
+    aliases = dict(snapped_labels(frozenset(cleaned[n] for n in raw) - blocked - {""}, tuple(rows), known,
+                                  frozenset((cleaned[n], voice) for n, voice in voices if n)))
+    for n in unmapped:
+        if cleaned[n] in aliases:
+            aliases[cleaned[n]] = cleaned[n]
+    return {**{n: n for n in aliases.values()}, **{n: aliases.get(cleaned[n], "") for n in raw}}
 
 
 def label_frames(frames, aliases):
@@ -216,6 +251,7 @@ def zoom_tiles(observations: list[dict]) -> tuple[list[str], str]:
         # A slide can contain aligned rows of names. Abstain while sharing is visible.
         if SHARING.search(text):
             return [], ""
+        raw = text
         text = zoom_name(text)
         if not 2 <= len(text) <= 42:
             continue
@@ -229,7 +265,7 @@ def zoom_tiles(observations: list[dict]) -> tuple[list[str], str]:
         except (KeyError, TypeError, ValueError):
             continue
         if 0 <= x <= 1 - width and CHIP_BOTTOM <= y <= CHIP_TOP and 0 < width <= MAX_WIDTH and 0 <= height <= MAX_HEIGHT:
-            chips.append((x, y, text))
+            chips.append((x, y, raw))
     # A single main tile has its chip at bottom left. Gallery chips share a baseline.
     labels = []
     main = []
@@ -239,7 +275,9 @@ def zoom_tiles(observations: list[dict]) -> tuple[list[str], str]:
         elif x <= SPEAKER_LEFT and y <= SPEAKER_BOTTOM:
             labels.append(text)
             main.append(text)
-    return list(dict.fromkeys(labels)), main[0] if len(main) == 1 else ""
+    names = set(labels)
+    cleaned = _clean_labels(names, [names], names)
+    return list(dict.fromkeys(cleaned[n] for n in labels)), cleaned[main[0]] if len(main) == 1 else ""
 
 
 def zoom_label_counts(frames: list[dict], owner_names=(), aliases=None) -> Counter:
@@ -271,6 +309,7 @@ def zoom_segments(segments: list[dict], frames: list[dict], owners=(), aliases=N
     if not aliases and not counts:
         return segments
     account = _single_account(counts)
+    mine = {name.casefold() for name in owners}
     result = list(segments)
     remote = []
     slots: dict[str, set[str]] = {}
@@ -279,7 +318,8 @@ def zoom_segments(segments: list[dict], frames: list[dict], owners=(), aliases=N
             continue
         if segment.get("speaker_confidence") in TILE_SPEAKERS or (
                 not segment.get("speaker_confidence") and segment.get("speaker") in aliases):
-            segment = {**segment, "speaker": aliases.get(segment.get("speaker"), "")}
+            name = aliases.get(segment.get("speaker"), "")
+            segment = {**segment, "speaker": "" if name.casefold() in mine else name}
             result[i] = segment
         if segment.get("source") != "system":
             continue

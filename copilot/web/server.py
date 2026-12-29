@@ -1419,14 +1419,16 @@ def snap_zoom_speakers(frames: list[dict]) -> list[dict]:
         speaker = str(frame.get("speaker") or "").strip()
         if speaker:
             labels.add(speaker)
-            if frame.get("speaker_confidence") in ZOOM_OCR_SPEAKERS:
+            # Structured tiles are resolved with the transcript, once voice IDs are available.
+            if frame.get("participant_labels") is None and frame.get("speaker_confidence") in ZOOM_OCR_SPEAKERS:
                 speakers.setdefault(meeting, set()).add(speaker)
         rows.setdefault(meeting, []).append(frozenset(labels))
     snapped = {meeting: dict(snapped_labels(frozenset(names), tuple(rows[meeting])))
                for meeting, names in speakers.items()}
     for frame in frames:
         speaker = str(frame.get("speaker") or "").strip()
-        if speaker and frame.get("speaker_confidence") in ZOOM_OCR_SPEAKERS and not shared_frame(frame):
+        if (speaker and frame.get("participant_labels") is None
+                and frame.get("speaker_confidence") in ZOOM_OCR_SPEAKERS and not shared_frame(frame)):
             frame["speaker"] = zoom_name(snapped[str(frame.get("meeting_id", ""))][speaker])
     return frames
 
@@ -1708,7 +1710,8 @@ class MeetingFrames:
         if any(SHARING.search(row["text"]) for row in observations):
             name, evidence = ((meet_active_speaker(path, observations), "meet-active-tile") if is_meet
                               else self._speaker_from_frame(path, observations))
-            name = known(name) if evidence in {"visual-active-speaker", "meet-active-tile"} else ""
+            if not is_meet:
+                name = known(name) if evidence == "visual-active-speaker" else ""
             return (name, evidence, [], "meet" if is_meet else "zoom") if name else ("", "", [], "")
         labels = teams_participant_labels(observations)
         if labels:
@@ -1721,8 +1724,10 @@ class MeetingFrames:
             labels, main = zoom_tiles(observations)
             if labels:
                 name, evidence = self._speaker_from_frame(path, observations)
-                if zoom_name(name) in labels:
-                    return zoom_name(name), evidence, labels, "zoom"
+                if name not in labels:
+                    name = zoom_name(name)
+                if name in labels:
+                    return name, evidence, labels, "zoom"
                 if main and not name:
                     return main, "zoom-main-tile", labels, "zoom"
             return "", "", labels, "zoom"
@@ -1921,14 +1926,15 @@ class MeetingFrames:
                 return self._discard(meeting_id, reason, captured_at, image_problem)
             if kind is None:
                 item["unchecked"] = True
+                item["shared_screen"] = shared_frame(item)
             else:
                 item["kind"] = kind
             if shared_frame(item):
                 item["participant_labels"] = []
-                if speaker:
+                if speaker and confidence != "meet-active-tile":
                     item["speaker"] = (shared_screen_speaker(speaker, transcript.get("remote_attendees") or [],
                                                              self._poll_frames(meeting_id))
-                                       if confidence in {"visual-active-speaker", "meet-active-tile"} else "")
+                                       if confidence == "visual-active-speaker" else "")
                     if not item["speaker"]:
                         item["speaker_confidence"] = ""
             item["relevance"] = reason
@@ -1960,7 +1966,7 @@ class MeetingFrames:
         frames = self._poll_frames(transcript.get("meeting_id", ""))
         segments = guard_lost_audio(transcript["segments"], transcript.get("capture_warnings"))
         transcript["segments"] = segments
-        owners = PLANS.calendar.known_owner()["names"] if PLANS.calendar else []
+        owners = ARCHIVE.meeting_owners(transcript) if frames else []
         aliases = tile_names(frames, [*owners, *(transcript.get("remote_attendees") or [])], segments)
         label_frames(frames, aliases)
         meeting_frames = frames
@@ -1974,7 +1980,7 @@ class MeetingFrames:
                     segment["speaker"] = teams_name
                     segment["speaker_confidence"] = "teams-one-on-one"
         # Repeated account chips outrank inferred names, never a correction (MEETONTRACK-262, MEETONTRACK-197).
-        meet_name = meet_one_to_one_name(meeting_frames, owners) if PLANS.calendar else ""
+        meet_name = meet_one_to_one_name(meeting_frames, owners) if owners or PLANS.calendar else ""
         if not meet_name:
             segments = transcript["segments"] = zoom_segments(segments, meeting_frames, owners, aliases)
         elif len(acoustic_slots) <= 1:
@@ -2004,7 +2010,9 @@ class MeetingFrames:
                       if f.get("speaker_confidence") == "zoom-main-tile" and f.get("speaker")
                       and (at := moment(f.get("captured_at")))
                       and not any(twenty_crm.same_person_name(f["speaker"], owner) for owner in owners if owner)]
-        frames = [f for f in frames if f.get("speaker_confidence") != "zoom-main-tile"]
+        mine = {name.casefold() for name in owners}
+        frames = [f for f in frames if f.get("speaker_confidence") != "zoom-main-tile"
+                  and (f.get("speaker") or "").casefold() not in mine]
         spoken_at = []
         starts = sorted(start for start in (moment(segment.get("timestamp") or "") for segment in segments)
                         if start is not None)

@@ -168,12 +168,13 @@ class MarkTests(unittest.TestCase):
         self.assertEqual(len(sent), 1, "nothing runs while recording")
         recording[0] = False
         rebuilds.wake.set()
-        for _ in range(50):
-            if rebuilds.pending() == []:
+        for _ in range(400):  # pending() leaves out the meeting that is running now
+            if all(rebuilds.snapshot(m)["state"] == "done" for m in ("m1", "m2")):
                 break
             worker.join(0.05)
         stop.set()
         rebuilds.wake.set()
+        worker.join(10)
         self.assertEqual(sorted(sent), sorted([("m1", "k1"), ("m1", "k2"), ("m1", "k3"),
                                                ("m2", "k1"), ("m2", "k2"), ("m2", "k3")]), "m1 resumed, not restarted")
         self.assertEqual(rebuilds.pending(), [])

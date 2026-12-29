@@ -129,8 +129,8 @@ def frame_relevance(path, item, transcript, previous, run):
             return "discard", "model-discard"  # Free-form model text may quote a private tab.
         if kind not in ("shared", "participants"):
             return None, "invalid-relevance-result"
-        if decision.get("shared_screen") is True:
-            item["shared_screen"] = True
+        flag = decision.get("shared_screen")
+        item["shared_screen"] = flag if isinstance(flag, bool) else kind == "shared"
         return kind, str(decision.get("reason", ""))[:160]
     except AIChoiceError:
         raise  # no usable AI choice is not a verdict on the screenshot

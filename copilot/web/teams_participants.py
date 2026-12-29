@@ -36,6 +36,8 @@ def teams_participant_labels(observations: list[dict]) -> list[str]:
 def teams_one_to_one_name(frames: list[dict]) -> str:
     """A repeated single main-tile account, with no contradictory remote labels."""
     relevant = [frame for frame in frames if frame.get("participant_platform") == "teams"]
+    if any(len(set(frame.get("participant_labels") or [])) > 1 for frame in relevant):
+        return ""
     counts = Counter(name for frame in relevant for name in frame.get("participant_labels", []))
     if not counts:
         return ""

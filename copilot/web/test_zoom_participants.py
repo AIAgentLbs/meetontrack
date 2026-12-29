@@ -101,6 +101,50 @@ class ZoomParticipantTests(unittest.TestCase):
         people, _ = MeetingArchive._front_participants(detail)
         self.assertEqual([p["name"] for p in people], [GUEST])
 
+    def test_saved_self_and_guest_tile_matching_the_window_title(self):
+        archive = MeetingArchive(*(self.root / name for name in ("recordings", "archive", "reports", "config")))
+        frames = [dict(frame(OWNER, GUEST), id=str(i), window_title=GUEST) for i in range(2)]
+        archive.frames_provider = lambda: frames
+        call = {"meeting_id": "pilot", "speaker_names": {"self": OWNER},
+                "segments": [{"source": "system", "text": "Hi"}]}
+        folder = archive.archive_root / "pilot"
+        folder.mkdir()
+        (folder / "meeting.json").write_text(json.dumps(call))
+        detail = archive.detail("pilot")
+        self.assertEqual(detail["transcript"][0].get("speaker"), GUEST)
+        people, _ = archive._front_participants(detail)
+        self.assertEqual({p["name"]: p["speech"] for p in people}, {OWNER: 0, GUEST: 2})
+        self.frames.items = frames
+        with patch.object(server, "ARCHIVE", archive), patch.object(server.PLANS, "calendar", None):
+            live = self.frames.annotate({"meeting_id": "pilot", "segments": call["segments"]})
+            self.assertEqual(live["segments"][0].get("speaker"), GUEST)
+
+    def test_distinct_voices_veto_spelling_merges(self):
+        near = GUEST + "e"
+        frames = [frame(GUEST), frame(GUEST), frame(near)]
+        lines = [{"source": "system", "voice_id": voice, "speaker": name, "text": text,
+                  "speaker_confidence": "visual-voice-map"}
+                 for voice, name, text in [("remote-1", GUEST, "hello"), ("remote-2", near, "hi")]]
+        people, _ = MeetingArchive._front_participants({"frames": frames, "transcript": lines,
+                                                       "remote_attendees": [GUEST]})
+        self.assertEqual([(p["name"], p["speech"]) for p in people], [(GUEST, 5), (near, 2)])
+        # Live, the highlighted names have not been mapped to voices yet.
+        times = [f"2026-12-19T10:0{i}:00Z" for i in range(3)]
+        tiles = [dict(row, captured_at=at, speaker=row["participant_labels"][0],
+                      speaker_confidence="visual-active-speaker") for row, at in zip(frames, times)]
+        result = self.annotate(tiles, {"timestamp": times[1]}, {"timestamp": times[2], "voice_id": "remote-2"})
+        self.assertEqual([s.get("speaker") for s in result], [GUEST, near])
+
+    def test_co_visible_lowercase_first_names_are_not_noise(self):
+        chips = [GUEST, "il " + GUEST]
+        for platform, names in [("meet", ["tavi Birch", "orin Birch"]), ("meet", [GUEST, GUEST.lower()]),
+                                ("teams", [GUEST, GUEST + "e"]), ("zoom", chips)]:
+            rows = [dict(frame(*names), participant_platform=platform)] * 2
+            self.assertFalse(self.annotate(rows, {})[0].get("speaker"))
+            people, _ = MeetingArchive._front_participants({"frames": rows})
+            self.assertCountEqual([p["name"] for p in people], names)
+        self.assertCountEqual(zoom_tiles(TOOLBAR + [chip(GUEST), chip("il " + GUEST, .5)])[0], chips)
+
     def test_old_shares_cannot_vote_for_an_account_or_a_voice(self):
         for platform in ("zoom", "teams", "meet"):
             share = dict(frame("Launch Outline", "Sample Window"), participant_platform=platform,

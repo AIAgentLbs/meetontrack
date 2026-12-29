@@ -286,6 +286,45 @@ class FrameRelevanceTests(unittest.TestCase):
         self.assertEqual((item["speaker"], item["participant_labels"]), ("", []))
         self.assertIn("Launch Outline", item["visual_text"])
 
+    def test_highlighted_meet_guest_survives_screen_sharing_without_invitees(self):
+        guest = "Lina Mossvale"
+        self.observations = [{"text": name, "x": x, "y": .12, "width": .1}
+                             for x, name in [(.05, "Tavi Quill"), (.5, guest)]]
+        self.ai.run.return_value.text = '{"kind":"shared","shared_screen":true,"reason":"diagram"}'
+        with patch.object(server, "meet_active_speaker", return_value=guest):
+            first = self.capture()
+            self.observations.append({"text": "Guest is presenting", "y": .92})
+            second = self.frames._people_from_frame(self.root / "image", CHROME, self.observations, {})
+        self.assertEqual((first["speaker"], first["speaker_confidence"], first["participant_labels"]),
+                         (guest, "meet-active-tile", []))
+        self.assertEqual(second, (guest, "meet-active-tile", [], "meet"))
+        people, _ = server.MeetingArchive._front_participants({"frames": [first, dict(first, id="second")]})
+        self.assertEqual([p["name"] for p in people], [guest])
+
+    def test_missing_share_flag_never_turns_a_diagram_into_a_speaker(self):
+        self.window = ZOOM
+        self.observations = [{"text": "Mute", "y": .02}, {"text": "Leave", "y": .02},
+                             {"text": "Project Timeline", "x": .04, "y": .10, "width": .1}]
+        self.ai.run.return_value.text = '{"kind":"shared","reason":"diagram"}'
+        item = self.capture()
+        self.assertIs(item.get("shared_screen"), True)
+        self.assertEqual((item["speaker"], item["participant_labels"]), ("", []))
+        legacy = {"kind": "shared", "participant_platform": "zoom", "participant_labels": ["Project Timeline"]}
+        self.assertFalse(server.zoom_segments([{"source": "system", "text": "Hi"}], [legacy] * 2)[0].get("speaker"))
+
+    def test_explicit_false_overrides_negative_reason_for_teams(self):
+        guest = "Lina Mossvale"
+        self.window = dict(CHROME, title="Microsoft Teams")
+        self.observations = [{"text": "teams.live.com/light-meetings/launch", "y": .92},
+                             {"text": guest, "x": .05, "y": .1, "width": .1}]
+        self.ai.run.return_value.text = '{"kind":"participants","shared_screen":false,"reason":"No shared slides"}'
+        self.capture()
+        item, = server.MeetingFrames(self.frames.index_path).archive_items()
+        self.assertIs(item.get("shared_screen"), False)
+        self.frames.items.append(dict(item, id="second"))
+        result = self.frames.annotate({"meeting_id": "fixture", "segments": [{"source": "system", "text": "Hi"}]})
+        self.assertEqual(result["segments"][0].get("speaker"), guest)
+
     def test_legacy_share_never_completes_an_active_label(self):
         frames = [{"speaker": "Lin Mossval", "speaker_confidence": "visual-active-speaker"},
                   {"visual_text": "View Options\nLina Mossvale"}]
@@ -328,6 +367,7 @@ class FrameRelevanceTests(unittest.TestCase):
 
     def test_only_a_tile_can_name_the_highlighted_zoom_speaker(self):
         self.window = ZOOM
+        self.ai.run.return_value.text = '{"kind":"participants","shared_screen":false}'
         self.observations = [{"text": "Mute", "y": .02}, {"text": "Chat", "y": .02},
                              {"text": "Real Guest", "x": .04, "y": .11, "width": .1},
                              {"text": "Slide Name", "x": .25, "y": .7, "width": .1}]

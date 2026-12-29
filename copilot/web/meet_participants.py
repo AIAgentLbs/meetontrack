@@ -128,8 +128,14 @@ def meet_one_to_one_name(frames: list[dict], owner_names: list[str]) -> str:
     (MEETONTRACK-262). The owner's tile reads like a send-as name ("Michael S" read as "Michaers")."""
     def mine(label: str) -> bool:
         return any(SequenceMatcher(None, label.casefold(), name.casefold()).ratio() >= .75 for name in owner_names)
-    counts = Counter(label for frame in frames if frame.get("participant_platform") == "meet"
-                     for label in set(frame.get("participant_labels") or []) if not mine(label))
+    counts = Counter()
+    for frame in frames:
+        if frame.get("participant_platform") != "meet":
+            continue
+        guests = {label for label in frame.get("participant_labels") or [] if not mine(label)}
+        if len(guests) > 1:
+            return ""
+        counts.update(guests)
     if not counts:
         return ""
     name, seen = counts.most_common(1)[0]

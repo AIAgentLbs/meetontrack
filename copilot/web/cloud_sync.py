@@ -137,9 +137,15 @@ def parts(archive, detail):
                 yield f"audio-{i}{path.suffix.lower()}", path
     frames = detail.get("frames", [])
     # Reuse the printed selection without opening every screenshot again under the archive lock.
-    ids = (detail.get("report") or {}).get("included_frame_ids")
-    selected = ([frame for frame in frames if frame.get("id") in ids]
-                if isinstance(ids, list) and all(ids) else archive._choose_frames(frames))
+    report = detail.get("report") or {}
+    indexes = report.get("included_frame_indexes")
+    ids = report.get("included_frame_ids")
+    if isinstance(ids, list) and all(ids):
+        selected = [frame for frame in frames if frame.get("id") in ids]
+    elif isinstance(indexes, list) and all(type(i) is int and 0 <= i < len(frames) for i in indexes):
+        selected = [frames[i] for i in indexes]  # Old frames without an id.
+    else:
+        selected = archive._choose_frames(frames)
     for i, frame in enumerate(selected, 1):
         name = f"assets/frame-{i:02d}.jpg"
         yield name, archive.report_path(mid, name)
@@ -457,7 +463,8 @@ class Cloud:
                     if state := blocked_upload(prefs):
                         _atomic_json(path, dict(marker, status=state))
                         return
-                    files = dict(parts(archive, detail))
+                # Older reports may still need image selection. Only hold this report's gate.
+                files = dict(parts(archive, detail))
                 # Snapshot generated files. A slow upload must not block local report edits.
                 marker["report_version"] = files["index.html"].stat().st_mtime_ns
                 standalone = Path(temp) / "index.html"

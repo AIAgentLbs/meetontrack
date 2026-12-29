@@ -10,6 +10,7 @@ import re
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -46,6 +47,51 @@ class ReportFrameTests(unittest.TestCase):
                   self.frame(4, visual_text="Step 2"), self.frame(5, "diagram", visual_text="Step 2"),
                   self.frame(6, "missing"), self.frame(7, kind="discard")]
         self.assertEqual(self.archive._choose_frames(frames), [frames[1], frames[3], frames[4]])
+
+    def test_a_growing_diagram_keeps_its_last_view(self):
+        diagram = self.clear.copy()
+        diagram.paste("black", (260, 40, 440, 190))
+        diagram.save(self.root / "boxes.jpg")
+        diagram.paste("black", (240, 110, 260, 116))
+        diagram.save(self.root / "connected.jpg")
+        frames = [self.frame(1, "boxes", visual_text="Flow"), self.frame(2, "connected", visual_text="Flow")]
+        self.assertEqual(self.archive._choose_frames(frames), frames[1:])
+
+    def test_sent_report_keeps_legacy_signature_after_label_cleanup(self):
+        ended = datetime.now(timezone.utc) - timedelta(minutes=5)
+        frames = [self.frame(i, kind=None, participant_platform="zoom", participant_labels=["Lina Mossvale."])
+                  for i in (1, 2)]
+        self.archive.frames_provider = lambda: frames
+        archive._atomic_json(self.root / "archive/sample/meeting.json", {
+            "meeting_id": "sample", "meeting": "Example", "status": "finished", "final_transcript": "final",
+            "started_at": (ended - timedelta(minutes=20)).isoformat(), "updated_at": ended.isoformat(),
+            "segments": [{"source": "system", "text": "Hi"}]})
+        detail = self.archive.report_detail("sample")
+        # Older reports used the exact account label on the far line too.
+        original = self.archive.speaker_edits.annotate({"meeting_id": "sample", "segments": [
+            {"source": "system", "text": "Hi", "speaker": "Lina Mossvale.", "speaker_confidence": "zoom-one-on-one"}]})
+        signature = self.archive.source_signature(dict(detail, frames=frames, transcript=original["segments"]))
+        archive._atomic_json(self.root / "reports/sample/report.json", {
+            "source_signature": signature, "mail_status": "sent", "drive_status": "uploaded"})
+        self.assertEqual(detail["frames"][0]["participant_labels"], ["Lina Mossvale"])
+        with patch.object(self.archive, "generate_report") as generate:
+            self.assertFalse(self.archive.create_due_report("sample"))
+            generate.assert_not_called()
+        self.assertEqual(self.archive.source_signature(self.archive.report_detail("sample")), signature)
+        frames[0]["participant_labels"] = ["Orin Ashbell"]
+        self.assertTrue(self.archive.needs_report("sample"))
+
+    def test_cloud_reuses_selection_with_an_idless_frame(self):
+        old = {"meeting_id": "sample", "path": str(self.root / "clear.jpg")}
+        frames = [old, self.frame(1, kind="participants"), self.frame(2, kind="participants")]
+        self.archive.frames_provider = lambda: frames
+        with patch.object(self.archive, "_print_pdf", side_effect=lambda html, pdf: pdf.write_bytes(b"%PDF")):
+            meta = self.archive.generate_report("sample", deliver=False)
+        self.assertEqual(meta["included_frame_ids"], [None, "f2"])
+        with patch.object(self.archive, "_choose_frames", side_effect=AssertionError("reselected images")):
+            parts = dict(cloud_sync.parts(self.archive, self.archive.report_detail("sample")))
+        self.assertEqual(parts["assets/frame-02.jpg"], Path(meta["html_path"]).parent / "assets/frame-02.jpg")
+        self.assertEqual(meta["included_frame_indexes"], [0, 2])
 
     def test_one_clear_photo_per_set_and_no_sampling_out_shares(self):
         group = ["Tavi Quill", "Lina Mossvale"]
