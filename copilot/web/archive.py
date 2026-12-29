@@ -1574,7 +1574,7 @@ class MeetingArchive:
                 if isinstance(receipts, dict) and _went(receipts):
                     report.update(receipts)
             if _went(report) and not report.get("raw_signature"):
-                # Adopt only inputs already present at print time. Delivery also writes after.json.
+                # Adopt only inputs already present at print time.
                 printed = _mtime(path.with_name("index.html")) or _mtime(path) or 0
                 # The journal and fact files are shared by all meetings: their time says nothing about this one.
                 inputs = []
@@ -1582,9 +1582,10 @@ class MeetingArchive:
                     inputs.append(self.archive_root / item["meeting_id"] / "meeting.json")
                     if directory := item.get("recording_dir"):
                         inputs.extend([Path(directory) / "transcript.json", Path(directory) / "speakers.json"])
-                edited = after["changed_at"] is not None or canonical["after_edits"]
-                if (not edited or (_mtime(path.with_name("after.json")) or 0) < printed) and all(
-                        (_mtime(source) or 0) <= printed for source in inputs):
+                saved = [_mtime(source) or 0 for source in inputs] + [(after["changed_at"] or 0) * 1e9]
+                saved += [at.timestamp() * 1e9 for item in canonical["fact_checks"]
+                          if (at := _date(str(item.get("checked_at") or "")))]
+                if max(saved) <= printed:
                     report["raw_signature"] = canonical["raw_signature"]
                     _atomic_json(path, report)
         self._name_zoom_host(canonical)

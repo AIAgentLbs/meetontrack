@@ -84,6 +84,7 @@ class AfterArchiveTests(unittest.TestCase):
         meta.update(mail_status="sent", drive_status="uploaded", telegram_status="failed")
         path = self.reports / "m1/report.json"
         archive._atomic_json(path, meta)
+        self.now = time.time() + 1
         self.archive.after.remove("m1", "journal:j3", True)
         self.now += 120
         settings = {"telegram_enabled": True, "telegram_chat_id": "123"}
@@ -103,6 +104,32 @@ class AfterArchiveTests(unittest.TestCase):
         journal = self.archive.config_root / "journal.json"
         later = (self.reports / "m1/index.html").stat().st_mtime + 600
         os.utime(journal, (later, later))
+        self.assertFalse(self.archive.needs_report("m1"))
+
+    def old_delivery(self):
+        self.archive.generate_report("m1", deliver=False)
+        meta = self.report()
+        meta.pop("raw_signature")
+        meta.update(source_signature="older spelling", mail_status="sent")
+        archive._atomic_json(self.reports / "m1/report.json", meta)
+
+    def test_verdict_after_an_old_delivery_refreshes_it(self):
+        self.old_delivery()
+        for minutes, stale in ((-5, False), (5, True)):
+            at = datetime.now(timezone.utc) + timedelta(minutes=minutes)
+            archive._atomic_json(self.archive.config_root / "fact-checks.json", {"items": [
+                {"id": "f1", "meeting_id": "m1", "status": "contradicted", "claim": "The call is on Thursday.",
+                 "created_at": iso(at), "checked_at": iso(at)}]})
+            meta = self.report()
+            meta.pop("raw_signature", None)
+            archive._atomic_json(self.reports / "m1/report.json", meta)
+            self.assertEqual(self.archive.needs_report("m1"), stale)
+
+    def test_edit_before_an_old_delivery_does_not_rebuild_it(self):
+        self.archive.after.remove("m1", "journal:j3", True)
+        self.old_delivery()
+        later = time.time() + 60  # the delivery itself writes after.json once more
+        os.utime(self.reports / "m1/after.json", (later, later))
         self.assertFalse(self.archive.needs_report("m1"))
 
     def test_drive_receipt_before_report_write_counts_as_delivery(self):

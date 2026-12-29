@@ -77,8 +77,9 @@ class AfterAPITests(unittest.TestCase):
         # A healthy report (generated_at), written atomically as the archive does. A delivery job
         # ends with a health check that runs after its result is published; reading a half-written
         # report.json, it "repaired" it into one without source_signature (MEETONTRACK-189 flake).
+        detail = self.archive.report_detail("m1")
         meta = {"html": "/api/archive/report/m1/index.html", "generated_at": local(self.now),
-                "source_signature": self.archive.source_signature(self.archive.report_detail("m1")),
+                "source_signature": self.archive.source_signature(detail), "raw_signature": detail["raw_signature"],
                 "mail_status": "waiting_for_end", "telegram_status": "waiting_for_end",
                 "twenty_status": "waiting_for_end", "drive_status": "pending", **fields}
         staged = folder / "report.json.tmp"

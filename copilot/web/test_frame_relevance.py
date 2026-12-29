@@ -387,6 +387,16 @@ class FrameRelevanceTests(unittest.TestCase):
                                                         {"remote_attendees": guests})
                 self.assertEqual(people[0], expected)
 
+    def test_first_name_beside_a_full_name_is_another_person(self):
+        self.window = ZOOM
+        short, full = "Lina", "Lina Mossvale"
+        rows = [{"text": n, "x": x, "y": .11, "width": .1} for n, x in ((short, .04), (full, .52))]
+        rows.append({"text": "You are viewing a shared screen", "y": .9})
+        with patch.object(self.frames, "_speaker_from_frame", return_value=(short, "visual-active-speaker")):
+            for seen, expected in [(rows, ""), (rows[::2], full)]:
+                people = self.frames._people_from_frame(self.root / "image", ZOOM, seen, {"remote_attendees": [full]})
+                self.assertEqual(people[0], expected)
+
     def test_sharing_only_uses_earlier_labels_from_this_meeting(self):
         self.window = ZOOM
         self.observations = [{"text": "You are viewing a shared screen", "y": .9}]

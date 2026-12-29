@@ -107,9 +107,9 @@ def shared_screen_speaker(label, transcript, frames, observations=()):
     if label in known:
         return label
     matches = {person for person in known if same_person_name(label, person)}
-    if matches:
-        return matches.pop() if len(matches) == 1 else ""
-    match = snap_zoom_label(label, (frozenset(known),))
+    if len(matches) > 1:
+        return ""
+    match = matches.pop() if matches else snap_zoom_label(label, (frozenset(known),))
     return "" if match in beside else match
 
 
