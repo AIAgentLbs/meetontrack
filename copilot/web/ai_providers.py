@@ -1095,8 +1095,12 @@ class AISettings:
             return adopted
         return written if isinstance(written, dict) else None
 
-    def set_choice(self, choice):
-        self._update(lambda section: section.__setitem__("choice", choice))
+    def set_choice(self, choice, *, windows_recorder=False):
+        def save(section):
+            section["choice"] = choice
+            if windows_recorder:
+                section["windows_choice_confirmed"] = True
+        self._update(save)
 
     def live_effort(self):
         """`ai.live_effort`: the effort live tasks use with the chosen model; '' when not set."""
@@ -1277,7 +1281,7 @@ class AIService:
     def status_all(self):
         return {purpose: self.status(purpose) for purpose in PURPOSES}
 
-    def save(self, choice):
+    def save(self, choice, *, windows_recorder=False):
         """Save the one choice. It must be runnable as such; a task it cannot do (screenshots
         without image input) is reported by that task's status, not refused here."""
         choice = _normal(choice)
@@ -1286,7 +1290,7 @@ class AIService:
         state, reason = choice_problem(self.options(choice["provider"]), choice)
         if state != "ready":
             raise ValueError(reason)
-        self.settings.set_choice(choice)
+        self.settings.set_choice(choice, windows_recorder=windows_recorder)
         return self.status()
 
     def web_search(self, choice=None):

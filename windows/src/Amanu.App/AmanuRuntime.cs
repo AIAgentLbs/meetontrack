@@ -551,6 +551,11 @@ public sealed class AmanuRuntime : IAsyncDisposable
     public void Notify(string title, string message, NotificationKind kind, Action? click = null) =>
         NotificationRequested?.Invoke(this, (title, message, kind, click));
 
+    private static string AssistantUrl() => AssistantAddress.Url(RecordedAssistantPort(), port =>
+        AnswersAsAssistantAsync(AssistantHttp, port, CancellationToken.None).GetAwaiter().GetResult());
+
+    public static void OpenAiSettings() => Open(AssistantUrl() + "#windows-ai");
+
     /// <summary>
     /// The assistant gets one window of its own: an open one comes forward, otherwise the default
     /// browser opens it as an app window (no tab strip, the page's icon) when it is Chromium, so links
@@ -559,8 +564,7 @@ public sealed class AmanuRuntime : IAsyncDisposable
     /// </summary>
     public static void OpenAssistant()
     {
-        var url = AssistantAddress.Url(RecordedAssistantPort(), port =>
-            AnswersAsAssistantAsync(AssistantHttp, port, CancellationToken.None).GetAwaiter().GetResult());
+        var url = AssistantUrl();
         try
         {
             dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")!)!;
@@ -595,7 +599,7 @@ public sealed class AmanuRuntime : IAsyncDisposable
     }
 
     internal static readonly HttpClient AssistantHttp = new(new HttpClientHandler
-        { AllowAutoRedirect = false, UseProxy = false, UseCookies = false }) { Timeout = TimeSpan.FromMinutes(30) };
+        { AllowAutoRedirect = false, UseProxy = false, UseCookies = false }) { Timeout = TimeSpan.FromMinutes(32) };
 
     /// <summary>Whether the service on <paramref name="port"/> is MeetOnTrack's, as /api/health says.</summary>
     internal static async Task<bool> AnswersAsAssistantAsync(HttpClient client, int port, CancellationToken cancellationToken)

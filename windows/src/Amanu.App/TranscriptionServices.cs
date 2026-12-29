@@ -66,6 +66,9 @@ internal static class ProviderCache
 
 internal static class Http
 {
+    internal static ProcessingFailure TimedOut(string service, OperationCanceledException exception) =>
+        new(FailureKind.Transient, T($"{service} timed out", $"{service} не ответил вовремя"), exception);
+
     public static async Task<HttpResponseMessage> SendAsync(
         HttpClient client, Func<HttpRequestMessage> request, string service, CancellationToken cancellationToken)
     {
@@ -81,7 +84,7 @@ internal static class Http
         }
         catch (TaskCanceledException exception) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new ProcessingFailure(FailureKind.Transient, T($"{service} timed out", $"{service} не ответил вовремя"), exception);
+            throw TimedOut(service, exception);
         }
         if (response.IsSuccessStatusCode) return response;
         var detail = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);

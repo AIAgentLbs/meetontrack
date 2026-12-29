@@ -3,6 +3,7 @@
   const $ = id => document.getElementById(id);
   const en = () => document.documentElement.lang === "en";
   const word = (english, russian) => en() ? english : russian;
+  const windowsRecorder = location.hash === "#windows-ai";
   let current = {}, recording = false, starting = false;
   const labels = {
     "getting-started-heading": ["Start using MeetOnTrack", "Начать работу с MeetOnTrack"],
@@ -134,7 +135,9 @@
     const save = node("button", word("Save", "Сохранить")); save.type = "button"; save.className = "quiet-button"; save.disabled = !ready;
     save.addEventListener("click", async () => {
       save.disabled = true;
-      try {await api("/api/ai/choice", {choice: draft}); await loadAI(true); $("ai-choice-message").textContent = word("Saved.", "Сохранено.");}
+      const payload = {choice: draft};
+      if (windowsRecorder) payload.windows_recorder = true;
+      try {await api("/api/ai/choice", payload); await loadAI(true); $("ai-choice-message").textContent = word("Saved.", "Сохранено.");}
       catch (error) {$("ai-choice-message").textContent = plainError(error); redraw();}
     });
     box.append(save);
@@ -346,5 +349,6 @@
   setInterval(refreshBlockers, 15000);
   $("repo-button").addEventListener("click", load);
   render();
-  if(!localStorage.getItem("meetontrack-started")) show(); else void load();
+  if (windowsRecorder) openStep("startup-ai-heading");
+  else if(!localStorage.getItem("meetontrack-started")) show(); else void load();
 })();

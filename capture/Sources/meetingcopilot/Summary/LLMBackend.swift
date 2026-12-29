@@ -19,7 +19,9 @@ struct LLMBackend {
     /// The model id that was asked for.
     let model: String
     /// (system prompt, user prompt) → the answer and the model that gave it.
-    var call: (String, String) async throws -> LLMReply
+    let call: (String, String) async throws -> LLMReply
+    var prepare: ((String, String) async throws -> LLMReply)?
+    var merge: ((String, String) async throws -> LLMReply)?
     /// The most prompt units (see `measure`) one call may carry, when the provider has a
     /// limit worth sizing to (Ollama's context window); nil means no such limit.
     var inputLimit: () async throws -> Int? = { nil }
@@ -47,11 +49,16 @@ struct LLMBackend {
         case .unavailable(let reason): return .unavailable(reason)
         case .ready(let choice):
             let served = AIChoice.served.contains(choice.provider)
-            func post(_ system: String, _ prompt: String) async throws -> LLMReply {
-                try await recorder(choice, ["task": task, "system": system, "prompt": prompt], !served)
+            func post(_ system: String, _ prompt: String, phase: String? = nil) async throws -> LLMReply {
+                var body = ["task": task, "system": system, "prompt": prompt,
+                            "provider": choice.provider, "model": choice.model]
+                body["phase"] = phase
+                return try await recorder(choice, body, !served)
             }
             if served {
-                return .ready(LLMBackend(name: choice.provider, model: choice.model, call: post))
+                var backend = LLMBackend(name: choice.provider, model: choice.model) { try await post($0, $1) }
+                backend.merge = { try await post($0, $1, phase: "merge") }
+                return .ready(backend)
             }
             let direct: LLMBackend
             switch choice.provider {
@@ -74,17 +81,10 @@ struct LLMBackend {
             default:
                 direct = ollama(choice: choice, url: ollamaChatURL(environment: environment))
             }
-            guard task == "summary", let glossary = config?["glossary"] as? [Any], !glossary.isEmpty
-            else { return .ready(direct) }
-            // MEETONTRACK-318: reuse Python's spelling rules without making a direct model depend on it.
+            // A missing glossary can still have repository seeds (MEETONTRACK-318).
             var backend = direct
-            backend.call = { system, prompt in
-                guard let prepared = try? await post(system, prompt).text, prepared != prompt
-                else { return try await direct.call(system, prompt) }
-                if let limit = try await direct.inputLimit(), direct.measure("\(system)\n\n\(prepared)") > limit {
-                    return try await direct.call(system, prompt)
-                }
-                return try await direct.call(system, prepared)
+            if task == "summary", (config?["glossary"] as? [Any])?.isEmpty != true {
+                backend.prepare = { try await post($0, $1, phase: "before_split") }
             }
             return .ready(backend)
         }
@@ -386,23 +386,24 @@ struct LLMBackend {
     // MARK: - API-key providers, through the app's server (MEETONTRACK-252)
 
     /// The running app's `/api/ai/recorder`, from the port file its server writes.
-    static func servedURL(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL? {
+    static func servedURL(home: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> URL {
         let file = home.appendingPathComponent(".local/share/meeting-copilot/server-port")
         guard let text = try? String(contentsOf: file, encoding: .utf8),
-              let port = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)), (1...65535).contains(port)
-        else { return nil }
-        return URL(string: "http://127.0.0.1:\(port)/api/ai/recorder")
+              let port = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)), (1...65535).contains(port),
+              let url = URL(string: "http://127.0.0.1:\(port)/api/ai/recorder")
+        else { throw URLError(.cannotConnectToHost) }
+        return url
     }
 
     /// The key stays with the server that saved it: the recorder never reads it, so
     /// no Keychain prompt, and the server runs the same chat call as the app does.
     private static func recorderPost(_ choice: AIChoice, _ body: [String: String], _ prepareOnly: Bool) async throws -> LLMReply {
-        guard let url = servedURL(), let port = url.port else {
-            throw LLMError.http(0, "MeetOnTrack is not running; open it so \(choice.provider) can be reached")
+        let url = try servedURL()
+        guard let port = url.port, await LocalServer.health(port: port) != nil else {
+            throw URLError(.cannotConnectToHost)
         }
-        guard await LocalServer.health(port: port) != nil else { throw URLError(.cannotConnectToHost) }
         let json = try await ollamaPost(prepareOnly ? url.appendingPathComponent("prepare") : url,
-                                        body, timeout: prepareOnly ? 5 : 1800, label: choice.provider)
+                                        body, timeout: prepareOnly ? 5 : 1920, label: choice.provider)
         guard let text = json["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw LLMError.emptyResponse(choice.provider)
         }
@@ -570,7 +571,7 @@ enum LLMError: Error, CustomStringConvertible {
     var isTransient: Bool {
         switch self {
         case .http(let code, _):
-            return code == 429 || code >= 500
+            return code == 409 || code == 429 || code >= 500
         case .exit(_, let output):
             let haystack = output.lowercased()
             return isUsageLimit || Self.transientMarkers.contains { haystack.contains($0) }

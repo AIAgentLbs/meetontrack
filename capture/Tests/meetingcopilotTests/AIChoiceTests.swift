@@ -572,26 +572,67 @@ struct AIChoiceTests {
             {"type":"item.completed","item":{"type":"agent_message","text":"direct"}}
             """)
         for provider in ["custom", "codex"] {
-            var settings = config(["provider": provider, "model": "fixture", "effort": "", "speed": ""])
-            settings["glossary"] = [["name": "Zelmap"]]
+            let settings = config(["provider": provider, "model": "fixture", "effort": "", "speed": ""])
             for task in ["summary", "speaker_names"] {
                 let backend = try ready(LLMBackend.resolve(
                     config: settings, tool: { _ in cli.path }, task: task, recorder: { choice, body, prepare in
-                        #expect(body == ["task": task, "system": "rules", "prompt": "original"])
+                        #expect(body["provider"] == provider && body["model"] == "fixture")
+                        #expect(body["task"] == task)
                         #expect(prepare == (provider == "codex"))
-                        #expect(!prepare || task == "summary")
-                        return LLMReply(text: "prepared", model: choice.model)
+                        if prepare {
+                            #expect(task == "summary" && body["phase"] == "before_split")
+                            #expect(body["prompt"] == "\n\n---\noriginal")
+                            return LLMReply(text: "hint\n\n---\nprepared", model: choice.model)
+                        }
+                        #expect(body["system"] == "rules" && body["prompt"] == "original")
+                        return LLMReply(text: "served", model: choice.model)
                     }))
-                let reply = try await backend.call("rules", "original")
-                if provider == "custom" {
-                    #expect(reply.text == "prepared")
-                } else {
-                    #expect(reply.text == "direct")
+                if provider == "codex" && task == "summary" {
+                    _ = try await Summarizer.produce(body: "original", header: "", language: nil, backend: backend)
                     let sent = try recorded(log)
-                    #expect(sent.stdin == (task == "summary" ? "rules\n\nprepared" : "rules\n\noriginal"))
+                    #expect(sent.stdin.contains("hint") && sent.stdin.hasSuffix("---\nprepared"))
+                } else {
+                    #expect(backend.prepare == nil)
+                    let reply = try await backend.call("rules", "original")
+                    #expect(reply.text == (provider == "custom" ? "served" : "direct"))
                 }
             }
         }
+        var cleared = config(["provider": "codex", "model": "fixture", "effort": "", "speed": ""])
+        cleared["glossary"] = [String]()
+        let backend = try ready(LLMBackend.resolve(config: cleared, tool: { _ in cli.path }))
+        #expect(backend.prepare == nil)
+    }
+
+    @Test("Expansion is measured before splitting and every corrected line survives")
+    func correctedChunksFit() async throws {
+        let corrected = (0..<200).map { "me: Zelmap " + String($0) + String(repeating: "w", count: 60) }
+        var lines: [String] = []
+        var backend = LLMBackend(name: "fixture", model: "fixture") { system, prompt in
+            #expect(system.count + prompt.count <= 6000)
+            #expect(prompt.hasPrefix("hint"))
+            lines += prompt.components(separatedBy: "\n").filter { $0.hasPrefix("me: Zelmap ") }
+            return LLMReply(text: "note", model: "fixture")
+        }
+        backend.inputLimit = { 6000 }
+        backend.prepare = { _, _ in
+            LLMReply(text: "hint\n\n---\n" + corrected.joined(separator: "\n"), model: "fixture")
+        }
+        _ = try await Summarizer.produce(body: "original", header: "", language: nil, backend: backend)
+        #expect(lines == corrected)
+    }
+
+    @Test("Only calls merging partial notes carry the merge phase")
+    func recorderMerge() async throws {
+        let settings = config(["provider": "custom", "model": "fixture", "effort": "", "speed": ""])
+        let backend = try ready(LLMBackend.resolve(config: settings, tool: { _ in nil }, recorder: { _, body, _ in
+            let merging = body["prompt"]?.contains("Owner: Zelmap") == true
+            #expect((body["phase"] == "merge") == merging)
+            return LLMReply(text: merging ? "merged" : "Owner: Zelmap", model: "fixture")
+        }))
+        let body = String(repeating: "me: original\n", count: 6000)
+        let result = try await Summarizer.produce(body: body, header: "", language: nil, backend: backend)
+        #expect(result.text == "merged")
     }
 
     @Test("An API-key provider runs through the app's server, found by its port file")
@@ -602,11 +643,19 @@ struct AIChoiceTests {
         #expect(backend.name == "openai" && backend.model == "gpt-x")
 
         let home = try scratch()
-        #expect(LLMBackend.servedURL(home: home) == nil, "no running app, no URL")
+        defer { try? FileManager.default.removeItem(at: home) }
+        do {
+            _ = try LLMBackend.servedURL(home: home)
+            Issue.record("Expected an unavailable port")
+        } catch {
+            #expect((error as? URLError)?.code == .cannotConnectToHost)
+            #expect(LLMError.isTransient(error))
+        }
         let folder = home.appendingPathComponent(".local/share/meeting-copilot", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try "4567\n".write(to: folder.appendingPathComponent("server-port"), atomically: true, encoding: .utf8)
-        #expect(LLMBackend.servedURL(home: home)?.absoluteString == "http://127.0.0.1:4567/api/ai/recorder")
+        let url = try LLMBackend.servedURL(home: home)
+        #expect(url.absoluteString == "http://127.0.0.1:4567/api/ai/recorder")
     }
 
     private func ready(_ resolution: LLMBackendResolution) throws -> LLMBackend {

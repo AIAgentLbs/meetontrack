@@ -38,58 +38,79 @@ public sealed class LanguageModels(HttpClient httpClient, SecretStore secrets, F
 {
     internal HttpClient Assistant { get; init; } = AmanuRuntime.AssistantHttp;
     internal Func<string?> AssistantPort { get; init; } = AmanuRuntime.RecordedAssistantPort;
+    internal Func<string, string?> LegacyKey { get; init; } = secrets.Get;
 
-    public IReadOnlyList<LanguageModelBackend> For(EgressPurpose purpose)
+    public IReadOnlyList<LanguageModelBackend> For(EgressPurpose purpose) => For(purpose, settings());
+
+    private IReadOnlyList<LanguageModelBackend> For(EgressPurpose purpose, AppSettings current)
     {
-        var current = settings();
         var route = MeetingEgress.Route(purpose, current);
-        if (route is null) return [];
-        var summary = current.Summary;
-        // MEETONTRACK-259: a shared choice never falls through to the legacy key store or auto chain.
-        string? chosenModel = null;
-        if (current.Unknown?.GetValueOrDefault("ai") is { ValueKind: JsonValueKind.Object } ai &&
-            ai.TryGetProperty("choice", out var choice))
+        if (route is null || route.Preference.Length == 0) return [];
+        if (route.Shared && route.Preference != "ollama")
         {
-            if (choice.ValueKind != JsonValueKind.Object) return [];
-            string? Field(string key) => choice.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String
-                ? value.GetString()?.Trim() : null;
-            if (Field("provider") is not { Length: > 0 } provider || Field("model") is not { Length: > 0 } model ||
-                Field("effort") is null || Field("speed") is null) return [];
-            // Python owns the API adapter catalog and checks the choice again before using its key.
-            var native = LanguageModelChain.Order.FirstOrDefault(name => name == provider || name == provider + "-cli");
-            if (native is null) return [new(provider, model, false, AskDirect: null)];
-            chosenModel = model;
-            route = new(native, model);
+            var native = route.Preference + "-cli";
+            if (!LanguageModelChain.Order.Contains(native))
+                return [new(route.Preference, route.Model, false, AskDirect: null)];
+            route = route with { Preference = native };
         }
-        var candidates = new Dictionary<string, LanguageModelBackend>();
+        return Direct(current.Summary, route);
+    }
 
-        if (CommandLineTools.Find("claude") is { } claude)
-            candidates["claude-cli"] = new("claude-cli", route.AnthropicModel, false,
-                (system, prompt, token) => ClaudeCliAsync(claude, route.AnthropicModel, system, prompt, token));
-        if (chosenModel is null && secrets.Get(SecretNames.Anthropic) is { Length: > 0 } anthropicKey)
+    private IReadOnlyList<LanguageModelBackend> Direct(SummarySettings summary, EgressRoute route)
+    {
+        var candidates = new Dictionary<string, LanguageModelBackend>();
+        if (route.Preference is ("auto" or "claude-cli") && CommandLineTools.Find("claude") is { } claude)
         {
-            var model = route.AnthropicModel ?? summary.AnthropicModel;
+            var cli = route.Shared ? route : MeetingEgress.Legacy(summary, "claude-cli");
+            candidates["claude-cli"] = new("claude-cli", cli.Model, false,
+                (system, prompt, token) => ClaudeCliAsync(claude, cli, system, prompt, token));
+        }
+        if (route.Preference is ("auto" or "anthropic-api") &&
+            LegacyKey(SecretNames.Anthropic) is { Length: > 0 } anthropicKey)
+        {
+            var model = summary.AnthropicModel;
             candidates["anthropic-api"] = new("anthropic-api", model, false,
                 (system, prompt, token) => AnthropicAsync(anthropicKey, model, system, prompt, token));
         }
-        // The OpenAI default is an API model; codex on a ChatGPT sign-in refuses
-        // it, so codex is told a model only when somebody chose one.
-        var codexModel = chosenModel ?? (summary.OpenAiModel == new SummarySettings().OpenAiModel ? null : summary.OpenAiModel);
-        if (CommandLineTools.Find("codex") is { } codex)
-            candidates["codex-cli"] = new("codex-cli", codexModel, false,
-                (system, prompt, token) => CodexCliAsync(codex, codexModel, system, prompt, token));
-        if (chosenModel is null && KeyRouting.AcceptableServer(summary.EffectiveOpenAiBaseUrl)
-            && KeyRouting.SummaryOpenAiKey(summary.EffectiveOpenAiBaseUrl, secrets.Get(SecretNames.OpenAi), secrets.Get(SecretNames.OpenAiCompatible)) is { Length: > 0 } openAiKey)
+        if (route.Preference is ("auto" or "codex-cli") && CommandLineTools.Find("codex") is { } codex)
+        {
+            var cli = route.Shared ? route : MeetingEgress.Legacy(summary, "codex-cli");
+            candidates["codex-cli"] = new("codex-cli", cli.Model, false,
+                (system, prompt, token) => CodexCliAsync(codex, cli, system, prompt, token));
+        }
+        if (route.Preference is ("auto" or "openai-api") && KeyRouting.AcceptableServer(summary.EffectiveOpenAiBaseUrl)
+            && KeyRouting.SummaryOpenAiKey(summary.EffectiveOpenAiBaseUrl, LegacyKey(SecretNames.OpenAi), LegacyKey(SecretNames.OpenAiCompatible)) is { Length: > 0 } openAiKey)
             candidates["openai-api"] = new("openai-api", summary.OpenAiModel, false,
                 (system, prompt, token) => OpenAiAsync(openAiKey, summary.EffectiveOpenAiBaseUrl, summary.OpenAiModel, system, prompt, token));
-        if (KeyRouting.AcceptableServer(summary.OllamaBaseUrl))
+        var host = route.Shared ? OllamaHost(Environment.GetEnvironmentVariable("OLLAMA_HOST")) : summary.OllamaBaseUrl;
+        if (route.Preference is ("auto" or "ollama") && KeyRouting.AcceptableServer(host))
         {
-            var model = chosenModel ?? summary.OllamaModel;
+            var model = route.Shared ? route.Model! : summary.OllamaModel;
             candidates["ollama"] = new("ollama", model, route.Preference != "ollama",
-                (system, prompt, token) => OllamaAsync(summary.OllamaBaseUrl, model, system, prompt, token));
+                (system, prompt, token) => OllamaAsync(host, model, route.Effort, system, prompt, token));
         }
-
         return LanguageModelChain.Allowed(route.Preference, candidates.ContainsKey).Select(name => candidates[name]).ToArray();
+    }
+
+    internal static string OllamaHost(string? host)
+    {
+        host = (string.IsNullOrEmpty(host) ? new SummarySettings().OllamaBaseUrl : host).TrimEnd('/');
+        return host.Contains("://", StringComparison.Ordinal) ? host : "http://" + host;
+    }
+
+    private static bool MatchesLegacy(AppSettings current, LanguageModelBackend backend)
+    {
+        var summary = current.Summary;
+        var legacy = MeetingEgress.Legacy(summary);
+        if (legacy.Model != backend.Model) return false;
+        if (legacy.Preference == "anthropic-api") return backend.Name == "anthropic";
+        if (legacy.Preference != "openai-api") return false;
+        var url = summary.EffectiveOpenAiBaseUrl.TrimEnd('/');
+        if (backend.Name == "openai") return url == new SummarySettings().OpenAiBaseUrl;
+        return backend.Name == "custom" && summary.UsesCompatibleOpenAi &&
+            current.Unknown?.GetValueOrDefault("ai") is { ValueKind: JsonValueKind.Object } ai &&
+            ai.TryGetProperty("custom_base_url", out var custom) && custom.ValueKind == JsonValueKind.String &&
+            custom.GetString()?.TrimEnd('/') == url;
     }
 
     /// <summary>
@@ -98,19 +119,28 @@ public sealed class LanguageModels(HttpClient httpClient, SecretStore secrets, F
     /// pass waits — and counts against the pass otherwise.
     /// </summary>
     public async Task<LanguageModelAnswer> AskAsync(
-        EgressPurpose purpose, string system, string prompt, CancellationToken cancellationToken)
+        EgressPurpose purpose, string system, string prompt, CancellationToken cancellationToken, bool merge = false)
     {
-        var backends = For(purpose);
+        var current = settings();
+        var backends = For(purpose, current);
         var noModel = new ProcessingFailure(FailureKind.Environmental, T(
             "No model is set up for this: install Claude Code or Codex, add an API key, or run Ollama.",
             "Для этого не настроена ни одна модель: установите Claude Code или Codex, добавьте API-ключ или запустите Ollama."));
         if (backends.Count == 0) throw noModel;
-        if (purpose == EgressPurpose.Summary && backends[0].AskDirect is not null &&
-            settings().Unknown?.GetValueOrDefault("glossary") is { ValueKind: JsonValueKind.Array } glossary && glossary.GetArrayLength() > 0)
+        if (backends[0].AskDirect is null)
+        {
+            var answer = await RecorderAsync(current, backends[0], purpose, system, prompt, merge, cancellationToken).ConfigureAwait(false);
+            if (answer is not null) return answer;
+            backends = Direct(current.Summary, MeetingEgress.Legacy(current.Summary));
+            if (backends.Count == 0) throw noModel;
+        }
+        if (purpose == EgressPurpose.Summary &&
+            !(current.Unknown?.GetValueOrDefault("glossary") is { ValueKind: JsonValueKind.Array } glossary && glossary.GetArrayLength() == 0))
         {
             try
             {
-                prompt = (await RecorderAsync(backends[0], purpose, system, prompt, prepare: true, cancellationToken).ConfigureAwait(false)).Text;
+                var prepared = await RecorderAsync(current, backends[0], purpose, system, prompt, merge, cancellationToken).ConfigureAwait(false);
+                prompt = prepared?.Text ?? prompt;
             }
             catch (ProcessingFailure) { } // A direct backend still works when the assistant is offline.
         }
@@ -123,17 +153,16 @@ public sealed class LanguageModels(HttpClient httpClient, SecretStore secrets, F
         var onlyAbsentFallbacks = true;
         foreach (var backend in backends)
         {
-            if (backend.AskDirect is null)
-                return await RecorderAsync(backend, purpose, system, prompt, prepare: false, cancellationToken).ConfigureAwait(false);
             try
             {
-                var text = (await backend.AskDirect(system, prompt, cancellationToken).ConfigureAwait(false)).Trim();
+                var text = (await backend.AskDirect!(system, prompt, cancellationToken).ConfigureAwait(false)).Trim();
                 if (text.Length > 0) return new LanguageModelAnswer(text, backend.Name, backend.Model);
                 errors.Add($"{backend.Name}: " + T("returned nothing", "ничего не ответил"));
                 onlyAbsentFallbacks = false;
             }
             catch (ProcessingFailure failure) when (!cancellationToken.IsCancellationRequested)
             {
+                if (backends.Count == 1 && !backend.UnchosenFallback && failure.Kind == FailureKind.Environmental) throw;
                 errors.Add($"{backend.Name}: {failure.Message}");
                 var absentFallback = backend.UnchosenFallback && failure.Unreachable;
                 if (!absentFallback) onlyAbsentFallbacks = false;
@@ -144,9 +173,11 @@ public sealed class LanguageModels(HttpClient httpClient, SecretStore secrets, F
         throw new ProcessingFailure(transient ? FailureKind.Transient : FailureKind.Recording, string.Join("; ", errors));
     }
 
-    private async Task<LanguageModelAnswer> RecorderAsync(LanguageModelBackend backend, EgressPurpose purpose,
-        string system, string prompt, bool prepare, CancellationToken cancellationToken)
+    // Null permits the exact same legacy route only after a setup error, never a timeout or a choice conflict.
+    private async Task<LanguageModelAnswer?> RecorderAsync(AppSettings current, LanguageModelBackend backend,
+        EgressPurpose purpose, string system, string prompt, bool merge, CancellationToken cancellationToken)
     {
+        var prepare = backend.AskDirect is not null;
         var unavailable = ProcessingFailure.FromHttp("MeetOnTrack", null, null);
         // The launcher records the port on every start; without a usable record it is the usual one.
         if (!int.TryParse(AssistantPort(), out var port) || port is < 1 or > 65535) port = AssistantAddress.DefaultPort;
@@ -156,25 +187,45 @@ public sealed class LanguageModels(HttpClient httpClient, SecretStore secrets, F
         var task = purpose == EgressPurpose.Summary ? "summary" : "speaker_names";
         var url = $"http://127.0.0.1:{port}/api/ai/recorder" + (prepare ? "/prepare" : "");
         // Handler._body requires Content-Length. JsonContent can send a chunked body.
-        using var content = new StringContent(JsonSerializer.Serialize(new { task, system, prompt }), Encoding.UTF8, "application/json");
+        var body = new Dictionary<string, string?>
+        {
+            ["task"] = task, ["system"] = system, ["prompt"] = prompt, ["provider"] = backend.Name, ["model"] = backend.Model,
+        };
+        if (merge) body["phase"] = "merge";
+        using var content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         if (prepare) timeout.CancelAfter(TimeSpan.FromSeconds(5));
         try
         {
             using var response = await Assistant.PostAsync(url, content, timeout.Token).ConfigureAwait(false);
+            if ((int)response.StatusCode is 404 or 405)
+            {
+                if (!prepare && MatchesLegacy(current, backend)) return null;
+                throw new ProcessingFailure(FailureKind.Environmental, unavailable.Message);
+            }
             var json = await response.Content.ReadFromJsonAsync<JsonElement>(timeout.Token).ConfigureAwait(false);
             if (json.ValueKind != JsonValueKind.Object) throw unavailable;
             if (!response.IsSuccessStatusCode || !json.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True)
-                throw json.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String
-                    ? new ProcessingFailure(FailureKind.Transient, error.GetString()!) : unavailable;
+            {
+                if (!json.TryGetProperty("error", out var error) || error.ValueKind != JsonValueKind.String) throw unavailable;
+                var reason = error.GetString()!;
+                if ((int)response.StatusCode is 400 or 409) throw new ProcessingFailure(FailureKind.Environmental, reason);
+                var setup = (int)response.StatusCode is 401 or 403 || reason.StartsWith("AI_UNAVAILABLE:", StringComparison.Ordinal)
+                    || reason.StartsWith("AI_CHOICE:", StringComparison.Ordinal) || reason.StartsWith("AI_LOGIN:", StringComparison.Ordinal);
+                if (setup && !prepare && MatchesLegacy(current, backend)) return null;
+                throw new ProcessingFailure(setup ? FailureKind.Environmental : FailureKind.Transient, reason);
+            }
             if (!json.TryGetProperty("text", out var text) || text.ValueKind != JsonValueKind.String ||
                 string.IsNullOrWhiteSpace(text.GetString())) throw unavailable;
             var model = json.TryGetProperty("model", out var actual) && actual.ValueKind == JsonValueKind.String
                 ? actual.GetString() : backend.Model;
             return new(text.GetString()!, backend.Name, model);
         }
-        catch (Exception error) when (!cancellationToken.IsCancellationRequested &&
-            error is HttpRequestException or OperationCanceledException or JsonException)
+        catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw Http.TimedOut("MeetOnTrack", error);
+        }
+        catch (Exception error) when (!cancellationToken.IsCancellationRequested && error is HttpRequestException or JsonException)
         {
             throw unavailable;
         }
@@ -219,34 +270,35 @@ public sealed class LanguageModels(HttpClient httpClient, SecretStore secrets, F
         return json.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString() ?? "";
     }
 
-    private async Task<string> OllamaAsync(string baseUrl, string model, string system, string prompt, CancellationToken cancellationToken)
+    private async Task<string> OllamaAsync(string baseUrl, string model, string effort, string system, string prompt, CancellationToken cancellationToken)
     {
+        var body = new Dictionary<string, object>
+        {
+            ["model"] = model, ["stream"] = false,
+            ["messages"] = new[] { new { role = "system", content = system }, new { role = "user", content = prompt } },
+        };
+        if (effort.Length > 0) body["think"] = effort switch { "true" => true, "false" => false, _ => effort };
         using var response = await Http.SendAsync(httpClient, () => new HttpRequestMessage(HttpMethod.Post, baseUrl.TrimEnd('/') + "/api/chat")
         {
-            Content = JsonContent.Create(new
-            {
-                model,
-                stream = false,
-                messages = new[] { new { role = "system", content = system }, new { role = "user", content = prompt } },
-            }),
+            Content = JsonContent.Create(body),
         }, "Ollama", cancellationToken).ConfigureAwait(false);
         var json = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken).ConfigureAwait(false);
         return json.GetProperty("message").GetProperty("content").GetString() ?? "";
     }
 
-    private static async Task<string> ClaudeCliAsync(string path, string? model, string system, string prompt, CancellationToken cancellationToken)
+    private static async Task<string> ClaudeCliAsync(string path, EgressRoute route, string system, string prompt, CancellationToken cancellationToken)
     {
         using var scratch = new ScratchDirectory();
         var systemFile = Path.Combine(scratch.Path, "system.txt");
         await File.WriteAllTextAsync(systemFile, system, cancellationToken).ConfigureAwait(false);
-        return await CommandLineTools.RunAsync(path, CliArguments.Claude(systemFile, model), prompt, scratch.Path, cancellationToken).ConfigureAwait(false);
+        return await CommandLineTools.RunAsync(path, CliArguments.Claude(systemFile, route.Model, route.Effort, route.Speed), prompt, scratch.Path, cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task<string> CodexCliAsync(string path, string? model, string system, string prompt, CancellationToken cancellationToken)
+    private static async Task<string> CodexCliAsync(string path, EgressRoute route, string system, string prompt, CancellationToken cancellationToken)
     {
         using var scratch = new ScratchDirectory();
         var output = Path.Combine(scratch.Path, "answer.txt");
-        await CommandLineTools.RunAsync(path, CliArguments.Codex(model, output, CommandLineTools.CodexMcpServers()),
+        await CommandLineTools.RunAsync(path, CliArguments.Codex(route.Model, output, CommandLineTools.CodexMcpServers(), route.Effort, route.Speed),
             system + "\n\n" + prompt, scratch.Path, cancellationToken).ConfigureAwait(false);
         return File.Exists(output) ? await File.ReadAllTextAsync(output, cancellationToken).ConfigureAwait(false) : "";
     }
@@ -505,7 +557,7 @@ public sealed class SummaryService(LanguageModels models, Func<AppSettings> sett
             ? partial[0]
             : await models.AskAsync(EgressPurpose.Summary,
                 $"Merge these partial meeting notes into one note using this exact structure. Remove repetition.\n\n{template}\n\n{language}",
-                string.Join("\n\n---\n\n", partial.Select(item => item.Text)), cancellationToken).ConfigureAwait(false);
+                string.Join("\n\n---\n\n", partial.Select(item => item.Text)), cancellationToken, merge: true).ConfigureAwait(false);
         await AtomicFiles.WriteTextAsync(Path.Combine(sessionDirectory, "summary.md"), answer.Text.Trim() + Environment.NewLine, cancellationToken)
             .ConfigureAwait(false);
         File.Delete(Path.Combine(sessionDirectory, "summary.stale"));

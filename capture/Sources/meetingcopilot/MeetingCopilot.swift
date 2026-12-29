@@ -685,7 +685,7 @@ final class AppController {
         guard !automaticFeaturesStarted else { return }
         automaticFeaturesStarted = true
 
-        Task { [transcription, root] in
+        let launchSweep = Task { [transcription, root] in
             // A downloaded model becomes the choice by itself; when no
             // model's language is known offline yet, discovery reads the
             // model cards and finishes the choice (owner decision
@@ -705,6 +705,14 @@ final class AppController {
             // pass gets named and summarized by the coordinator itself, and
             // the sweep is only for what was left over from earlier runs.
             await PostProcessor.sweep(root: root)
+        }
+
+        // The launch sweep may have run before the assistant wrote its port file.
+        LocalServer.shared.onEveryReady { [root] in
+            Task {
+                await launchSweep.value
+                await PostProcessor.sweep(root: root)
+            }
         }
 
         // A backlog deferred for want of a model is only half-solved by

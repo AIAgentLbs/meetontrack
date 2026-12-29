@@ -528,6 +528,7 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
                     ? EngineResolver.CloudUnavailable : failure.Message;
                 if (plan.Local is null)
                     throw new ProcessingFailure(FailureKind.Environmental, reason);
+                // shortcut: an accepted cloud job may still finish and incur a charge, reconcile its ID when job tracking is added.
                 var message = T("Cloud transcription failed, transcribing on this computer…", "Облачная расшифровка не удалась, расшифровываю на этом компьютере…");
                 await File.AppendAllTextAsync(Path.Combine(audio.Directory, "transcribe.log"),
                     $"{DateTimeOffset.UtcNow:O} {cloud} → {plan.Local}: {reason}{Environment.NewLine}" +

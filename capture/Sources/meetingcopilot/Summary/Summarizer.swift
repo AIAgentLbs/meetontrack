@@ -138,6 +138,15 @@ enum Summarizer {
         backend: LLMBackend
     ) async throws -> LLMReply {
         let system = systemPrompt(language: language)
+        // Measure the corrected speech and include the spelling hint in every part and merge.
+        var body = body, header = header
+        let separator = "\n\n---\n"
+        if let prepare = backend.prepare,
+           let prepared = try? await prepare(system, separator + body).text,
+           let split = prepared.range(of: separator) {
+            header = String(prepared[..<split.lowerBound]) + header
+            body = String(prepared[split.upperBound...])
+        }
         let measure = backend.measure
         let limit = chunkLimit(
             backendLimit: try await backend.inputLimit(),
@@ -157,6 +166,7 @@ enum Summarizer {
                 "\(header)Part \(index + 1) of \(chunks.count).\n\(chunkInstructions)\n\n---\n\(chunk)"
             ).text)
         }
+        let merge = backend.merge ?? backend.call
         // Notes that do not fit one merge are combined in batches that do,
         // round after round, until they fit (or no batch can shrink them, and
         // the backend's own "too long" error says so).
@@ -165,14 +175,14 @@ enum Summarizer {
             guard batches.count < notes.count else { break }
             var combined: [String] = []
             for batch in batches {
-                combined.append(batch.count == 1 ? batch[0] : try await backend.call(
+                combined.append(batch.count == 1 ? batch[0] : try await merge(
                     system,
                     "\(header)\n\(mergeInstructions)\n\n---\n" + batch.joined(separator: noteSeparator)
                 ).text)
             }
             notes = combined
         }
-        return try await backend.call(
+        return try await merge(
             system,
             "\(header)\n\(mergeInstructions)\n\(summaryInstructions)\n\n---\n"
                 + notes.joined(separator: noteSeparator)

@@ -67,7 +67,7 @@ from teams_participants import teams_one_to_one_name, teams_participant_labels
 from zoom_participants import (SHARING, ZOOM_OCR_SPEAKERS, is_zoom_meeting, label_frames, shared_frame, shared_screen_speaker,
                                legacy_zoom_names, zoom_name, zoom_segments, zoom_tiles)
 from first_run import AIReadiness
-from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, RECORDER_TASKS, SignIns, _file_lock
+from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, NO_CHOICE, RECORDER_TASKS, SignIns, _file_lock
 import contact_cards
 import memo_check
 from fact_check import FactChecks, extraction_rules, fetch_text, parse_claims, strip_claims, verify as verify_fact, with_speakers
@@ -3987,7 +3987,8 @@ class Handler(BaseHTTPRequestHandler):
                 REBUILDS.wake.set()  # retry lost analyses now; a still-failing AI only backs off again
                 self._json({"ok": True, "ai": ready})
             elif path == "/api/ai/choice":
-                self._json({"ok": True, "status": AI.save(payload.get("choice"))})
+                status = AI.save(payload.get("choice"), windows_recorder=payload.get("windows_recorder") is True)
+                self._json({"ok": True, "status": status})
             elif path == "/api/ai/key":
                 # An API-key provider's key (MEETONTRACK-7): kept in the Keychain / DPAPI, never in config or logs.
                 key, base_url = payload.get("key"), payload.get("base_url")
@@ -4006,7 +4007,10 @@ class Handler(BaseHTTPRequestHandler):
                 # Only older Swift recorders need the prompt match (MEETONTRACK-318).
                 summary = task == "summary" and ("task" in payload or system.startswith(
                     "You are taking notes on a meeting from its transcript."))
-                if summary and (glossary := ARCHIVE.glossary):
+                glossary = ARCHIVE.glossary if summary else None
+                if glossary and payload.get("phase") == "merge":
+                    prompt = glossary_hint(glossary) + prompt
+                elif glossary:
                     if prompt.startswith("Transcript:\n"):  # TranscriptWriter.RenderMarkdown, including later chunks
                         header, separator, body = prompt.partition("\n")
                         label = r"\*\*\[\d+:\d\d(?::\d\d)?\] .+?:\*\* "
@@ -4019,14 +4023,16 @@ class Handler(BaseHTTPRequestHandler):
                               if (m := re.match(label, line))]
                     for line in respell_segments(None, speech, glossary):
                         lines[line["index"]] = line["label"] + line["text"]
-                    corrected = "\n".join(lines)
-                    if len(corrected) <= limit:
-                        body = corrected
-                    prompt = glossary_hint(glossary, limit - len(body)) + header + separator + body
+                    body = "\n".join(lines)
+                    room = limit if payload.get("phase") == "before_split" else limit - len(body)
+                    prompt = glossary_hint(glossary, room) + header + separator + body
                 # A separate path cannot accidentally run a provider on an older server.
                 if path.endswith("/prepare"):
                     return self._json({"ok": True, "text": prompt})
                 ticket = AI.resolve(task)
+                if any(key in payload and payload[key] != (ticket.choice or {}).get(key)
+                       for key in ("provider", "model")):
+                    return self._json({"ok": False, "error": NO_CHOICE}, HTTPStatus.CONFLICT)
                 if ticket.state == "ready" and not isinstance(AI.adapters[ticket.choice["provider"]], ApiKeyAdapter):
                     raise ValueError("The recorder runs this provider itself")
                 reply = AI.run(task, prompt, ticket, rules=system, timeout=1800)

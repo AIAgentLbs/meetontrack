@@ -12,6 +12,10 @@
       "additionalProperties": true,
       "properties": {
         "choice": { "$ref": "#/$defs/choice" },
+        "windows_choice_confirmed": {
+          "type": "boolean",
+          "description": "Set only on Save from Windows recorder setup. Until then an explicit legacy Ollama selection stays local even if another tool is selected in the assistant."
+        },
         "live_effort": {
           "type": "string",
           "description": "Effort level live tasks (the teleprompter) use with the chosen model. Empty or not offered by the model: low when offered, else the choice's own effort (owner decision 2026-12-08, MEETONTRACK-234: low by default, a setting in the app)."

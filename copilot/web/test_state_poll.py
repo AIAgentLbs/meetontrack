@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import server
 from calendar_meetings import CalendarMeetings
@@ -42,6 +42,73 @@ def request(method, path, disconnect=None):
 
 
 class PollTests(unittest.TestCase):
+    def test_windows_setup_saves_only_the_explicit_shared_choice(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "config.json"
+        original = {"summary": {"backend": "ollama", "ollama_model": "local"}, "ai": {"live_effort": "x"}}
+        path.write_text(json.dumps(original))
+        from test_ai_providers import FakeAdapter
+        choice = dict(provider="fake", model="m2", effort="", speed="")
+        ai = server.AIService(path, {}, adapters=[FakeAdapter()])
+        with patch.object(server, "AI", ai):
+            def save(**fields):
+                return response("POST", "/api/ai/choice", body={"choice": choice, **fields}).splitlines()[0]
+            self.assertIn(b" 200 ", save())
+            original["ai"]["choice"] = choice
+            self.assertEqual(json.loads(path.read_text()), original)
+            choice["model"] = "missing"
+            self.assertIn(b" 400 ", save(windows_recorder=True))
+            choice["model"] = "m2"
+            self.assertEqual(json.loads(path.read_text()), original)
+            self.assertIn(b" 200 ", save(windows_recorder=True))
+            original["ai"]["windows_choice_confirmed"] = True
+            self.assertEqual(json.loads(path.read_text()), original)
+
+    def test_recorder_refuses_changed_provider_or_model_before_dispatch(self):
+        payload = dict(task="speaker_names", system="rules", prompt="speech", provider="fixture", model="demo")
+        ticket = SimpleNamespace(state="ready", choice={"provider": "fixture", "model": "demo"})
+        with patch.object(server.AI, "resolve", return_value=ticket), \
+                patch.dict(server.AI.adapters, {"fixture": Mock(spec=server.ApiKeyAdapter)}), \
+                patch.object(server.AI, "run", return_value=SimpleNamespace(text="ok", model="demo")) as run:
+            for change in ({"provider": "other"}, {"model": "other"}, {"model": None}):
+                result = response("POST", "/api/ai/recorder", body={**payload, **change})
+                self.assertIn(b" 409 ", result.splitlines()[0])
+                run.assert_not_called()
+            for body in (payload, dict(system="rules", prompt="speech")):
+                self.assertIn(b" 200 ", response("POST", "/api/ai/recorder", body=body).splitlines()[0])
+                self.assertIs(run.call_args.args[2], ticket)
+
+    def test_recorder_prepares_seeded_glossary_until_cleared(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
+        (root / "active-repos.json").write_text('{"repositories":[{"name":"Zelmap"}]}')
+        with patch.object(server, "ARCHIVE", archive):
+            def prepared():
+                return response("POST", "/api/ai/recorder/prepare",
+                                body=dict(task="summary", system="rules", prompt="Transcript:\nspeech"))
+            self.assertIn(b"Zelmap", prepared())
+            server.save_preferences(root / "config.json", {"glossary": []})
+            self.assertNotIn(b"Zelmap", prepared())
+
+    def test_recorder_keeps_expanded_lines_and_merges_notes_verbatim(self):
+        glossary = [{"name": "Zelmap", "mishearings": ["xel"]}, {"name": "Zelmora", "mishearings": ["Zelmap"]}]
+        line = "**[0:12] them:** xel\r\n"
+        transcript = "Transcript:\n" + line * (60000 // len(line))
+        notes = "Owner: Zelmap\n\n---\n\nOwner: Zelmap"
+        with patch.object(server, "ARCHIVE", SimpleNamespace(glossary=glossary)), \
+                patch.object(server.AI, "resolve"), \
+                patch.object(server.AI, "run", return_value=SimpleNamespace(text="ok", model="fixture")) as run:
+            for prompt, fields, expected in ((transcript, {}, transcript.replace("xel", "Zelmap")),
+                                             (transcript, {"phase": "before_split"},
+                                              server.glossary_hint(glossary) + transcript.replace("xel", "Zelmap")),
+                                             (notes, {"phase": "merge"}, server.glossary_hint(glossary) + notes)):
+                with self.subTest(phase=fields):
+                    payload = dict(task="summary", system="rules", prompt=prompt, **fields)
+                    result = response("POST", "/api/ai/recorder/prepare", body=payload)
+                    self.assertEqual(json.loads(result.split(b"\r\n\r\n")[1])["text"], expected)
+                    response("POST", "/api/ai/recorder", body=payload)
+                    self.assertEqual(run.call_args.args[1], expected)
+
     def test_recorder_summary_has_spelling_hints_but_speaker_identification_is_unchanged(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
