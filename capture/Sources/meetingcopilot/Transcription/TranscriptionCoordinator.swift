@@ -66,7 +66,11 @@ actor TranscriptionCoordinator {
         statusHandler = handler
     }
 
-    private func isQueued(_ dir: URL) -> Bool { queue.contains { $0.path == dir.path } }
+    /// A directory scan can name the same folder through another path (/private/var, a linked root).
+    private func isQueued(_ dir: URL) -> Bool {
+        let path = dir.resolvingSymlinksInPath().path
+        return queue.contains { $0.resolvingSymlinksInPath().path == path }
+    }
 
     /// Queue a finished session. With transcription disabled in config, the
     /// on_stop hook still fires — it just gets an untranscribed folder.
