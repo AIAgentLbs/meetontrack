@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 from flask import Blueprint, g, jsonify, request
 
+from elevenlabs import ElevenLabs
 from plans import entitlement
 
 
@@ -120,6 +121,10 @@ def register(app, database, require):
             pass
         raise ProviderError
 
+    # The apps speak the AssemblyAI format, so that engine is a plain proxy. Others translate.
+    if configured and os.getenv("SPEECH_ENGINE") == "elevenlabs":
+        provider = ElevenLabs(base, key, model, uploads, ProviderError)
+
     @speech.errorhandler(401)
     def unauthorized(error):
         return dict(error="unauthorized"), 401
@@ -197,7 +202,7 @@ def register(app, database, require):
             return dict(error="invalid_upload"), 400
         finally:
             path.unlink(missing_ok=True)
-        if not isinstance(audio, str) or not audio.startswith("https://"):
+        if not isinstance(audio, str) or not audio:
             raise ProviderError
         remote = provider("POST", "/transcript", options(body, audio, model)).get("id")
         if not isinstance(remote, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,200}", remote):
