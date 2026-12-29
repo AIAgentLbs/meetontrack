@@ -39,7 +39,7 @@ from archive import MeetingArchive, _atomic_json, _safe as archive_safe
 from permissions import RecorderProbe, open_settings
 from skip_recording import SkipRecording
 from analysis_rebuild import WINDOW as ANALYSIS_WINDOW, AnalysisRebuilds, chunk_key, transcript_chunks, transcript_signature
-from canonical_transcript import canonical_segments, guard_lost_audio
+from canonical_transcript import canonical_segments, guard_lost_audio, recorder_names
 from meeting_boundaries import MeetingBoundaries, BoundaryConflict, BoundaryUnavailable
 from calendar_meetings import CalendarMeetings, CalendarUnavailable, _guests, join_link
 from google_context import GoogleContext
@@ -65,7 +65,7 @@ from recording_health import default_guard
 from meet_participants import meet_active_speaker, meet_one_to_one_name, meet_participant_labels
 from teams_participants import teams_one_to_one_name, teams_participant_labels
 from zoom_participants import (SHARING, ZOOM_OCR_SPEAKERS, is_zoom_meeting, label_frames, shared_frame, shared_screen_speaker,
-                               snapped_labels, tile_names, zoom_name, zoom_segments, zoom_tiles)
+                               tile_names, zoom_name, zoom_segments, zoom_tiles)
 from first_run import AIReadiness
 from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, SignIns, _file_lock
 import contact_cards
@@ -1273,7 +1273,7 @@ class TranscriptState:
                 if not recording_dir:
                     return None
                 root = Path(recording_dir)
-                return (signature(root / "meta.json"), signature(root / "transcript.json"))
+                return tuple(signature(root / name) for name in ("meta.json", "transcript.json", "speakers.json"))
             input_signature = (signature(path), signature(recovered_path), final_signature(self.recording_dir))
             if input_signature == self._input_signature and input_signature[0] is not None:
                 return
@@ -1323,6 +1323,8 @@ class TranscriptState:
                     speaker = str(item.get("speaker") or "").strip()
                     if source == "system" and speaker:
                         segment["speaker"] = speaker
+                        if item.get("speaker_identity") == "manual":
+                            segment["speaker_identity"] = "manual"
                         segment["speaker_confidence"] = str(
                             item.get("speaker_confidence") or "calendar-one-on-one"
                         )
@@ -1405,31 +1407,16 @@ def snap_zoom_speakers(frames: list[dict]) -> list[dict]:
     border, mixed Cyrillic/Latin). Replace a garbled speaker with the one full
     label seen in the same meeting's other frames; never invent a name, and
     never merge two labels that were visible at the same time."""
-    rows = {}
-    speakers = {}
+    groups = {}
     for frame in frames:
-        if shared_frame(frame):
-            continue
-        meeting = str(frame.get("meeting_id", ""))
-        # MEETONTRACK-285: only legacy frames lack tile labels. Never complete a name from a slide.
-        lines = frame.get("participant_labels")
-        if lines is None:
-            lines = str(frame.get("visual_text", "")).splitlines()
-        labels = {line.strip() for line in lines if 2 <= len(line.strip()) <= 42}
-        speaker = str(frame.get("speaker") or "").strip()
-        if speaker:
-            labels.add(speaker)
-            # Structured tiles are resolved with the transcript, once voice IDs are available.
-            if frame.get("participant_labels") is None and frame.get("speaker_confidence") in ZOOM_OCR_SPEAKERS:
-                speakers.setdefault(meeting, set()).add(speaker)
-        rows.setdefault(meeting, []).append(frozenset(labels))
-    snapped = {meeting: dict(snapped_labels(frozenset(names), tuple(rows[meeting])))
-               for meeting, names in speakers.items()}
-    for frame in frames:
-        speaker = str(frame.get("speaker") or "").strip()
-        if (speaker and frame.get("participant_labels") is None
-                and frame.get("speaker_confidence") in ZOOM_OCR_SPEAKERS and not shared_frame(frame)):
-            frame["speaker"] = zoom_name(snapped[str(frame.get("meeting_id", ""))][speaker])
+        groups.setdefault(frame.get("meeting_id"), []).append(frame)
+    for group in groups.values():
+        legacy = [f for f in group if f.get("participant_labels") is None and f.get("speaker")
+                  and f.get("speaker_confidence") in ZOOM_OCR_SPEAKERS]
+        if legacy:
+            names = tile_names(group)
+            for frame in legacy:
+                frame["speaker"] = names.get(frame["speaker"], "")
     return frames
 
 
@@ -1523,16 +1510,21 @@ class MeetingFrames:
         except (FileNotFoundError, OSError, ValueError, TypeError):
             return
 
-    def archive_items(self) -> list[dict]:
+    def archive_items(self, *, idle=False) -> list[dict]:
         """Read-only shared frame records; archive annotation copies before edits."""
         self._reload()
         with self.lock:
             # One archive pass reads every meeting's detail, each asking for all frames
-            # (MEETONTRACK-160: hundreds of calls per pass). Reuse the routed, snapped list
+            # (MEETONTRACK-160: hundreds of calls per pass). Reuse the routed list
             # until the frames or the meeting boundaries change.
             key = (id(self.items), len(self.items), self.index_mtime_ns, BOUNDARIES.revision)
             if self._archive_cache[0] != key:
-                self._archive_cache = (key, snap_zoom_speakers([routed_event(item) for item in self.items]))
+                self._archive_cache = (key, [routed_event(item) for item in self.items])
+                self._idle_frames = None
+            if idle:
+                if self._idle_frames is None:
+                    self._idle_frames = snap_zoom_speakers([dict(f) for f in self._archive_cache[1]])[-120:]
+                return self._idle_frames
             return list(self._archive_cache[1])
 
     def _poll_frames(self, meeting_id: str) -> list[dict]:
@@ -1548,7 +1540,7 @@ class MeetingFrames:
 
     def snapshot(self, meeting_id: str = "") -> list[dict]:
         # MEETONTRACK-290: the idle UI shows all calls. Keep the empty-ID ingestion slot intact.
-        frames = self._poll_frames(meeting_id) if meeting_id else self.archive_items()
+        frames = self._poll_frames(meeting_id) if meeting_id else self.archive_items(idle=True)
         return [
             {
                 "id": item.get("id", ""),
@@ -1705,13 +1697,12 @@ class MeetingFrames:
         observations = [row for row in observations if float(row.get("x", 0)) < left]
         is_meet = window_key(window)[2].casefold().startswith("meet -") or any(
             float(row.get("y", 0)) >= .85 and "meet.google.com" in row["text"].casefold() for row in observations)
-        known = lambda name: shared_screen_speaker(name, transcript.get("remote_attendees") or [],
+        known = lambda name: shared_screen_speaker(name, transcript,
                                                    self._poll_frames(transcript.get("meeting_id", ""))) if transcript else ""
         if any(SHARING.search(row["text"]) for row in observations):
             name, evidence = ((meet_active_speaker(path, observations), "meet-active-tile") if is_meet
                               else self._speaker_from_frame(path, observations))
-            if not is_meet:
-                name = known(name) if evidence == "visual-active-speaker" else ""
+            name = known(name) if evidence in {"visual-active-speaker", "meet-active-tile"} else ""
             return (name, evidence, [], "meet" if is_meet else "zoom") if name else ("", "", [], "")
         labels = teams_participant_labels(observations)
         if labels:
@@ -1931,10 +1922,9 @@ class MeetingFrames:
                 item["kind"] = kind
             if shared_frame(item):
                 item["participant_labels"] = []
-                if speaker and confidence != "meet-active-tile":
-                    item["speaker"] = (shared_screen_speaker(speaker, transcript.get("remote_attendees") or [],
-                                                             self._poll_frames(meeting_id))
-                                       if confidence == "visual-active-speaker" else "")
+                if speaker:
+                    item["speaker"] = (shared_screen_speaker(speaker, transcript, self._poll_frames(meeting_id))
+                                       if confidence in {"visual-active-speaker", "meet-active-tile"} else "")
                     if not item["speaker"]:
                         item["speaker_confidence"] = ""
             item["relevance"] = reason
@@ -1967,13 +1957,13 @@ class MeetingFrames:
         segments = guard_lost_audio(transcript["segments"], transcript.get("capture_warnings"))
         transcript["segments"] = segments
         owners = ARCHIVE.meeting_owners(transcript) if frames else []
-        aliases = tile_names(frames, [*owners, *(transcript.get("remote_attendees") or [])], segments)
+        aliases = ARCHIVE._tile_names({**transcript, "frames": frames}, segments)
         label_frames(frames, aliases)
         meeting_frames = frames
         teams_name = teams_one_to_one_name(meeting_frames)
         acoustic_slots = {segment.get("voice_id") for segment in segments
                           if segment.get("source") == "system" and segment.get("voice_id")}
-        if teams_name and len(acoustic_slots) <= 1:
+        if teams_name and teams_name.casefold() not in {n.casefold() for n in owners} and len(acoustic_slots) <= 1:
             for segment in segments:
                 if (segment.get("source") == "system" and not segment.get("speaker")
                         and segment.get("speaker_identity") != "unverified"):
@@ -2267,7 +2257,7 @@ class MeetingFrames:
 
     def loop(self) -> None:
         while not self.stop.is_set():
-            transcript = TRANSCRIPT.snapshot()
+            transcript = annotated_snapshot()
             if transcript.get("status") in {"recording", "overloaded"}:
                 try:
                     self.capture(transcript)
@@ -3326,10 +3316,12 @@ class AnnotationCache:
             edits = None
         key = (id(TRANSCRIPT), id(FRAMES), id(ARCHIVE), id(TRANSLATIONS), raw.get("revision"),
                meeting_id, raw.get("boundary_revision"), FRAMES.index_mtime_ns, id(FRAMES.items), len(FRAMES.items),
-               edits)
+               edits, recorder_names(raw.get("recording_dir"))[0])
         with self.lock:
             if key != self.key:
-                self.value = ARCHIVE.annotate_speakers(FRAMES.annotate(raw))
+                saved = ARCHIVE.speaker_edits._read(meeting_id) if edits else {}
+                raw["speaker_names"] = saved.get("speaker_names", {})
+                self.value = ARCHIVE.annotate_speakers(FRAMES.annotate(raw), canonical=saved)
                 self.key = key
                 self.translated = None
                 self.builds += 1
@@ -4425,7 +4417,7 @@ class Handler(BaseHTTPRequestHandler):
                 report = ARCHIVE.generate_report(meeting_id)
                 self._json({"ok": True, "report": report})
             elif path == "/api/capture-frame":
-                item = FRAMES.capture(TRANSCRIPT.snapshot())
+                item = FRAMES.capture(annotated_snapshot())
                 FRAMES.ingest_artifacts(
                     str(item.get("meeting_id") or ""),
                     str(item.get("meeting") or ""),

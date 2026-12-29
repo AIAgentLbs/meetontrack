@@ -8,6 +8,18 @@ import server
 
 
 class CanonicalTranscriptTests(unittest.TestCase):
+    def test_replaying_finished_speech_with_new_guesses_does_not_change_saved_inputs(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
+        line = {"source": "system", "timestamp": "2026-10-16T09:00:00Z", "text": "Hi"}
+        call = {"meeting_id": "m", "status": "finished", "updated_at": "2026-10-16T09:10:00Z"}
+        archive.sync_transcript(dict(call, final_transcript="final", segments=[line]))
+        server._atomic_json(root / "reports/m/report.json", {"mail_status": "sent"})
+        path = root / "archive/m/meeting.json"
+        before = path.read_bytes()
+        archive.sync_transcript(dict(call, segments=[dict(line, speaker="Tavi Quill", speaker_confidence="zoom-one-on-one")]))
+        self.assertEqual(path.read_bytes(), before)
+
     def test_a_finished_report_does_not_change_on_replay(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)

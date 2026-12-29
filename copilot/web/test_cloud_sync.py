@@ -323,6 +323,19 @@ class UploadTest(unittest.TestCase):
         self.cloud.sync(self.mid)
         self.send.assert_called_once()
 
+    def test_legacy_html_is_never_uploaded_with_different_speaker_names(self):
+        frames = [{"meeting_id": self.mid, "id": str(i), "participant_platform": "zoom",
+                   "participant_labels": ["Lina Mossvale."]} for i in range(2)]
+        self.archive.frames_provider = lambda: frames
+        detail = self.archive.report_detail(self.mid)
+        report = detail["report"]
+        report.pop("raw_signature", None)
+        report.update(mail_status="sent", source_signature=self.archive.source_signature(dict(detail, frames=frames)))
+        self.marker.with_name("report.json").write_text(json.dumps(report))
+        self.assertFalse(self.archive.needs_report(self.mid))
+        self.cloud.sync(self.mid)
+        self.send.assert_not_called()
+
     def test_changed_report_and_transcript_replace_but_identical_content_skips(self):
         self.cloud.sync(self.mid)
         self.cloud.sync(self.mid)

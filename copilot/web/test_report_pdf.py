@@ -77,9 +77,59 @@ class ReportFrameTests(unittest.TestCase):
         with patch.object(self.archive, "generate_report") as generate:
             self.assertFalse(self.archive.create_due_report("sample"))
             generate.assert_not_called()
-        self.assertEqual(self.archive.source_signature(self.archive.report_detail("sample")), signature)
+        self.assertEqual(self.archive.report_detail("sample")["report"]["source_signature"], signature)
         frames[0]["participant_labels"] = ["Orin Ashbell"]
         self.assertTrue(self.archive.needs_report("sample"))
+
+    def test_delivered_report_adopts_raw_inputs_once_then_detects_edits(self):
+        ended = datetime.now(timezone.utc) - timedelta(minutes=5)
+        path = self.archive.archive_root / "sample/meeting.json"
+        saved = {"meeting_id": "sample", "meeting": "Example", "status": "finished", "final_transcript": "final",
+                 "started_at": (ended - timedelta(minutes=20)).isoformat(), "updated_at": ended.isoformat(),
+                 "speaker_names": {"self": "Tavi Quill"}, "segments": [{"source": "system", "text": "Hi"}]}
+        archive._atomic_json(path, saved)
+        frames = [self.frame(i, kind=None, participant_platform="zoom",
+                             participant_labels=["Tavi Quill", "Lina Mossvale"]) for i in (1, 2)]
+        self.archive.frames_provider = lambda: frames
+        meta = self.archive.reports_root / "sample/report.json"
+        archive._atomic_json(meta, {"source_signature": "older attribution", "drive_status": "uploaded"})
+        with patch.object(self.archive, "generate_report") as generate:
+            self.archive.finalize_history()
+            generate.assert_not_called()
+        adopted = json.loads(meta.read_text())
+        self.assertTrue(adopted["raw_signature"])
+        self.assertFalse(self.archive.needs_report("sample"))
+        archive._atomic_json(path, dict(saved, speaker_names={"self": "Orin Ashbell"}))
+        self.assertTrue(self.archive.needs_report("sample"))
+        archive._atomic_json(path, saved)
+        self.assertFalse(self.archive.needs_report("sample"))
+        self.archive.after.edit("sample", "summary", "Updated")
+        self.assertTrue(self.archive.needs_report("sample"))
+        self.assertEqual(json.loads(meta.read_text()), adopted)
+
+    def test_new_report_compares_raw_frames_and_analysis_before_annotation(self):
+        frames = [self.frame(1, kind="participants", participant_labels=["Lina Mossvale."], shared_screen=False)]
+        self.archive.frames_provider = lambda: frames
+        with patch.object(self.archive, "_print_pdf", side_effect=lambda html, pdf: pdf.write_bytes(b"%PDF")):
+            meta = self.archive.generate_report("sample", deliver=False)
+        self.assertTrue(self.archive.report_matches(self.archive.report_detail("sample"), meta))
+        frames[0]["shared_screen"] = True
+        self.assertFalse(self.archive.report_matches(self.archive.report_detail("sample"), meta))
+        frames[0]["shared_screen"] = False
+        archive._atomic_json(self.root / "journal.json", {"items": [
+            {"meeting_id": "sample", "category": "FACT", "text": "Methods"}]})
+        self.assertFalse(self.archive.report_matches(self.archive.report_detail("sample"), meta))
+
+    def test_duplicate_legacy_path_does_not_request_an_unprinted_asset(self):
+        frames = [self.frame(i, kind="participants") for i in range(2)]
+        for frame in frames:
+            del frame["id"]
+        self.archive.frames_provider = lambda: frames
+        with patch.object(self.archive, "_print_pdf", side_effect=lambda html, pdf: pdf.write_bytes(b"%PDF")):
+            meta = self.archive.generate_report("sample", deliver=False)
+        self.assertEqual(meta["included_frames"], 1)
+        files = dict(cloud_sync.parts(self.archive, self.archive.report_detail("sample")))
+        self.assertEqual([name for name in files if name.startswith("assets/")], ["assets/frame-01.jpg"])
 
     def test_cloud_reuses_selection_with_an_idless_frame(self):
         old = {"meeting_id": "sample", "path": str(self.root / "clear.jpg")}

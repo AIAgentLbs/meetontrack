@@ -25,7 +25,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
-from speaker_edits import SpeakerEdits, base_speaker, carry_corrections, segment_id, _seconds
+from speaker_edits import SpeakerEdits, carry_corrections, segment_id, _seconds
 from fact_check import with_speakers
 from memo_check import NOT_CHECKED, current as memo_current
 from delivery_health import DeliveryHealth, drive_links_ready
@@ -34,13 +34,13 @@ from question_quality import register_question
 from journal_links import collapse_links
 from delivery_settings import DeliverySettings, enabled as delivery_enabled
 from private_dirs import private_dir
-from canonical_transcript import canonical_segments, guard_lost_audio
+from canonical_transcript import canonical_segments, guard_lost_audio, recorder_names
 from meeting_boundaries import interval_contains
 from meeting_titles import default_app
 from live_translation import echoes
 from after_state import AfterState
-from respell import meeting_names, original_segments, respell_segments
-from zoom_participants import (TILE_SPEAKERS, ZOOM_OCR_SPEAKERS, label_frames, shared_frame, tile_names,
+from respell import original_segments, respell_segments
+from zoom_participants import (ZOOM_OCR_SPEAKERS, label_frames, shared_frame, tile_names,
                                zoom_label_counts, zoom_segments)
 
 try:
@@ -50,6 +50,10 @@ except ImportError:
 
 
 ZOOM_ROOM = re.compile(r"^(.{2,80}?)['’]s Personal Meeting Room\b")
+
+
+def _digest(material) -> str:
+    return hashlib.sha256(json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _json(path: Path, fallback: Any) -> Any:
@@ -340,26 +344,21 @@ class MeetingArchive:
         return values[filename]
 
     @staticmethod
-    def _tile_names(detail, segments, owners):
-        names = meeting_names(detail, [])
-        names.extend(message.get("sender") for message in detail.get("meeting_chat", []))
-        return tile_names(detail.get("frames", []), [*owners, *names], segments)
+    def _tile_names(detail, segments):
+        names = list(detail.get("remote_attendees") or [])
+        names.extend(name for key, name in (detail.get("speaker_names") or {}).items() if key != "self")
+        return tile_names(detail.get("frames", []), names, segments)
 
-    def annotate_speakers(self, snapshot: dict, *, not_by_id: frozenset[str] | set[str] = frozenset()) -> dict:
+    def annotate_speakers(self, snapshot: dict, *, canonical=None, not_by_id: frozenset[str] | set[str] = frozenset()) -> dict:
         if snapshot.get("capture_warnings") and not snapshot.get("report"):
             snapshot = {**snapshot, "segments": guard_lost_audio(snapshot["segments"], snapshot["capture_warnings"])}
         if snapshot.get("frames"):
             owners = self.meeting_owners(snapshot)
-            aliases = self._tile_names(snapshot, snapshot["segments"], owners)
+            aliases = self._tile_names(snapshot, snapshot["segments"])
             snapshot = {**snapshot, "segments": zoom_segments(snapshot["segments"], snapshot["frames"], owners, aliases)}
-        annotated = self.speaker_edits.annotate(snapshot, not_by_id=not_by_id)
+        annotated = self.speaker_edits.annotate(snapshot, canonical=canonical, not_by_id=not_by_id)
         if snapshot.get("frames"):
             label_frames(annotated["frames"], aliases)
-            # Keep presentation-only corrections out of the report's source signature.
-            for frame, source in zip(annotated["frames"], snapshot["frames"]):
-                for key in ("speaker", "participant_labels"):
-                    if frame.get(key) != source.get(key):
-                        frame.setdefault("original_labels", {})[key] = source.get(key)
         return annotated
 
     @property
@@ -437,7 +436,7 @@ class MeetingArchive:
                     or previous.get("logical_interval") == clean.get("logical_interval")):
                 # Replaying the last live export on startup must not republish a finished call.
                 if (previous.get("status") == clean["status"] == "finished"
-                        and previous.get("capture_warnings") and previous.get("updated_at") == clean["updated_at"]
+                        and previous.get("updated_at") == clean["updated_at"]
                         and (self.reports_root / _safe(meeting_id) / "report.json").is_file()):
                     return
                 # The recorder's final transcript wins: a later live export may
@@ -471,7 +470,7 @@ class MeetingArchive:
             # A waiting correction must not land by its start on a changed line that starts
             # at the same moment: it carries by overlap at the import (MEETONTRACK-121).
             shown = {_line_key(s) for s in clean["segments"]}
-            corrected = self.annotate_speakers(clean, not_by_id={
+            corrected = self.annotate_speakers(clean, canonical=previous, not_by_id={
                 segment_id(s) for s in clean.get("corrected_live", []) if _line_key(s) not in shown})
             clean["segments"] = corrected["segments"]
             # A restart or an unavailable translation provider must not erase translations.
@@ -544,11 +543,16 @@ class MeetingArchive:
             final = canonical_segments(snapshot)
         if final is None or (not final and not snapshot.get("explicit_boundary")):
             return False
+        # A late final transcript is a real change. Adopt any old delivery before replacing live text.
+        meeting_id = _safe(str(snapshot.get("meeting_id") or ""))
+        if not snapshot.get("final_transcript") and (self.reports_root / meeting_id / "report.json").is_file():
+            self.report_detail(meeting_id)
         live = list(snapshot.get("segments") or [])
         if _lines(final) == _lines(live):
             # Already imported by the live file: keep its names, add the recorder's where none.
             # A trusted recorder name also replaces a calendar guess.
-            final = [{**line, "speaker": named["speaker"], "speaker_confidence": named["speaker_confidence"]}
+            final = [named if named.get("speaker_identity") == "manual" else
+                     {**line, "speaker": named["speaker"], "speaker_confidence": named["speaker_confidence"]}
                      if named.get("speaker") and (not line.get("speaker") or (
                          line.get("speaker_confidence") == "calendar-one-on-one"
                          and named.get("speaker_confidence") == "recorder-naming")) else line
@@ -702,7 +706,7 @@ class MeetingArchive:
             detail = self.report_detail(identity)
         return bool(isinstance(report, dict) and report.get("html") and report.get("pdf") and detail
                     and Path(str(report.get("pdf_path") or "")).is_file()
-                    and report.get("source_signature") == self.source_signature(detail))
+                    and self.report_matches(detail, report))
 
     def _report_retry_ready(self, meeting_id: str, detail: dict) -> bool:
         """A failed report is retried on its own only once the call is over, like any report."""
@@ -1177,10 +1181,17 @@ class MeetingArchive:
                       "final_transcript", "speaker_review", "remote_attendees"):
             if field in snapshot:
                 result[field] = snapshot[field]
+        # Sign saved inputs before inference, spelling cleanup or library titles.
+        result["raw_signature"] = _digest([
+            {key: snapshot.get(key) for key in ("meeting", "segments", "speaker_names", "speaker_revision",
+                                                 "capture_warnings", "remote_attendees", "logical_interval")},
+            frames, journal, chat, participants,
+            [item for item in result["fact_checks"] if item.get("status") != "checking"],
+        ])
         result["final_wait"] = self._final_wait(
             result if snapshot else {}, result["ended_at"], report_meta, (recording or {}).get("meta"),
             _json(self.archive_root / meeting_id / FINAL_RETRIES, {}))
-        annotated = self.annotate_speakers({**result, "segments": segments})
+        annotated = self.annotate_speakers({**result, "segments": segments}, canonical=snapshot)
         annotated["fact_checks"] = with_speakers(annotated["fact_checks"], annotated["segments"])  # corrections reach rows
         # Names spelled as the meeting knows them (MEETONTRACK-218); each line keeps original_text.
         annotated["transcript"] = respell_segments(annotated, annotated.pop("segments"))
@@ -1536,9 +1547,6 @@ class MeetingArchive:
         # Read with the very text above: a final import racing this read cannot
         # pair a final mark with live text (MEETONTRACK-94).
         canonical["all_final"] = all(item.get("final_transcript") for item in chain)
-        canonical["report"] = _json(
-            self.reports_root / canonical["meeting_id"] / "report.json", {}
-        )
         if canonical.get("explicit_boundary"):
             canonical["audio_file"] = ""
             canonical["audio_note"] = "Original continuous recording is local only; this meeting uses the indicated audio range."
@@ -1550,6 +1558,14 @@ class MeetingArchive:
         canonical["journal"] = [item for item in canonical["journal"] if f"journal:{item.get('id')}" not in removed]
         canonical["fact_checks"] = [item for item in canonical["fact_checks"] if f"fact:{item.get('id')}" not in removed]
         canonical["after_edits"] = {key: after[key] for key in ("summary", "next_steps", "removed") if after[key]}
+        canonical["raw_signature"] = _digest([[item.get("raw_signature") for item in chain], canonical["after_edits"]])
+        path = self.reports_root / canonical["meeting_id"] / "report.json"
+        with self.lock:
+            report = canonical["report"] = _json(path, {})
+            if _went(report) and not report.get("raw_signature"):
+                # Older deliveries have no comparable baseline. Adopt the saved inputs once.
+                report["raw_signature"] = canonical["raw_signature"]
+                _atomic_json(path, report)
         self._name_zoom_host(canonical)
         if len(chain) > 1 and (app := default_app(canonical["source_title"])):
             # Use all chunks for the generated title, preserving an explicit rename.
@@ -1578,8 +1594,7 @@ class MeetingArchive:
                 or len({item.get("voice_id") for item in far if item.get("voice_id")}) > 1):
             return
         host = hosts.pop()
-        speakers = _json(Path(str(detail.get("recording_dir") or "")) / "speakers.json", {})
-        me = str(((speakers.get("speakers") or {}).get("me") or {}).get("name") or "") if isinstance(speakers, dict) else ""
+        me, _ = recorder_names(detail.get("recording_dir"))
         mine = {me, (detail.get("speaker_names") or {}).get("self"),
                 *(str(item.get("speaker") or "") for item in detail.get("transcript", [])
                       if item.get("source") == "microphone")}
@@ -1917,7 +1932,9 @@ class MeetingArchive:
 
             with self.lock:
                 fresh = self.report_detail(meeting_id)
-                if fresh and self.source_signature(fresh) != source_signature and attempt < 2:
+                current = not fresh or (fresh.get("raw_signature") == detail.get("raw_signature")
+                                        and self.source_signature(fresh) == source_signature)
+                if not current and attempt < 2:
                     printed.unlink(missing_ok=True)
                     continue  # The meeting changed while Chrome printed: print the new text.
                 if pdf_error:
@@ -1940,7 +1957,6 @@ class MeetingArchive:
                 ready_at = _date(str(meta.get("ready_at") or ""))
                 ready_epoch = ready_at.timestamp() if ready_at else None
                 # Never send text older than what is on disk now (the last print attempt keeps it).
-                current = not fresh or self.source_signature(fresh) == source_signature
                 # The gate check and the "sending" mark in one step: a Hold after it answers "sending".
                 taken = (self.after.begin_send(identity, ready_epoch)
                          if deliver and not meta.get("delivery_on_request") and ready and current else None)
@@ -2048,6 +2064,7 @@ class MeetingArchive:
             "telegram_status": str(previous_report.get("telegram_status") or "not_configured"),
             "gmail_message_id": previous_report.get("gmail_message_id"),
             "source_signature": source_signature,
+            "raw_signature": detail.get("raw_signature"),
             "generated_while_recording": not self._ready_for_delivery(detail),
         }
         # Past the delivery window nothing is sent on its own, also after a
@@ -2520,36 +2537,7 @@ class MeetingArchive:
         if detail.get("remote_attendees"):  # the roster shows invitees (MEETONTRACK-197); absent keeps old signatures
             material["remote_attendees"] = detail["remote_attendees"]
 
-        def digest():
-            return hashlib.sha256(json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-
-        saved = (detail.get("report") or {}).get("source_signature")
-        frames = detail.get("frames", [])
-        if not any(frame.get("original_labels") for frame in frames):
-            return digest()
-        if saved and digest() == saved:
-            return saved  # A report already signed with display labels.
-        original = {}
-        for frame, shown in zip(material["frames"], frames):
-            frame.update(shown.get("original_labels", {}))
-            for name, raw in zip(shown.get("participant_labels") or [], frame.get("participant_labels") or []):
-                if name != raw:
-                    original[name] = raw
-            if shown.get("speaker") and shown["speaker"] != frame.get("speaker"):
-                original[shown["speaker"]] = frame.get("speaker")
-        signature = digest()
-        if saved and signature != saved and original:
-            # Legacy reports also used the uncorrected spelling for the speaker and its name-based ID.
-            for i, line in enumerate(material["segments"]):
-                if line.get("speaker_confidence") in TILE_SPEAKERS and (raw := original.get(line.get("speaker"))):
-                    old = {**line, "speaker": raw, "speaker_label": raw}
-                    old["speaker_id"] = base_speaker(old)[0]
-                    material["segments"][i] = old
-            if settled:
-                material["fact_checks"] = with_speakers(settled, material["segments"])
-            if digest() == saved:
-                return saved
-        return signature
+        return _digest(material)
 
     def _markers(self) -> list[Path]:
         return (self.recording_locations.markers() if self.recording_locations
@@ -2585,12 +2573,15 @@ class MeetingArchive:
         if not isinstance(report, dict) or report.get("report_missing"):
             # A lost report is created again only when the person asks: it is sent too.
             return False
-        return bool(report.get("generated_while_recording")) or (
-            report.get("source_signature") != self.source_signature(detail)
-        )
+        return bool(report.get("generated_while_recording")) or not self.report_matches(detail, report)
 
     def report_matches(self, detail: dict, meta: dict) -> bool:
         """The stored PDF was made from the meeting's current text (MEETONTRACK-94)."""
+        if meta.get("raw_signature") and detail.get("raw_signature"):
+            if meta["raw_signature"] != detail["raw_signature"]:
+                return False
+            if _went(meta):
+                return True
         return meta.get("source_signature") == self.source_signature(detail)
 
     def _ready_for_delivery(self, detail: dict) -> bool:
@@ -3441,7 +3432,7 @@ class MeetingArchive:
         zoom = [frame for frame in detail.get("frames") or [] if frame.get("participant_platform") == "zoom"]
         if zoom:
             owners = self.meeting_owners(detail)
-            aliases = self._tile_names(detail, detail.get("transcript", []), owners)
+            aliases = self._tile_names(detail, detail.get("transcript", []))
             heard += [name for name, count in zoom_label_counts(zoom, owners, aliases).items()
                       if count >= 2 and self._known_speaker(name) and name not in heard]
         attendees += [name for name in heard if name not in attendees]
@@ -3570,7 +3561,7 @@ class MeetingArchive:
             owners = [*owners, saved]
         frames = detail.get("frames", [])
         segments = detail.get("transcript", [])
-        aliases = cls._tile_names(detail, segments, owners)
+        aliases = cls._tile_names(detail, segments)
         spellings = Counter(n.casefold() for n in set(aliases.values()))
 
         def person(name: str) -> dict:
@@ -3828,9 +3819,7 @@ class MeetingArchive:
         # Live snapshots do not carry the edits saved in meeting.json.
         if "speaker_names" not in detail and detail.get("meeting_id"):
             saved = self._meeting_header(self.archive_root / _safe(detail["meeting_id"]) / "meeting.json").get("self_name")
-        directory = detail.get("recording_dir")
-        speakers = _json(Path(directory) / "speakers.json", {}) if directory else {}
-        me = str(((speakers.get("speakers") or {}).get("me") or {}).get("name") or "") if isinstance(speakers, dict) else ""
+        me, _ = recorder_names(detail.get("recording_dir"))
         owners = [saved, me, *self.owner_names()]
         owners.extend(s.get("speaker") for s in detail.get("segments", detail.get("transcript", []))
                       if s.get("source") == "microphone")
@@ -3928,7 +3917,7 @@ class MeetingArchive:
             "URL": "Ссылки", "PRODUCT": "Продукты", "SERVICE": "Сервисы",
         }
         priority = ["DECISION", "COMMITMENT", "RISK", "ASK", "FACT", "HISTORY"]
-        participants, main_speaker = self._front_participants(detail, self.owner_names())
+        participants, main_speaker = self._front_participants(detail, self.meeting_owners(detail))
         active_tiles = Counter(
             str(item.get("speaker") or "").strip()
             for item in detail.get("frames", [])

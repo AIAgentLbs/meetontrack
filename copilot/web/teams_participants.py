@@ -38,10 +38,11 @@ def teams_one_to_one_name(frames: list[dict]) -> str:
     relevant = [frame for frame in frames if frame.get("participant_platform") == "teams"]
     if any(len(set(frame.get("participant_labels") or [])) > 1 for frame in relevant):
         return ""
-    counts = Counter(name for frame in relevant for name in frame.get("participant_labels", []))
+    counts = Counter(name for frame in relevant for name in set(frame.get("participant_labels") or []))
     if not counts:
         return ""
     name = counts.most_common(1)[0][0]
-    if any(SequenceMatcher(None, name.casefold(), other.casefold()).ratio() < .90 for other in counts):
+    if any(times >= 2 or SequenceMatcher(None, name.casefold(), other.casefold()).ratio() < .90
+           for other, times in counts.items() if other != name):
         return ""
-    return name if sum(name in frame.get("participant_labels", []) for frame in relevant) >= 2 else ""
+    return name if counts[name] >= 2 else ""

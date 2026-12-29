@@ -286,19 +286,46 @@ class FrameRelevanceTests(unittest.TestCase):
         self.assertEqual((item["speaker"], item["participant_labels"]), ("", []))
         self.assertIn("Launch Outline", item["visual_text"])
 
-    def test_highlighted_meet_guest_survives_screen_sharing_without_invitees(self):
+    def test_shared_meet_outline_is_not_evidence_of_a_person(self):
+        from PIL import Image, ImageDraw
+
+        caption = "Project Timeline"
+        self.observations = [{"text": name, "x": x, "y": .17, "width": .1}
+                             for x, name in [(.2, "Project Plan"), (.53, caption)]]
+        image = Image.new("RGB", (1000, 600), "white")
+        ImageDraw.Draw(image).rectangle((500, 100, 900, 500), outline=(168, 191, 227), width=4)
+        path = self.root / "diagram.png"
+        image.save(path)
+        self.assertEqual(server.meet_active_speaker(path, self.observations), caption)
+        self.ai.run.return_value.text = '{"kind":"shared","shared_screen":true,"reason":"diagram"}'
+        with patch.object(server, "meet_active_speaker", return_value=caption):
+            item = self.capture()
+        self.assertFalse(item["speaker"])
+        legacy = dict(item, speaker=caption, speaker_confidence="meet-active-tile")
+        self.assertFalse(server.MeetingArchive._front_participants({"frames": [legacy]})[0])
+
+    def test_negative_share_verdict_keeps_tiles_despite_caption(self):
+        self.window = dict(CHROME, title="Microsoft Teams")
+        self.observations = [{"text": "teams.live.com/light-meetings/launch", "y": .92},
+                             {"text": "This is presenting a challenge", "y": .43},
+                             {"text": "Lina Mossvale", "x": .05, "y": .1, "width": .1}]
+        self.ai.run.return_value.text = '{"kind":"participants","shared_screen":false,"reason":"participants"}'
+        self.assertEqual(self.capture()["participant_labels"], ["Lina Mossvale"])
+
+    def test_shared_meet_guest_needs_independent_evidence(self):
         guest = "Lina Mossvale"
         self.observations = [{"text": name, "x": x, "y": .12, "width": .1}
                              for x, name in [(.05, "Tavi Quill"), (.5, guest)]]
         self.ai.run.return_value.text = '{"kind":"shared","shared_screen":true,"reason":"diagram"}'
         with patch.object(server, "meet_active_speaker", return_value=guest):
-            first = self.capture()
+            first = self.capture(remote_attendees=[guest])
             self.observations.append({"text": "Guest is presenting", "y": .92})
-            second = self.frames._people_from_frame(self.root / "image", CHROME, self.observations, {})
+            second = self.frames._people_from_frame(self.root / "image", CHROME, self.observations,
+                                                    {"speaker_names": {"remote-1": guest}})
         self.assertEqual((first["speaker"], first["speaker_confidence"], first["participant_labels"]),
                          (guest, "meet-active-tile", []))
         self.assertEqual(second, (guest, "meet-active-tile", [], "meet"))
-        people, _ = server.MeetingArchive._front_participants({"frames": [first, dict(first, id="second")]})
+        people, _ = server.MeetingArchive._front_participants({"frames": [first], "remote_attendees": [guest]})
         self.assertEqual([p["name"] for p in people], [guest])
 
     def test_missing_share_flag_never_turns_a_diagram_into_a_speaker(self):

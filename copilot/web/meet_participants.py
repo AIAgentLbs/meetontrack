@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from difflib import SequenceMatcher
 from pathlib import Path
+
+from zoom_participants import owner_tiles
 
 
 _UI_WORDS = (
@@ -126,20 +127,14 @@ def meet_active_speaker(path: Path, observations: list[dict]) -> str:
 def meet_one_to_one_name(frames: list[dict], owner_names: list[str]) -> str:
     """The one Meet account on screen that is not the owner's own tile, seen in at least two frames
     (MEETONTRACK-262). The owner's tile reads like a send-as name ("Michael S" read as "Michaers")."""
-    def mine(label: str) -> bool:
-        return any(SequenceMatcher(None, label.casefold(), name.casefold()).ratio() >= .75 for name in owner_names)
+    mine = owner_tiles((name for frame in frames for name in frame.get("participant_labels") or []), owner_names)
     counts = Counter()
     for frame in frames:
         if frame.get("participant_platform") != "meet":
             continue
-        guests = {label for label in frame.get("participant_labels") or [] if not mine(label)}
+        guests = {label for label in frame.get("participant_labels") or [] if label.casefold() not in mine}
         if len(guests) > 1:
             return ""
         counts.update(guests)
-    if not counts:
-        return ""
-    name, seen = counts.most_common(1)[0]
-    if any(SequenceMatcher(None, name.casefold(), other.casefold()).ratio() < .90
-           for other, times in counts.items() if times >= 2):
-        return ""
-    return name if seen >= 2 else ""
+    repeated = [name for name, seen in counts.items() if seen >= 2]
+    return repeated[0] if len(repeated) == 1 else ""

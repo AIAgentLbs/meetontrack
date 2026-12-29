@@ -40,7 +40,7 @@ class ZoomParticipantTests(unittest.TestCase):
         self.assertEqual(dict(zoom_participants.zoom_label_counts(frames, ["Oleg Petrov"])), {"Anna Smirnova": 2})
         shared = {"shared_screen": True, "speaker": "Vera Orlova", "participant_labels": ["Quarterly Plan"]}
         names = lambda how: zoom_participants.tile_names([{**shared, "speaker_confidence": how}])
-        self.assertEqual(names("meet-active-tile"), {"Vera Orlova": "Vera Orlova", "Quarterly Plan": ""})
+        self.assertEqual(names("meet-active-tile"), {"Vera Orlova": "", "Quarterly Plan": ""})
         self.assertEqual(names("visual-active-speaker")["Vera Orlova"], "")
 
     def test_desktop_gallery(self):
@@ -97,9 +97,91 @@ class ZoomParticipantTests(unittest.TestCase):
 
     def test_a_window_title_is_not_a_tile_or_a_speaker(self):
         title = "Sample Window"
-        detail = {"frames": [dict(frame(title, GUEST), window_title=title, speaker=title)] * 2}
+        detail = {"frames": [dict(frame(GUEST), window_title=title, speaker=title)] * 2}
         people, _ = MeetingArchive._front_participants(detail)
         self.assertEqual([p["name"] for p in people], [GUEST])
+
+    def test_title_speaker_cannot_cancel_an_independent_tile(self):
+        frames = [dict(frame(OWNER, GUEST), window_title=GUEST, speaker=GUEST)] * 2
+        line, = self.annotate(frames, {})
+        self.assertEqual(line.get("speaker"), GUEST)
+        self.assertEqual(zoom_label_counts(frames, [OWNER]), {GUEST: 2})
+
+    def test_only_the_exact_owner_leaves_a_group_of_similar_names(self):
+        near = OWNER + "e"
+        for platform in ("zoom", "meet"):
+            with self.subTest(platform=platform):
+                frames = [dict(frame(OWNER, near, OTHER), participant_platform=platform)] * 2
+                self.assertFalse(self.annotate(frames, {})[0].get("speaker"))
+
+    def test_teams_guest_is_not_respelled_as_the_owner(self):
+        near = OWNER + "e"
+        frames = [dict(frame(near), participant_platform="teams")] * 2
+        self.assertEqual(self.annotate(frames, {})[0].get("speaker"), near)
+        mic, guest = self.annotate(frames, {"source": "microphone", "speaker": OWNER,
+                                            "speaker_identity": "manual"}, {})
+        self.assertEqual((mic["speaker"], guest.get("speaker")), (OWNER, near))
+
+    def test_archive_gets_raw_legacy_labels_even_after_a_live_poll(self):
+        self.frames.items = [{"meeting_id": "pilot", "speaker": GUEST + ".",
+                              "speaker_confidence": "zoom-floating-speaker"}]
+        self.assertEqual(self.frames.snapshot("pilot")[0]["speaker"], GUEST)
+        self.assertEqual(self.frames.archive_items()[0]["speaker"], GUEST + ".")
+
+    def test_similar_recurring_guests_do_not_name_a_turn(self):
+        for platform in ("meet", "teams", "zoom"):
+            with self.subTest(platform=platform):
+                frames = [dict(frame(name), participant_platform=platform)
+                          for name in ("Rin Ashbell", "Orin Ashbell")] * 2
+                self.assertFalse(self.annotate(frames, {})[0].get("speaker"))
+
+    def test_recorder_manual_name_survives_live_annotation_and_final_import(self):
+        start = "2026-12-19T10:00:00Z"
+        near = OWNER + "e"
+        for platform in ("zoom", "meet", "teams"):
+            with self.subTest(platform=platform):
+                directory = self.root / "recordings" / platform
+                directory.mkdir(parents=True)
+                (directory / "meta.json").write_text(json.dumps({"started": start}))
+                (directory / "speakers.json").write_text(json.dumps({"speakers": {
+                    "me": {"name": OWNER}, "them": {"name": near, "source": "manual"}}}))
+                (directory / "transcript.json").write_text(json.dumps({"engine": "fixture", "segments": [
+                    {"speaker": "them", "text": "Hi", "start_ms": 0, "end_ms": 1000}]}))
+                call = {"version": 1, "source": "fixture", "meeting_id": platform, "recording_dir": str(directory), "status": "finished",
+                        "started_at": start, "segments": []}
+                live = directory / "live.json"
+                live.write_text(json.dumps(call))
+                state = server.TranscriptState(live)
+                archive = MeetingArchive(self.root / "recordings", self.root / "archive", self.root / "reports",
+                                         self.root, transcript_annotator=self.frames.annotate)
+                self.frames.items = [dict(frame(OTHER), participant_platform=platform, meeting_id=platform)] * 2
+                archive.frames_provider = self.frames.archive_items
+                with patch.object(server, "ARCHIVE", archive), patch.object(server, "capture_mentions"):
+                    state.refresh()
+                    self.assertTrue(archive.import_final_transcript(call))
+                    saved = json.loads((archive.archive_root / platform / "meeting.json").read_text())
+                    self.assertEqual(saved["segments"][0]["speaker"], near)
+                    self.assertEqual(self.frames.annotate(state.snapshot())["segments"][0]["speaker"], near)
+                    self.assertEqual(archive.detail(platform)["transcript"][0]["speaker"], near)
+                    (directory / "speakers.json").write_text(json.dumps({"speakers": {
+                        "me": {"name": OWNER}, "them": {"name": GUEST, "source": "manual"}}}))
+                    state.refresh()
+                    updated = archive.annotate_speakers(self.frames.annotate(state.snapshot()))
+                    self.assertEqual(updated["segments"][0]["speaker"], GUEST)
+                    self.assertTrue(archive.import_final_transcript(saved))
+                    self.assertEqual(archive.detail(platform)["transcript"][0]["speaker"], GUEST)
+
+    def test_zoom_report_uses_the_same_recorder_owner_as_the_transcript(self):
+        archive = MeetingArchive(self.root / "recordings", self.root / "archive", self.root / "reports", self.root)
+        (self.root / "speakers.json").write_text(json.dumps({"speakers": {"me": {"name": OWNER}}}))
+        near = OWNER + "e"
+        archive.frames_provider = lambda: [dict(frame(OWNER), id=str(i)) for i in range(2)]
+        server._atomic_json(archive.archive_root / "pilot/meeting.json", {
+            "meeting_id": "pilot", "recording_dir": str(self.root),
+            "segments": [{"source": "system", "text": "Hi", "speaker": near, "speaker_confidence": "recorder-naming"}]})
+        detail = archive.report_detail("pilot")
+        self.assertEqual(detail["transcript"][0]["speaker"], near)
+        self.assertRegex(archive._report_html(detail, []), f'class="main-speaker">[^<]*<strong>{near}</strong>')
 
     def test_saved_self_and_guest_tile_matching_the_window_title(self):
         archive = MeetingArchive(*(self.root / name for name in ("recordings", "archive", "reports", "config")))
