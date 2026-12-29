@@ -4,6 +4,8 @@ import json
 import subprocess
 import tempfile
 import unittest
+
+import zoom_participants
 from pathlib import Path
 from unittest.mock import patch
 
@@ -33,11 +35,95 @@ class ZoomParticipantTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.frames = server.MeetingFrames(self.root / "frames.json")
 
+    def test_misread_owner_tile_and_marked_speaker_of_a_shared_screen(self):
+        frames = [{"participant_platform": "zoom", "participant_labels": ["Oleg Petrcw", "Anna Smirnova"]}] * 2
+        self.assertEqual(dict(zoom_participants.zoom_label_counts(frames, ["Oleg Petrov"])), {"Anna Smirnova": 2})
+        shared = {"shared_screen": True, "speaker": "Vera Orlova", "participant_labels": ["Quarterly Plan"]}
+        names = lambda how: zoom_participants.tile_names([{**shared, "speaker_confidence": how}])
+        self.assertEqual(names("meet-active-tile"), {"Vera Orlova": "Vera Orlova", "Quarterly Plan": ""})
+        self.assertEqual(names("visual-active-speaker")["Vera Orlova"], "")
+
     def test_desktop_gallery(self):
         observations = TOOLBAR + [chip(OWNER, .04, .51), chip("🔇 " + GUEST, .52, .514),
                                   chip("Share Screen"), chip("Room 12"), chip("Talking: " + OTHER),
                                   chip("Quarterly Goals", .31, .37), chip("Project Overview", .03, .12, .42)]
         self.assertEqual(zoom_tiles(observations)[0], [OWNER, GUEST])
+
+    def test_tile_edges_and_distinct_initials(self):
+        labels = ["/ " + GUEST + ".", "% " + OTHER + " —", "Ivan P.", "Ivan K."]
+        rows = [chip(name, .03 + i * .22, .45) for i, name in enumerate(labels)]
+        self.assertEqual(zoom_tiles(TOOLBAR + rows)[0], [GUEST, OTHER, "Ivan P.", "Ivan K."])
+
+    def test_frequent_spelling_across_chips_highlights_and_voice_map(self):
+        for name in (GUEST, "Лира Светолес"):
+            variants = [name + "x", name[:-1] + "z", "/ " + name, name + ".", "% " + name + "-"]
+            frames = [dict(frame(variant, OTHER), speaker=variant, speaker_confidence="visual-active-speaker")
+                      for variant in variants]
+            lines = [{"source": "system", "speaker": variant, "speaker_confidence": "visual-voice-map",
+                      "text": "words"} for variant in variants]
+            people, main = MeetingArchive._front_participants({"frames": frames, "transcript": lines})
+            self.assertEqual([(p["name"], p["speech"]) for p in people], [(name, 25), (OTHER, 0)])
+            self.assertEqual(main, name)
+            self.assertEqual(zoom_label_counts(frames), {name: 5, OTHER: 5})
+            self.assertEqual(lines[0]["speaker"], variants[0])
+
+    def test_authoritative_spelling_wins_even_for_a_silent_guest_and_reaches_crm(self):
+        typo = GUEST[:-1] + "a"
+        detail = {"meeting_id": "pilot", "remote_attendees": [GUEST],
+                  "frames": [frame(typo, OTHER + "."), frame(typo, OTHER + "-")]}
+        people, _ = MeetingArchive._front_participants(detail)
+        self.assertEqual({p["name"] for p in people}, {GUEST, OTHER})
+        archive = MeetingArchive(*(self.root / name for name in ("recordings", "archive", "reports", "config")))
+        with patch.object(archive.delivery_settings, "twenty_client"), patch("twenty_crm.deliver") as deliver:
+            archive._deliver_twenty(detail, {}, None, lambda: None)
+        self.assertCountEqual(deliver.call_args.kwargs["attendees"], [GUEST, OTHER])
+
+    def test_near_names_and_co_visible_last_letters_are_separate(self):
+        near = GUEST[:-1] + "a"
+        labels = ["Anna", "Anya", "Anne", "Annal", "Ivan P.", "Ivan K.", "Ира", "Иря", "Иван К.", "Иван П."]
+        frames = [frame(name) for name in labels] * 2 + [frame(GUEST, near)] * 2 + [frame(GUEST)]
+        self.assertEqual(set(zoom_label_counts(frames)), {*labels, GUEST, near})
+        ambiguous = {"remote_attendees": [GUEST, near], "frames": [frame(GUEST[:-1] + "z")] * 2}
+        people, _ = MeetingArchive._front_participants(ambiguous)
+        self.assertEqual(len(people), 3)
+
+    def test_conflicting_names_on_a_shared_voice_are_not_a_person(self):
+        lines = [{"source": "system", "voice_id": "remote-1", "speaker": name, "text": text,
+                  "speaker_confidence": "visual-active-speaker"} for name, text in [(GUEST, "a" * 80), (OTHER, "b" * 20)]]
+        detail = {"frames": [frame(GUEST, OTHER)] * 2, "transcript": lines}
+        people, main = MeetingArchive._front_participants(detail)
+        self.assertEqual({p["name"] for p in people}, {GUEST, OTHER})
+        self.assertEqual(main, "Не определен по записи")
+
+    def test_a_window_title_is_not_a_tile_or_a_speaker(self):
+        title = "Sample Window"
+        detail = {"frames": [dict(frame(title, GUEST), window_title=title, speaker=title)] * 2}
+        people, _ = MeetingArchive._front_participants(detail)
+        self.assertEqual([p["name"] for p in people], [GUEST])
+
+    def test_old_shares_cannot_vote_for_an_account_or_a_voice(self):
+        for platform in ("zoom", "teams", "meet"):
+            share = dict(frame("Launch Outline", "Sample Window"), participant_platform=platform,
+                         visual_text="View Options\nLaunch Outline", speaker="Launch Outline",
+                         speaker_confidence="visual-active-speaker")
+            lines = [{"source": "system", "speaker": "Launch Outline", "speaker_confidence": "visual-voice-map",
+                      "text": "speech"}]
+            detail = {"frames": [share] * 2, "transcript": lines}
+            self.assertEqual(MeetingArchive._front_participants(detail), ([], "Не определен по записи"))
+            self.assertFalse(zoom_label_counts(detail["frames"]))
+        legacy = {"meeting_id": "pilot", "visual_text": "View Options\nLaunch Outline"}
+        self.assertFalse(self.annotate([legacy], lines[0])[0].get("speaker"))
+
+    def test_calendar_spelling_reaches_archived_frames_and_speech_without_editing_the_index(self):
+        typo = GUEST[:-1] + "a"
+        frames = [frame(typo, OTHER)] * 2
+        line = {"source": "system", "text": "words", "speaker": typo, "speaker_confidence": "visual-voice-map"}
+        archive = MeetingArchive(*(self.root / name for name in ("recordings", "archive", "reports", "config")))
+        result = archive.annotate_speakers({"meeting_id": "pilot", "remote_attendees": [GUEST],
+                                            "frames": frames, "segments": [line]})
+        self.assertEqual(result["segments"][0]["speaker_label"], GUEST)
+        self.assertEqual(result["frames"][0]["participant_labels"], [GUEST, OTHER])
+        self.assertEqual(frames[0]["participant_labels"], [typo, OTHER])
 
     def test_panel_controls_cropped_prefixes_and_roles(self):
         controls = ["Invite", "Mute All", "Unmute All", "Ask All to Unmute", "Rename", "More",
@@ -107,7 +193,7 @@ class ZoomParticipantTests(unittest.TestCase):
                 patch.object(self.frames, "_speaker_from_frame", return_value=("", "")), \
                 patch.object(server, "WINDOW_FINDER", helper), patch.object(server, "FRAME_INSPECTOR", helper), \
                 patch.object(server.subprocess, "run", side_effect=run), patch.object(server.AI, "resolve") as resolve, \
-                patch.object(server, "frame_relevance", return_value=(True, "meeting")), patch.object(server, "MEETING_CHAT"):
+                patch.object(server, "frame_relevance", return_value=("participants", "meeting")), patch.object(server, "MEETING_CHAT"):
             resolve.return_value.state = "ready"
             self.frames.capture({"meeting_id": "pilot"})
         saved = self.frames.snapshot("pilot")[0]

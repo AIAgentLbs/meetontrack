@@ -4,6 +4,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from archive import MeetingArchive
 
@@ -38,6 +39,55 @@ class RecorderNoteTests(unittest.TestCase):
             "В выступление войдет архитектура системы."])
         self.assertEqual(self.archive.report_next_steps(self.detail), [
             "Борис: прислать список вопросов до пятницы.", "Анна: следить за чатом."])
+
+    def test_talk_uses_key_points_and_actual_qa_before_closing_business(self):
+        (self.recording / "summary.md").write_text(
+            "## Topic\nWater storage\n## Points\n- Clay slows drainage.\n- Sand drains quickly.\n"
+            "## Decisions\n- End early.\n", encoding="utf-8")
+        self.detail.update(duration_seconds=8160, transcript=[
+            {"source": "system", "voice_id": "remote-1", "text": "a" * 80000},
+            {"source": "system", "voice_id": "remote-2", "text": "b" * 20000}],
+            journal=[{"category": "OPEN_QUESTION", "text": "Which soil?", "question": "Which soil for herbs?",
+                      "answer_quote": "Use sandy soil.", "status": "resolved"},
+                     {"category": "DECISION", "text": "Close the room."}])
+        summary = self.archive.report_summary(self.detail)
+        self.assertEqual(summary[:2], ["Clay slows drainage.", "Sand drains quickly."])
+        self.assertIn("Which soil for herbs?", summary[2])
+        self.assertIn("Use sandy soil.", summary[2])
+        self.detail["transcript"][0]["text"] = "a" * 20000
+        self.assertEqual(self.archive.report_summary(self.detail), ["Close the room."])
+
+    def test_talk_without_recorder_note_uses_the_whole_journal_and_respects_edits(self):
+        self.detail.update(transcript=[{"source": "microphone", "text": "a" * 90000}],
+                           journal=[{"category": "FACT", "text": text} for text in
+                                    ("На экране: sample", "Early thesis.", "Example.", "Middle thesis.",
+                                     "Detail.", "Goodbye.")])
+        self.detail["journal"].append({"category": "INCOMING_QUESTION", "text": "Any limits?",
+                                       "answer": "Only in winter.", "reply": "Invented suggestion."})
+        summary = self.archive.report_summary(self.detail)
+        self.assertEqual(summary[:2], ["Early thesis.", "Middle thesis."])
+        self.assertIn("Only in winter.", summary[2])
+        self.assertNotIn("Invented suggestion.", summary[2])
+        self.detail["after_edits"] = {"summary": "Reviewed."}
+        self.assertEqual(self.archive.report_summary(self.detail), ["Reviewed."])
+
+    def test_contiguous_recordings_keep_earlier_points_invitees_and_audio_warnings(self):
+        later = self.recording / "later"
+        later.mkdir()
+        pieces = {}
+        for directory, point in [(self.recording, "Opening thesis."), (later, "Second thesis.")]:
+            (directory / "summary.md").write_text(f"## Topic\nSoil\n## Points\n- {point}\n")
+            pieces[directory.name] = {"meeting_id": directory.name, "source_title": "Soil",
+                                      "recording_dir": str(directory),
+                                      "transcript": [{"source": "microphone", "text": point * 200}]}
+        pieces["call"].update(remote_attendees=["Tavi Quill"], capture_warnings=[{"reason": "system-audio-lost"}])
+        with patch.object(self.archive, "detail", side_effect=pieces.get), \
+                patch.object(self.archive, "_continuous_chain", return_value=list(pieces.values())):
+            detail = self.archive.report_detail("later")
+        people, main = self.archive._front_participants(detail)
+        self.assertEqual([p["name"] for p in people], ["Tavi Quill"])
+        self.assertEqual(main, "Не определен по записи")
+        self.assertEqual(self.archive.report_summary(detail), ["Opening thesis.", "Second thesis."])
 
     def test_report_waits_briefly_for_the_note(self):
         self.assertFalse(self.archive._summary_wait(self.detail), "no summarizer, no wait")

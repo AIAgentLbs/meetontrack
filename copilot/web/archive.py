@@ -39,8 +39,13 @@ from meeting_boundaries import interval_contains
 from meeting_titles import default_app
 from live_translation import echoes
 from after_state import AfterState
-from respell import original_segments, respell_segments
-from zoom_participants import ZOOM_OCR_SPEAKERS, zoom_label_counts, zoom_name, zoom_segments
+from respell import meeting_names, original_segments, respell_segments
+from zoom_participants import ZOOM_OCR_SPEAKERS, label_frames, shared_frame, tile_names, zoom_label_counts, zoom_segments
+
+try:
+    from PIL import Image, ImageChops, ImageFilter, ImageStat
+except ImportError:
+    Image = None
 
 
 ZOOM_ROOM = re.compile(r"^(.{2,80}?)['’]s Personal Meeting Room\b")
@@ -208,6 +213,8 @@ PRINT_PROFILE_PREFIX = "meeting-copilot-report-"
 REPORT_FAILURE = "report-failure.json"
 # The report as one HTML file with its frames inside, sent when no PDF can be made.
 STANDALONE_REPORT = "meeting-report.html"
+# 18 JPEGs, also when inlined as base64, leave room for text under Gmail's 20 MiB limit.
+REPORT_FRAME_BYTES = 700 * 1024
 # A finished call whose final transcript is still missing this long after it
 # ended needs attention (MEETONTRACK-94); its report keeps waiting, unsent.
 FINAL_WAIT_ATTENTION_SECONDS = 3600
@@ -331,12 +338,23 @@ class MeetingArchive:
             values[filename] = [self.event_router(item) for item in _json(self.config_root / filename, {}).get("items", [])]
         return values[filename]
 
+    @staticmethod
+    def _tile_names(detail, segments, owners):
+        names = meeting_names(detail, [])
+        names.extend(message.get("sender") for message in detail.get("meeting_chat", []))
+        return tile_names(detail.get("frames", []), [*owners, *names], segments)
+
     def annotate_speakers(self, snapshot: dict, *, not_by_id: frozenset[str] | set[str] = frozenset()) -> dict:
         if snapshot.get("capture_warnings") and not snapshot.get("report"):
             snapshot = {**snapshot, "segments": guard_lost_audio(snapshot["segments"], snapshot["capture_warnings"])}
         if snapshot.get("frames"):
-            snapshot = {**snapshot, "segments": zoom_segments(snapshot["segments"], snapshot["frames"], self.owner_names())}
-        return self.speaker_edits.annotate(snapshot, not_by_id=not_by_id)
+            owners = self.owner_names()
+            aliases = self._tile_names(snapshot, snapshot["segments"], owners)
+            snapshot = {**snapshot, "segments": zoom_segments(snapshot["segments"], snapshot["frames"], owners, aliases)}
+        annotated = self.speaker_edits.annotate(snapshot, not_by_id=not_by_id)
+        if snapshot.get("frames"):
+            label_frames(annotated["frames"], aliases)
+        return annotated
 
     @property
     def frames(self) -> list[dict]:
@@ -1501,6 +1519,11 @@ class MeetingArchive:
                     participant_names.add(name)
                     participants.append(participant)
         canonical["participants"] = participants
+        if len(chain) > 1:
+            canonical["remote_attendees"] = list(dict.fromkeys(
+                name for item in chain for name in item.get("remote_attendees") or []))
+            canonical["capture_warnings"] = [w for item in chain for w in item.get("capture_warnings") or []]
+            canonical["recording_dirs"] = [item.get("recording_dir") for item in chain]
         canonical["source_meeting_ids"] = [item["meeting_id"] for item in chain]
         # Read with the very text above: a final import racing this read cannot
         # pair a final mark with live text (MEETONTRACK-94).
@@ -1650,11 +1673,85 @@ class MeetingArchive:
 
     @staticmethod
     def _choose_frames(frames: list[dict], limit: int = 18) -> list[dict]:
-        existing = [item for item in frames if Path(str(item.get("path") or "")).is_file()]
-        if len(existing) <= limit:
-            return existing
-        indexes = {round(index * (len(existing) - 1) / (limit - 1)) for index in range(limit)}
-        return [existing[index] for index in sorted(indexes)]
+        """MEETONTRACK-198: select illustrations only. All frames still supply names."""
+        def captured(item):
+            at = _date(item.get("captured_at"))
+            return at.timestamp() if at else 0
+
+        def spread(items, count):
+            items.sort(key=captured)
+            if count <= 0:
+                return []
+            if len(items) <= count:
+                return items
+            if count == 1:
+                return items[-1:]
+            times = [captured(item) for item in items]
+            if not times[0] or times[-1] == times[0]:
+                times = range(len(items))
+            indexes = [0]
+            for slot in range(1, count - 1):
+                target = times[0] + (times[-1] - times[0]) * slot / (count - 1)
+                available = range(indexes[-1] + 1, len(items) - count + slot + 1)
+                indexes.append(min(available, key=lambda i: abs(times[i] - target)))
+            return [items[i] for i in indexes] + items[-1:]
+
+        slides, portraits, legacy = [], {}, []
+        for item in sorted(frames, key=captured):
+            kind = item.get("kind")
+            path = Path(str(item.get("path") or ""))
+            if kind == "discard" or not path.is_file():
+                continue
+            if kind not in ("shared", "participants"):
+                legacy.append(item)
+                continue
+
+            preview, sharpness = None, 0
+            if Image is not None:
+                try:
+                    with Image.open(path) as image:
+                        image.draft("RGB", (480, 270))
+                        sample = image.resize((480, 270)).convert("RGB")
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    continue
+                edges = sample.convert("L").filter(ImageFilter.FIND_EDGES)
+                sharpness = ImageStat.Stat(edges.crop((1, 1, 479, 269))).var[0]
+                if kind == "shared":
+                    preview = sample.resize((64, 36))
+
+            labels = item.get("participant_labels") or [item.get("speaker") or ""]
+            names = frozenset(" ".join(label.casefold().split()) for label in labels if isinstance(label, str) and label.strip())
+            if kind == "participants":
+                if names not in portraits or sharpness >= portraits[names][0]:
+                    portraits[names] = sharpness, item
+                continue
+
+            # A changed value matters even on visually identical slides. Ignore tile names and timers.
+            lines = (" ".join(line.split()) for line in (item.get("visual_text") or "").splitlines())
+            text = " ".join(line for line in lines if line and line.casefold() not in names
+                            and not re.fullmatch(r"\d{1,2}:\d\d(?::\d\d)?", line))
+            for i, (prior, picture, peak, _) in enumerate(slides):
+                lost_focus = sharpness < peak / 2
+                if preview is None or (text != prior and not (lost_focus and not text)):
+                    continue
+                if max(ImageStat.Stat(ImageChops.difference(preview, picture)).mean) > 3:
+                    continue
+                # Prefer the last view unless it lost focus. Compare against the sharpest, not a gradual blur.
+                if not lost_focus:
+                    slides[i] = text, picture, max(peak, sharpness), item
+                break
+            else:
+                slides.append((text, preview, sharpness, item))
+
+        shared = spread([item for _, _, _, item in slides], limit)
+        if len(shared) < len(slides):
+            print(f"report frame cap {limit}: omitted {len(slides) - len(shared)} of {len(slides)} distinct shared frames",
+                  flush=True)
+        if not slides and not portraits and len(legacy) > limit:
+            # The rule reports were printed with before frames had a kind: their files are numbered by it.
+            return [legacy[i] for i in sorted({round(n * (len(legacy) - 1) / (limit - 1)) for n in range(limit)})]
+        others = legacy + [item for _, item in portraits.values()]
+        return sorted(shared + spread(others, limit - len(shared)), key=captured)
 
     def report_gate(self, meeting_id: str) -> threading.Lock:
         with self.lock:
@@ -1770,7 +1867,25 @@ class MeetingArchive:
             for index, frame in enumerate(selected_frames, start=1):
                 source = Path(str(frame.get("path") or ""))
                 target = assets / f"frame-{index:02d}.jpg"
-                shutil.copy2(source, target)
+                image = None
+                if Image is not None:
+                    try:
+                        image = Image.open(source)
+                    except (OSError, ValueError, Image.DecompressionBombError):
+                        pass  # Older archives can contain images Pillow cannot open.
+                if image is None:
+                    shutil.copy2(source, target)
+                else:
+                    with image:
+                        if max(image.size) <= 1600 and source.stat().st_size <= REPORT_FRAME_BYTES:
+                            shutil.copy2(source, target)
+                        else:
+                            image.thumbnail((1600, 1600))
+                            image.save(target, quality=85)
+                            while target.stat().st_size > REPORT_FRAME_BYTES:
+                                image.thumbnail((image.width * 4 // 5, image.height * 4 // 5))
+                                image.save(target, quality=85)
+                target.chmod(0o600)
                 rendered_frames.append({**frame, "asset": f"assets/{target.name}"})
             document = self._report_html(detail, rendered_frames)
             html_path = report_dir / "index.html"
@@ -1804,7 +1919,7 @@ class MeetingArchive:
                     standalone.unlink(missing_ok=True)
                 meta, previous_report, previous_delivery = self._report_meta(detail, report_dir, html_path,
                                                             None if pdf_error else pdf_path,
-                                                            len(rendered_frames), source_signature,
+                                                            selected_frames, source_signature,
                                                             deliver=deliver, on_request=on_request,
                                                             pdf_error=str(pdf_error or ""))
                 ready = self._ready_for_delivery(detail)
@@ -1891,7 +2006,7 @@ class MeetingArchive:
             return {**meta, "meeting_id": detail["meeting_id"]}
         raise AssertionError("unreachable")  # The last attempt always saves.
 
-    def _report_meta(self, detail: dict, report_dir: Path, html_path: Path, pdf_path: Path | None, frames: int,
+    def _report_meta(self, detail: dict, report_dir: Path, html_path: Path, pdf_path: Path | None, frames: list[dict],
                      source_signature: str, *, deliver: bool, on_request: bool,
                      pdf_error: str = "") -> tuple[dict, dict, dict]:
         receipts = _json(report_dir / "delivery-receipts.json", {})
@@ -1914,7 +2029,8 @@ class MeetingArchive:
             "html_path": str(html_path),
             "pdf_path": str(pdf_path or ""),
             **({"pdf_error": pdf_error} if pdf_error else {}),
-            "included_frames": frames,
+            "included_frames": len(frames),
+            "included_frame_ids": [frame.get("id") for frame in frames],
             "drive_status": "pending",
             # Keep sent markers durable even if the process exits during
             # a slow Drive refresh; a restart must not resend the memo.
@@ -2380,6 +2496,7 @@ class MeetingArchive:
             "journal": detail.get("journal", []),
             "frames": [
                 {key: item.get(key) for key in ("id", "captured_at", "speaker", "participant_labels", "path")}
+                | ({"kind": item["kind"], "visual_text": item.get("visual_text")} if item.get("kind") else {})
                 for item in detail.get("frames", [])
             ],
             "chat": detail.get("meeting_chat", []),
@@ -3285,7 +3402,9 @@ class MeetingArchive:
         # Repeated remote Zoom chips also identify guests who never spoke (MEETONTRACK-197).
         zoom = [frame for frame in detail.get("frames") or [] if frame.get("participant_platform") == "zoom"]
         if zoom:
-            heard += [name for name, count in zoom_label_counts(zoom, self.owner_names()).items()
+            owners = self.owner_names()
+            aliases = self._tile_names(detail, detail.get("transcript", []), owners)
+            heard += [name for name, count in zoom_label_counts(zoom, owners, aliases).items()
                       if count >= 2 and self._known_speaker(name) and name not in heard]
         attendees += [name for name in heard if name not in attendees]
         names += heard
@@ -3364,14 +3483,54 @@ class MeetingArchive:
         name = str(value or "").strip()
         return bool(name) and not (
             name.casefold() in {"я", "me", "you", "собеседник", "собеседники", "participant", "участник", "голос не подтверждён", "голос не подтвержден", "распределить"}
-            or re.fullmatch(r"(?:спикер|speaker|remote|участник)[ -]?\d+", name, re.IGNORECASE)
+            or " / " in name or name.casefold() in {"unknown", "them", "speaker", "remote"}
+            or re.fullmatch(r"(?:спикер|speaker|remote|участник|собеседник|восстановленный голос)[ -]?\d+", name, re.IGNORECASE)
         )
 
     @classmethod
-    def _front_participants(cls, detail: dict) -> tuple[list[dict], str]:
+    def speech_leader(cls, segments: list[dict]) -> tuple[str, float]:
+        """MEETONTRACK-247: an unnamed voice can dominate a talk without identifying a person."""
+        speech = Counter()
+        names = {}
+        voices = {}
+        for item in segments:
+            size = len(str(item.get("text") or "").strip())
+            if not size:
+                continue
+            name = str(item.get("speaker") or "").strip()
+            voice = item.get("voice_id")
+            manual = item.get("speaker_identity") == "manual"
+            if item.get("source") == "microphone" and not manual:
+                key = "self"
+                names[key] = name if cls._known_speaker(name) else "Я"
+            elif (cls._known_speaker(name) and item.get("speaker_identity") != "unverified"
+                  and (manual or not item.get("shared_voice"))
+                  and item.get("speaker_confidence") not in {"calendar-one-on-one", "zoom-room-host", "spoken-mixed-block"}):
+                key = "name:" + name.casefold()
+                names[key] = name
+                if voice and not manual:
+                    voices.setdefault(voice, set()).add(key)
+            else:
+                key = f"voice:{voice}" if voice and item.get("speaker_identity") != "unverified" else ""
+            speech[key] += size
+        if not speech:
+            return "", 0
+        leader, size = speech.most_common(1)[0]
+        if not leader or list(speech.values()).count(size) > 1 or any(
+                leader in keys and len(keys) > 1 for keys in voices.values()):
+            return "", 0
+        return names.get(leader, ""), size / sum(speech.values())
+
+    @classmethod
+    def is_talk(cls, segments: list[dict]) -> bool:
+        # A long answer at the start of a conversation is not yet a talk.
+        return (sum(len(str(s.get("text") or "")) for s in segments) >= 3000
+                and cls.speech_leader(segments)[1] >= .7)
+
+    @classmethod
+    def _front_participants(cls, detail: dict, owners=()) -> tuple[list[dict], str]:
         """Only observed names and explicitly supplied contacts are shown."""
         people: dict[str, dict] = {}
-        speech_by_label: Counter[str] = Counter()
 
         def person(name: str) -> dict:
             key = name.strip().casefold()
@@ -3400,27 +3559,28 @@ class MeetingArchive:
             if "@" not in name and len(name) <= 80 and cls._known_speaker(name):
                 person(name)["seen"].add("приглашение в календаре")
 
-        for item in zoom_segments(detail.get("transcript", []), detail.get("frames", [])):
+        frames = detail.get("frames", [])
+        segments = detail.get("transcript", [])
+        aliases = cls._tile_names(detail, segments, owners)
+        segments = zoom_segments(segments, frames, owners, aliases)
+        for item in segments:
             name = str(item.get("speaker") or "").strip()
-            if name:
-                speech_by_label[name.casefold()] += len(str(item.get("text") or ""))
-            if cls._known_speaker(name):
+            if cls._known_speaker(name) and item.get("speaker_identity") != "unverified":
                 entry = person(name)
                 entry["speech"] += len(str(item.get("text") or ""))
                 entry["seen"].add("хозяин комнаты Zoom по заголовку окна"
                                   if item.get("speaker_confidence") == "zoom-room-host" else "стенограмма")
 
         accounts = Counter()
-        for item in detail.get("frames", []):
-            name = str(item.get("speaker") or "").strip()
-            if item.get("speaker_confidence") in ZOOM_OCR_SPEAKERS or item.get("participant_platform") == "zoom":
-                name = zoom_name(name)
+        for item in frames:
+            name = aliases.get(item.get("speaker"), "")
             if cls._known_speaker(name):
                 person(name)["seen"].add("активная плитка Meet" if item.get("speaker_confidence") == "meet-active-tile" else "кадр встречи")
-            if item.get("participant_platform") != "zoom":
+            if item.get("participant_platform") != "zoom" and not shared_frame(item):
                 platform = "Teams" if item.get("participant_platform") == "teams" else "Meet"
-                accounts.update({(platform, str(label).strip()) for label in item.get("participant_labels", []) if label})
-        for label, count in zoom_label_counts(detail.get("frames", [])).items():
+                accounts.update({(platform, aliases[label]) for label in item.get("participant_labels") or []
+                                 if isinstance(label, str) and aliases.get(label)})
+        for label, count in zoom_label_counts(frames, aliases=aliases).items():
             accounts["Zoom", label] = count
         for (platform, label), count in accounts.items():
             if count >= 2 and cls._known_speaker(label):
@@ -3447,14 +3607,10 @@ class MeetingArchive:
                 entry["seen"].add("имя звучит в разговоре")
 
         ranked = sorted(people.values(), key=lambda item: (-item["speech"], item["name"].casefold()))
-        spoken = [item for item in ranked if item["speech"] > 0]
-        main = (
-            spoken[0]["name"]
-            if not detail.get("capture_warnings") and spoken
-            and spoken[0]["speech"] >= max(speech_by_label.values(), default=0)
-            else "Не определен по записи"
-        )
-        return ranked, main
+        main, _ = cls.speech_leader(segments)
+        if main == "Я":
+            main = (detail.get("speaker_names") or {}).get("self") or main
+        return ranked, main if main and not detail.get("capture_warnings") else "Не определен по записи"
 
     @staticmethod
     def _fact_checks_html(items: list[dict], esc) -> str:
@@ -3569,6 +3725,31 @@ class MeetingArchive:
         if edited is not None:
             return edited
         groups = self._journal_groups(detail)
+        if self.is_talk(detail.get("transcript", [])):
+            # MEETONTRACK-247: the recorder merges the whole talk. The journal's tail is often just housekeeping.
+            points, questions = [], []
+            if not detail.get("explicit_boundary"):
+                for directory in detail.get("recording_dirs") or [detail.get("recording_dir")]:
+                    note = self._recorder_note({"recording_dir": directory})
+                    if len(note) > 1:
+                        points.extend(re.sub(r"^(?:[-*•]|\d+[.)])\s+", "", line) for line in note[1])
+            if not points:
+                points = [item.get("text") for item in groups.get("FACT", []) if item.get("source") != "screen"
+                          and not re.search(r"(?:На экране|Источник:\s*OCR)", str(item.get("text") or ""), re.I)]
+            for item in detail.get("journal", []):
+                if item.get("category") in {"OPEN_QUESTION", "INCOMING_QUESTION"}:
+                    question = item.get("question") or item.get("text") or ""
+                    answer = item.get("answer") or item.get("answer_quote") or ""
+                    if question:
+                        questions.append(f"{question} {answer}".strip())
+            points = list(dict.fromkeys(filter(None, (self._brief_line(p, 240) for p in points))))
+            if points or questions:
+                # Spread the existing three lines across the talk, reserving room for audience questions.
+                count = min(len(points), 2 if questions else 3)
+                brief = [points[i * len(points) // count] for i in range(count)]
+                if questions:
+                    brief.append(self._brief_line(" ".join(dict.fromkeys(questions)), 240))
+                return brief
         brief = []
         for category in ("DECISION", "FACT", "COMMITMENT"):
             for item in groups.get(category, [])[-2:]:
@@ -3609,7 +3790,7 @@ class MeetingArchive:
         owners = [detail.get("speaker_names", {}).get("self"), me, *self.owner_names()]
         owners.extend(s.get("speaker") for s in detail.get("transcript", []) if s.get("source") == "microphone")
         owners = [name.strip() for name in owners if self._known_speaker(name)]
-        ranked, _ = self._front_participants(detail)
+        ranked, _ = self._front_participants(detail, owners)
         # Old recordings may have no self label. Only use a Zoom host also seen off the far track.
         source = detail.get("source_title") or detail.get("title") or ""
         if not owners and (host := re.fullmatch(r"(.+)['’]s Zoom Meeting", source.removesuffix(" 🔊"), re.I)):
@@ -3699,7 +3880,7 @@ class MeetingArchive:
             "URL": "Ссылки", "PRODUCT": "Продукты", "SERVICE": "Сервисы",
         }
         priority = ["DECISION", "COMMITMENT", "RISK", "ASK", "FACT", "HISTORY"]
-        participants, main_speaker = self._front_participants(detail)
+        participants, main_speaker = self._front_participants(detail, self.owner_names())
         active_tiles = Counter(
             str(item.get("speaker") or "").strip()
             for item in detail.get("frames", [])
@@ -3750,6 +3931,21 @@ class MeetingArchive:
                     topics.append(line)
         topic_items = "".join(f"<li>{esc(line)}</li>" for line in topics[:4])
 
+        portraits, slides, gallery = [], [], []
+        for item in frames:
+            at = _date(item.get("captured_at"))
+            figure = (
+                f'<figure><img src="{esc(item["asset"])}" alt="Кадр встречи">'
+                f'<figcaption>{esc(item.get("speaker") or item.get("window_title") or "Кадр встречи")} · '
+                f'{at.astimezone().strftime("%H:%M:%S") if at else "Время неизвестно"}</figcaption></figure>'
+            )
+            if item.get("kind") == "participants":
+                portraits.append(figure)
+            elif item.get("kind") == "shared" and at and detail["transcript"]:
+                slides.append((at.timestamp(), figure))
+            else:
+                gallery.append(figure)
+
         toc = [
             '<li><a href="#overview">Участники и суть</a></li>',
             '<li><a href="#followups">Следующие шаги</a></li>',
@@ -3760,7 +3956,7 @@ class MeetingArchive:
                                           (detail.get("after_edits") or {}).get("removed"), esc)
         if memo_html:
             toc.append('<li><a href="#memo-check">Сверка с мемо</a></li>')
-        if detail.get("participants"):
+        if detail.get("participants") or portraits:
             toc.append('<li><a href="#participants">Справка о собеседниках</a></li>')
         toc.append('<li><a href="#notes">Заметки и сигналы</a></li>')
         facts_html = self._fact_checks_html(detail.get("fact_checks", []), esc)
@@ -3768,7 +3964,7 @@ class MeetingArchive:
             toc.append('<li><a href="#fact-checks">Проверка фактов</a></li>')
         if detail["meeting_chat"]:
             toc.append('<li><a href="#chat">Чат встречи</a></li>')
-        if frames:
+        if gallery:
             toc.append('<li><a href="#frames">Ключевые кадры</a></li>')
         if detail["transcript"]:
             toc.append('<li><a href="#transcript">Стенограмма</a></li>')
@@ -3805,20 +4001,21 @@ class MeetingArchive:
             f'<span>{esc(item.get("displayed_at") or "")}</span><p>{esc(item.get("text"))}</p>{provenance(item)}</article>'
             for item in detail["meeting_chat"]
         )
-        frames_html = "".join(
-            f'<figure><img src="{esc(item["asset"])}" alt="Кадр встречи">'
-            f'<figcaption>{esc(item.get("speaker") or item.get("window_title") or "Кадр встречи")} · '
-            f'{esc((_date(item.get("captured_at")) or datetime.now()).astimezone().strftime("%H:%M:%S"))}'
-            f'</figcaption></figure>' for item in frames
-        )
-        transcript_html = "".join(
-            f'<article class="utterance"><div><strong>{esc(item.get("speaker") or ("Я" if item.get("source") == "microphone" else "Собеседник"))}</strong>'
-            f'<time>{esc(_date(item.get("timestamp")).astimezone().strftime("%H:%M:%S") if _date(item.get("timestamp")) else "Время неизвестно")}</time></div>'
-            f'<p>{esc(item.get("text"))}</p>'
-            f'{provenance(item)}'
-            f'{"<p class=\"translated\"><strong>EN:</strong> " + esc(item.get("translation_en")) + "</p>" if item.get("translation_en") else ""}'
-            f'</article>' for item in detail["transcript"]
-        )
+        transcript = []
+        for item in detail["transcript"]:
+            at = _date(item.get("timestamp"))
+            transcript.append((at.timestamp() if at else math.inf,
+                f'<article class="utterance"><div><strong>{esc(item.get("speaker") or ("Я" if item.get("source") == "microphone" else "Собеседник"))}</strong>'
+                f'<time>{at.astimezone().strftime("%H:%M:%S") if at else "Время неизвестно"}</time></div>'
+                f'<p>{esc(item.get("text"))}</p>'
+                f'{provenance(item)}'
+                f'{"<p class=\"translated\"><strong>EN:</strong> " + esc(item.get("translation_en")) + "</p>" if item.get("translation_en") else ""}'
+                f'</article>'
+            ))
+        if slides:
+            transcript.extend(slides)
+            transcript.sort(key=lambda row: row[0])  # Capture and speech can have different UTC offsets.
+        transcript_html = "".join(fragment for _, fragment in transcript)
 
         participant_cards = []
         for participant in detail.get("participants", []):
@@ -3870,6 +4067,8 @@ class MeetingArchive:
                 f'</article>'
             )
         participants_html = "".join(participant_cards)
+        if portraits:
+            participants_html = f'<div class="frames">{"".join(portraits)}</div>' + participants_html
 
         return f'''<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><title>{title}</title>
@@ -3890,6 +4089,7 @@ h1{{font-size:26pt;line-height:1.1;margin:0 0 8mm;color:#174c3e}} h2{{font-size:
 .note,.chat,.utterance{{break-inside:avoid;border-bottom:1px solid #e0e5e2;padding:2.5mm 0}} .note p,.chat p,.utterance p{{margin:1mm 0 0}} .time,time,.chat span{{font-size:8.5pt;color:#707b77;margin-left:3mm}}
 .utterance .translated{{border-left:2px solid #2c6958;padding-left:3mm;background:#eff5f2}}
 .frames{{display:grid;grid-template-columns:1fr 1fr;gap:5mm}} figure{{margin:0;break-inside:avoid}} img{{width:100%;height:auto;border:1px solid #d5ddd9;border-radius:5px}} figcaption{{font-size:8.5pt;color:#65706c;margin-top:1mm}}
+#transcript figure{{margin:4mm 0}} @media print{{figure img{{max-height:230mm;object-fit:contain}}}}
 .capture-problem{{background:#fbe9e7;border-left:4px solid #b3261e;color:#5f1410;padding:2mm 4mm;margin:2mm 0 4mm;font-weight:600}}
 .empty{{color:#6c7773;font-style:italic}} .page-break{{break-before:page}}
 </style></head><body>
@@ -3912,6 +4112,6 @@ h1{{font-size:26pt;line-height:1.1;margin:0 0 8mm;color:#174c3e}} h2{{font-size:
 <section id="notes"><h2>Заметки и сигналы</h2>{''.join(notes_sections) or '<p class="empty">Заметок пока нет.</p>'}</section>
 {f'<section id="fact-checks"><h2>Проверка фактов</h2>{facts_html}</section>' if facts_html else ''}
 {f'<section id="chat"><h2>Чат встречи</h2>{chat_html}</section>' if chat_html else ''}
-{f'<section id="frames" class="page-break"><h2>Ключевые кадры</h2><div class="frames">{frames_html}</div></section>' if frames_html else ''}
+{f'<section id="frames" class="page-break"><h2>Ключевые кадры</h2><div class="frames">{"".join(gallery)}</div></section>' if gallery else ''}
 {f'<section id="transcript" class="page-break"><h2>Стенограмма</h2>{transcript_html}</section>' if transcript_html else ''}
 </body></html>'''

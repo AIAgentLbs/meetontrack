@@ -136,7 +136,10 @@ def parts(archive, detail):
                 path = archive.local_target(source, "audio")
                 yield f"audio-{i}{path.suffix.lower()}", path
     frames = detail.get("frames", [])
-    selected = archive._choose_frames(frames)
+    # Reuse the printed selection without opening every screenshot again under the archive lock.
+    ids = (detail.get("report") or {}).get("included_frame_ids")
+    selected = ([frame for frame in frames if frame.get("id") in ids]
+                if isinstance(ids, list) and all(ids) else archive._choose_frames(frames))
     for i, frame in enumerate(selected, 1):
         name = f"assets/frame-{i:02d}.jpg"
         yield name, archive.report_path(mid, name)

@@ -13,8 +13,110 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from PIL import Image, ImageFilter
+
 import archive
+import cloud_sync
 from archive import MeetingArchive
+
+
+class ReportFrameTests(unittest.TestCase):
+    """MEETONTRACK-198: synthetic shares, camera tiles and archived frames."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.archive = MeetingArchive(self.root / "recordings", self.root / "archive", self.root / "reports", self.root)
+        self.clear = Image.new("RGB", (480, 270), "white")
+        self.clear.paste("black", (40, 40, 240, 190))
+        self.clear.save(self.root / "clear.jpg")
+        self.clear.filter(ImageFilter.GaussianBlur(4)).save(self.root / "blur.jpg")
+
+    def frame(self, minute, image="clear", kind="shared", **fields):
+        return {"meeting_id": "sample", "id": f"f{minute}", "kind": kind, "path": str(self.root / f"{image}.jpg"),
+                "captured_at": f"2026-01-01T10:{minute:02d}:00Z", **fields}
+
+    def test_latest_readable_share_keeps_small_text_changes_and_new_diagrams(self):
+        moved = self.clear.copy()
+        moved.paste("black", (300, 100, 304, 106))
+        moved.save(self.root / "cursor.jpg")
+        Image.new("RGB", self.clear.size, "blue").save(self.root / "diagram.jpg")
+        frames = [self.frame(1, visual_text="Step 1\n10:01", image_digest="first"),
+                  self.frame(2, "cursor", visual_text="Step 1\n10:02", image_digest="second"),
+                  self.frame(3, "blur", visual_text=""),
+                  self.frame(4, visual_text="Step 2"), self.frame(5, "diagram", visual_text="Step 2"),
+                  self.frame(6, "missing"), self.frame(7, kind="discard")]
+        self.assertEqual(self.archive._choose_frames(frames), [frames[1], frames[3], frames[4]])
+
+    def test_one_clear_photo_per_set_and_no_sampling_out_shares(self):
+        group = ["Tavi Quill", "Lina Mossvale"]
+        clear = self.frame(1, kind="participants", participant_labels=group)
+        blurred = self.frame(2, "blur", "participants", participant_labels=[" lina  mossvale ", "TAVI QUILL"])
+        solo = self.frame(4, kind="participants", speaker=group[0])
+        slide = self.frame(3, participant_labels=group)
+        frames = [dict(blurred, captured_at="2026-01-01T10:00:00Z"), clear, *([blurred] * 109), slide, solo]
+        self.assertEqual(self.archive._choose_frames(frames), [clear, slide, solo])
+        self.assertEqual(self.archive._choose_frames(frames, limit=1), [slide])
+
+    def test_cap_uses_the_whole_call_and_logs_lost_shares(self):
+        shares = [self.frame(i, visual_text=f"Page {i}") for i in [*range(21), 30, 59]]
+        frames = [self.frame(0, kind="participants"), *shares]
+        with patch("builtins.print") as log:
+            selected = self.archive._choose_frames(frames)
+        self.assertEqual(len(selected), 18)
+        self.assertTrue(all(item["kind"] == "shared" for item in selected))
+        self.assertEqual([selected[0], selected[-1]], [shares[0], shares[-1]])
+        self.assertRegex(str(log.call_args_list), r"5 of 23 .*shared")
+        self.assertNotIn("Page", str(log.call_args_list))
+        with patch("builtins.print"):
+            self.assertEqual(self.archive._choose_frames(frames, limit=3), [shares[0], shares[-2], shares[-1]])
+
+    def test_html_sent_to_printer_places_shares_in_time_and_uses_all_names(self):
+        labels = ["Lina Mossvale"]
+        shots = [self.frame(1, "blur", "participants", participant_labels=labels),
+                 self.frame(2, kind="participants", participant_labels=labels),
+                 self.frame(3, visual_text="Intro"), self.frame(5, visual_text="End")]
+        archive._atomic_json(self.root / "frames.json", {"items": shots})
+        archive._atomic_json(self.root / "archive/sample/meeting.json", {
+            "meeting_id": "sample", "meeting": "Example", "started_at": shots[0]["captured_at"],
+            "segments": [{"source": "system", "timestamp": "2026-01-01T11:02:30+01:00", "text": "Before"},
+                         {"source": "system", "timestamp": "2026-01-01T10:04:00Z", "text": "After"}]})
+        def printer(html, pdf):
+            self.printed = html.read_text()
+            pdf.write_bytes(b"%PDF synthetic")
+        with patch.object(self.archive, "_print_pdf", side_effect=printer):
+            meta = self.archive.generate_report("sample", deliver=False)
+        self.assertEqual(meta["included_frames"], 3)
+        self.assertEqual(Path(meta["html_path"]).read_text(), self.printed)
+        self.assertEqual(self.printed.count("<figure>"), 3)
+        self.assertIn("Lina Mossvale", self.printed.split('id="followups"')[0])
+        self.assertIn("frame-01.jpg", self.printed.split('id="participants"')[1].split("</section>")[0])
+        transcript = self.printed.split('id="transcript"')[1]
+        self.assertRegex(transcript, r"Before.*frame-02.jpg.*After.*frame-03.jpg")
+        self.assertNotIn('href="#frames"', self.printed)
+        self.assertEqual(len(self.archive.detail("sample")["frames"]), 4)
+        self.assertEqual(meta["included_frame_ids"], ["f2", "f3", "f5"])
+        with patch.object(self.archive, "_choose_frames", side_effect=AssertionError("reselected images")):
+            parts = dict(cloud_sync.parts(self.archive, self.archive.report_detail("sample")))
+        self.assertEqual(parts["assets/frame-03.jpg"], Path(meta["html_path"]).parent / "assets/frame-03.jpg")
+
+    def test_legacy_and_silent_shares_rebuild_with_bounded_copies(self):
+        original = self.root / "large.jpg"
+        Image.new("RGB", (3200, 1800), "blue").save(original)
+        old = {"meeting_id": "sample", "path": str(original)}
+        Image.effect_noise((1600, 1200), 90).save(self.root / "noisy.jpg", quality=95)
+        frames = [old, self.frame(1, "noisy")]
+        archive._atomic_json(self.root / "frames.json", {"items": frames})
+        with patch.object(self.archive, "_print_pdf", side_effect=lambda html, pdf: pdf.write_bytes(b"%PDF")):
+            meta = self.archive.generate_report("sample", deliver=False)
+        report = Path(meta["html_path"])
+        self.assertEqual(report.read_text().split('id="frames"')[1].count("<figure>"), 2)
+        with Image.open(original) as source, Image.open(report.parent / "assets/frame-01.jpg") as copy:
+            self.assertEqual(source.size, (3200, 1800))
+            self.assertEqual(copy.size, (1600, 900))
+        self.assertGreater((self.root / "noisy.jpg").stat().st_size, archive.REPORT_FRAME_BYTES)
+        self.assertLessEqual((report.parent / "assets/frame-02.jpg").stat().st_size, archive.REPORT_FRAME_BYTES)
+        self.assertNotEqual(self.archive.source_signature({"frames": [old]}),
+                            self.archive.source_signature({"frames": [dict(old, kind="participants")]}))
 
 
 class SlowChrome:

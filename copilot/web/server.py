@@ -64,8 +64,8 @@ from journal_links import URL_RE, LINK_CATEGORIES, call_link, collapse_links
 from recording_health import default_guard
 from meet_participants import meet_active_speaker, meet_one_to_one_name, meet_participant_labels
 from teams_participants import teams_one_to_one_name, teams_participant_labels
-from zoom_participants import (SHARING, ZOOM_OCR_SPEAKERS, is_zoom_meeting, shared_screen_speaker, snapped_labels,
-                               zoom_name, zoom_segments, zoom_tiles)
+from zoom_participants import (SHARING, ZOOM_OCR_SPEAKERS, is_zoom_meeting, label_frames, shared_frame, shared_screen_speaker,
+                               snapped_labels, tile_names, zoom_name, zoom_segments, zoom_tiles)
 from first_run import AIReadiness
 from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, SignIns, _file_lock
 import contact_cards
@@ -1408,6 +1408,8 @@ def snap_zoom_speakers(frames: list[dict]) -> list[dict]:
     rows = {}
     speakers = {}
     for frame in frames:
+        if shared_frame(frame):
+            continue
         meeting = str(frame.get("meeting_id", ""))
         # MEETONTRACK-285: only legacy frames lack tile labels. Never complete a name from a slide.
         lines = frame.get("participant_labels")
@@ -1424,7 +1426,7 @@ def snap_zoom_speakers(frames: list[dict]) -> list[dict]:
                for meeting, names in speakers.items()}
     for frame in frames:
         speaker = str(frame.get("speaker") or "").strip()
-        if speaker and frame.get("speaker_confidence") in ZOOM_OCR_SPEAKERS:
+        if speaker and frame.get("speaker_confidence") in ZOOM_OCR_SPEAKERS and not shared_frame(frame):
             frame["speaker"] = zoom_name(snapped[str(frame.get("meeting_id", ""))][speaker])
     return frames
 
@@ -1703,8 +1705,7 @@ class MeetingFrames:
             float(row.get("y", 0)) >= .85 and "meet.google.com" in row["text"].casefold() for row in observations)
         known = lambda name: shared_screen_speaker(name, transcript.get("remote_attendees") or [],
                                                    self._poll_frames(transcript.get("meeting_id", ""))) if transcript else ""
-        if any(SHARING.search(row["text"]) or (float(row.get("y", 1)) >= .8 and
-               re.search(r"is presenting$|представляет экран|показывает экран", row["text"], re.I)) for row in observations):
+        if any(SHARING.search(row["text"]) for row in observations):
             name, evidence = ((meet_active_speaker(path, observations), "meet-active-tile") if is_meet
                               else self._speaker_from_frame(path, observations))
             name = known(name) if evidence in {"visual-active-speaker", "meet-active-tile"} else ""
@@ -1914,12 +1915,22 @@ class MeetingFrames:
             with self.lock:
                 previous = next((frame for frame in reversed(self.items)
                                  if frame.get("meeting_id") == item["meeting_id"]), None)
-            keep, reason = frame_relevance(path, item, transcript, previous,
+            kind, reason = frame_relevance(path, item, transcript, previous,
                                            lambda prompt: AI.run("frame_relevance", prompt, ticket=ticket, image=path, timeout=45).text)
-            if keep is False or (keep is None and not confirmed):
+            if kind == "discard" or (kind is None and not confirmed):
                 return self._discard(meeting_id, reason, captured_at, image_problem)
-            if keep is None:
+            if kind is None:
                 item["unchecked"] = True
+            else:
+                item["kind"] = kind
+            if shared_frame(item):
+                item["participant_labels"] = []
+                if speaker:
+                    item["speaker"] = (shared_screen_speaker(speaker, transcript.get("remote_attendees") or [],
+                                                             self._poll_frames(meeting_id))
+                                       if confidence in {"visual-active-speaker", "meet-active-tile"} else "")
+                    if not item["speaker"]:
+                        item["speaker_confidence"] = ""
             item["relevance"] = reason
             stage = "index"
             if final.exists() or final.is_symlink():
@@ -1949,6 +1960,9 @@ class MeetingFrames:
         frames = self._poll_frames(transcript.get("meeting_id", ""))
         segments = guard_lost_audio(transcript["segments"], transcript.get("capture_warnings"))
         transcript["segments"] = segments
+        owners = PLANS.calendar.known_owner()["names"] if PLANS.calendar else []
+        aliases = tile_names(frames, [*owners, *(transcript.get("remote_attendees") or [])], segments)
+        label_frames(frames, aliases)
         meeting_frames = frames
         teams_name = teams_one_to_one_name(meeting_frames)
         acoustic_slots = {segment.get("voice_id") for segment in segments
@@ -1960,10 +1974,9 @@ class MeetingFrames:
                     segment["speaker"] = teams_name
                     segment["speaker_confidence"] = "teams-one-on-one"
         # Repeated account chips outrank inferred names, never a correction (MEETONTRACK-262, MEETONTRACK-197).
-        owners = PLANS.calendar.known_owner()["names"] if PLANS.calendar else []
         meet_name = meet_one_to_one_name(meeting_frames, owners) if PLANS.calendar else ""
         if not meet_name:
-            segments = transcript["segments"] = zoom_segments(segments, meeting_frames, owners)
+            segments = transcript["segments"] = zoom_segments(segments, meeting_frames, owners, aliases)
         elif len(acoustic_slots) <= 1:
             for segment in segments:
                 if segment.get("source") == "system" and segment.get("speaker_identity") not in {"manual", "unverified"} and \
@@ -2177,6 +2190,8 @@ class MeetingFrames:
                 continue
             names = visible_speakers if channel_only else shared_voices.get(voice_id)
             if names is not None:
+                if voice_id:
+                    segment["shared_voice"] = True
                 segment.pop("voice_id", None)
                 if segment.get("speaker"):
                     continue
@@ -3178,6 +3193,11 @@ def analysis_question(snap: dict, context: str) -> tuple[str, str]:
         "вопрос пользователя к Copilot, риторический вопрос или подготовку за вопрос собеседника. "
         "OBJECTION — выраженное возражение, RISK — риск."
     ) + SPEAKABLE_RULE
+    if MeetingArchive.is_talk(snap.get("segments", [])):
+        question += (
+            "\nВ этом докладе выдели как FACT основные тезисы из текущего фрагмента и темы вопросов и ответов. "
+            "Передай суть ответов только там, где они прозвучали. Пропусти приветствия и прощания."
+        )
     live_items = [item for item in JOURNAL.snapshot(snap["meeting_id"])
                   if item.get("category") in JOURNAL.ACTIONABLE
                   and item.get("status", "open") != "resolved"][:50]

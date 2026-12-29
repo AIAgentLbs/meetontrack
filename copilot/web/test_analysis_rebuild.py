@@ -217,6 +217,19 @@ class RebuildTests(unittest.TestCase):
     def risks(self):
         return [item["text"] for item in self.journal.snapshot("m-archived") if item["category"] == "RISK"]
 
+    def test_talk_prompt_applies_to_every_window_including_the_audience_questions(self):
+        lines = [{"source": "system", "voice_id": "remote-1" if i < 80 else "remote-2",
+                  "text": f"Part {i} " + "words " * 120} for i in range(100)]
+        with patch.object(server.ARCHIVE, "detail", return_value=dict(DETAIL, transcript=lines)):
+            server.rebuild_analysis("m-archived")
+        prompts = [prompt for _, prompt, _ in self.adapter.calls]
+        self.assertIn("Part 0 ", prompts[0])
+        self.assertIn("Part 50 ", "".join(prompts))
+        self.assertIn("Part 99 ", prompts[-1])
+        self.assertTrue(all("тезис" in prompt and "вопросов и ответов" in prompt for prompt in prompts))
+        normal, _ = server.analysis_question({"meeting_id": "m-archived", "segments": SEGMENTS}, "")
+        self.assertNotIn("тезис", normal)
+
     def test_the_whole_meeting_is_analysed_once_and_a_rerun_adds_nothing(self):
         self.assertTrue(self.rebuilds.run("m-archived"))
         self.assertEqual(len(self.adapter.calls), len(self.windows))
