@@ -62,6 +62,34 @@ struct LiveTranscriptTests {
         try #require(completed)
     }
 
+    @Test("A near-silent mic cannot start either decoder, but a brief soft reply can")
+    func quietMic() async throws {
+        for windowed in [true, false] {
+            let coordinator = LiveTranscriptionCoordinator(resolve: { .unavailable("fixture") })
+            await coordinator.beginRecording(enabled: true, update: { _ in }, attach: { _ in })
+            let mic = Input(), system = Input()
+            let local = FakeRecognizer(windowed: windowed, emitsPartial: true)
+            let remote = FakeRecognizer(windowed: windowed, emitsPartial: true)
+            await coordinator.startConsuming(
+                mic: mic, system: system, micManager: local, systemManager: remote, remoteDiarizer: nil)
+            let quiet = try packet(200, endingAt: 200)
+            quiet.buffer.floatChannelData![0][0] = AudioLevel.micAudibleFloor / 2
+            #expect(mic.enqueue(quiet))
+            let far = try packet(200, endingAt: 200)
+            #expect(system.enqueue(far))
+            let reply = try packet(80, endingAt: 280)
+            reply.buffer.floatChannelData![0][0] = AudioLevel.micAudibleFloor
+            #expect(mic.enqueue(reply))
+            try await waitForAudio { await coordinator.snapshot.entries.count == 2 }
+            let frames = await local.frames
+            #expect(frames == [Int(reply.buffer.frameLength)])
+            let tail = try packet(windowed ? 13_000 : 2_000, endingAt: 13_280)
+            #expect(mic.enqueue(tail))
+            try await waitForAudio { await local.finishes.count == 1 }
+            await coordinator.finishRecording()
+        }
+    }
+
     @Test("A windowed short reply flushes once at 1.2 s, with capture times and no lost restart audio")
     func shortReplyBeforeFirstWindow() async throws {
         let coordinator = LiveTranscriptionCoordinator(resolve: { .unavailable("fixture") })

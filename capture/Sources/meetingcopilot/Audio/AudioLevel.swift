@@ -49,31 +49,40 @@ enum AudioLevel {
     /// speaker at −20 dB RMS. Anything that faint is no evidence the tap works.
     static let audibleFloor: Float = 0.001
 
-    /// Absolute peak across all channels, or nil when the buffer's sample
+    /// The Windows live decoder's −80 dBFS floor. A soft mic reply can be
+    /// quieter than the system tap's audible floor.
+    static let micAudibleFloor: Float = 0.0001
+
+    /// Absolute peak on the requested channel or across all channels, or nil when the buffer's sample
     /// format isn't one we can read.
     ///
     /// nil is deliberately distinct from 0: callers use it to disable the
     /// silence backstop rather than to conclude "silent". A format we can't
     /// measure would otherwise look exactly like a dead-quiet meeting and stop
     /// the recording ten minutes in.
-    static func peak(of buffer: AVAudioPCMBuffer) -> Float? {
+    static func peak(of buffer: AVAudioPCMBuffer, channel: Int? = nil) -> Float? {
         let frames = Int(buffer.frameLength)
         guard frames > 0 else { return 0 }
         let channels = Int(buffer.format.channelCount)
+        if let channel, !(0..<channels).contains(channel) { return nil }
+        let selected = channel.map { $0..<($0 + 1) } ?? (0..<channels)
 
         if let data = buffer.floatChannelData {
             var peak: Float = 0
-            for channel in 0..<channels {
+            for channel in selected {
                 let samples = data[channel]
-                for i in 0..<frames { peak = max(peak, abs(samples[i])) }
+                for i in 0..<frames {
+                    guard samples[i].isFinite else { return nil }
+                    peak = max(peak, abs(samples[i]))
+                }
             }
             return peak
         }
         if let data = buffer.int16ChannelData {
-            var peak: Int16 = 0
-            for channel in 0..<channels {
+            var peak = 0
+            for channel in selected {
                 let samples = data[channel]
-                for i in 0..<frames { peak = max(peak, abs(samples[i])) }
+                for i in 0..<frames { peak = max(peak, abs(Int(samples[i]))) }
             }
             return Float(peak) / Float(Int16.max)
         }
@@ -87,10 +96,17 @@ enum AudioLevel {
         guard let file = try? AVAudioFile(forReading: url),
               let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 1 << 16)
         else { return nil }
-        while file.framePosition < file.length {
-            do { try file.read(into: buffer) } catch { return nil }
-            guard buffer.frameLength > 0 else { break }
-            guard let peak = peak(of: buffer) else { return nil }
+        return fileStaysBelow(floor, file: file, buffer: buffer, until: file.length)
+    }
+
+    static func fileStaysBelow(
+        _ floor: Float, file: AVAudioFile, buffer: AVAudioPCMBuffer,
+        until end: AVAudioFramePosition, channel: Int? = nil
+    ) -> Bool? {
+        while file.framePosition < end {
+            let count = min(end - file.framePosition, AVAudioFramePosition(buffer.frameCapacity))
+            do { try file.read(into: buffer, frameCount: AVAudioFrameCount(count)) } catch { return nil }
+            guard buffer.frameLength > 0, let peak = peak(of: buffer, channel: channel) else { return nil }
             if peak >= floor { return false }
         }
         return true

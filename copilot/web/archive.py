@@ -518,7 +518,7 @@ class MeetingArchive:
             final = None if final is None else [item for item in final if interval_contains(interval, item["timestamp"])]
         else:
             final = canonical_segments(snapshot)
-        if final is None or (not final and not snapshot.get("explicit_boundary")):
+        if final is None:
             return False
         live = list(snapshot.get("segments") or [])
         if _lines(final) == _lines(live):

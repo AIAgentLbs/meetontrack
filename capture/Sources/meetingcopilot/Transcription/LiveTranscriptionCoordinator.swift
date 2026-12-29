@@ -167,6 +167,7 @@ actor LiveTranscriptionCoordinator {
     private var drops: [Date] = []
     private var lastConsumedAt: [Source: Date] = [:]
     private var speech: [Source: Speech] = [:]
+    private var micQuietSeconds: Double?
     /// The engine reports one running transcript per speaker and never says
     /// where an utterance ended, so the pause is what ends it here.
     private var partials = CumulativePartials()
@@ -297,6 +298,7 @@ actor LiveTranscriptionCoordinator {
         drops.removeAll(keepingCapacity: true)
         partials.reset()
         speech.removeAll(keepingCapacity: true)
+        micQuietSeconds = nil
         silentSeconds.removeAll(keepingCapacity: true)
         currentRemoteVoice = nil
         loadTask = Task { [weak self] in
@@ -457,9 +459,9 @@ actor LiveTranscriptionCoordinator {
                                 ))
                             }
                         }
-                        await self?.observeAudio(
+                        guard await self?.observeAudio(
                             peak: AudioLevel.peak(of: packet.buffer), seconds: seconds,
-                            at: packet.end, from: source, epoch: epoch)
+                            at: packet.end, from: source, epoch: epoch) == true else { continue }
                         try await manager.process(packet.buffer)
                         let spoken = pulse?.withLock { decoded -> Bool in
                             defer { decoded = false }
@@ -495,12 +497,26 @@ actor LiveTranscriptionCoordinator {
 
     private func observeAudio(
         peak: Float?, seconds: Double, at time: TimeInterval, from source: Source, epoch: Int
-    ) {
-        guard transcript.epoch == epoch else { return }
+    ) -> Bool {
+        guard transcript.epoch == epoch else { return false }
+        // MEETONTRACK-286: never start a decoder on a silent mic. Once started,
+        // keep its trailing context so a short reply can still be flushed.
+        if source == .mic {
+            if let peak, peak < AudioLevel.micAudibleFloor {
+                guard let quiet = micQuietSeconds else {
+                    lastConsumedAt[source] = Date()
+                    recoverFromOverloadIfCaughtUp(epoch: epoch)
+                    return false
+                }
+                micQuietSeconds = quiet + seconds
+            } else {
+                micQuietSeconds = 0
+            }
+        }
         if managers[source]?.usesSlidingWindow == true {
             speech[source, default: Speech()].observe(peak: peak, seconds: seconds, at: time)
         }
-        guard source == .system, let peak else { return }
+        guard source == .system, let peak else { return true }
         let now = Date()
         let lost = captureWarnings.lastIndex { $0.reason == "system-audio-lost" }
         if peak > 0.00001 {
@@ -516,6 +532,7 @@ actor LiveTranscriptionCoordinator {
             captureWarnings.append(CaptureWarning(started_at: ISO8601DateFormatter().string(from: lastSystemSignal)))
             publish()
         }
+        return true
     }
 
     /// A real voice change closes the current far-end paragraph even if the
@@ -543,6 +560,7 @@ actor LiveTranscriptionCoordinator {
         let silence = spoken ? 0 : (silentSeconds[source] ?? 0) + seconds
         silentSeconds[source] = silence
         guard speech[source]?.paused == true ||
+                (source == .mic && (micQuietSeconds ?? 0) >= manager.pauseEndingUtterance) ||
                 (silence >= manager.pauseEndingUtterance && transcript.hasPartial(source.speaker))
         else { return }
         await endSegment(on: source, manager: manager, epoch: epoch)
@@ -562,6 +580,7 @@ actor LiveTranscriptionCoordinator {
             received(final, from: source, epoch: epoch)
             transcript.endSegment(speaker: source.speaker, epoch: epoch)
             partials.reset(source.speaker)
+            if source == .mic { micQuietSeconds = nil }
             if manager.usesSlidingWindow { speech[source] = Speech(sinceFinish: 0) }
             silentSeconds[source] = 0
             decodedSomething[source]?.withLock { $0 = false }

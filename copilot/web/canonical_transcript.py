@@ -121,7 +121,26 @@ def canonical_segments(payload):
         if path.stat().st_size > 32 * 1024 * 1024:
             return None
         final = json.loads(path.read_text(encoding="utf-8-sig"))
-        if not final.get("engine") or not final.get("segments"):
+        if not final.get("engine"):
+            return None
+        # MEETONTRACK-286: when every final line was inaudible, live is the
+        # fallback. Only discard a mic line wholly inside a measured interval.
+        quiet = final.get("quiet_mic_ranges_ms")
+        if final.get("segments") == [] and isinstance(quiet, list) and quiet:
+            if not all(isinstance(pair, list) and len(pair) == 2 and
+                       all(type(t) is int for t in pair) and 0 <= pair[0] < pair[1] for pair in quiet):
+                return None
+            ranges = [((started + timedelta(milliseconds=a)).timestamp(), (started + timedelta(milliseconds=b)).timestamp())
+                      for a, b in quiet]
+            kept = []
+            for line in payload.get("segments", []):
+                if line.get("source") == "microphone":
+                    start, end = epoch(line.get("timestamp")), epoch(line.get("end_timestamp"))
+                    if start is not None and end is not None and any(a <= start < end <= b for a, b in ranges):
+                        continue
+                kept.append(line)
+            return guard_lost_audio(kept, payload.get("capture_warnings"))
+        if not final.get("segments"):
             return None
         segments = []
         voices = {}

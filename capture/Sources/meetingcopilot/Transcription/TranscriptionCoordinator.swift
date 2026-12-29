@@ -354,9 +354,10 @@ actor TranscriptionCoordinator {
 
     /// True only when every track could be read and none reached the audible
     /// floor. A track that cannot be measured is not evidence of silence.
-    nonisolated static func capturedNothing(_ tracks: [URL]) -> Bool {
+    nonisolated static func capturedNothing(_ tracks: [URL], microphone: URL? = nil) -> Bool {
         !tracks.isEmpty && tracks.allSatisfy {
-            AudioLevel.fileStaysBelow(AudioLevel.audibleFloor, url: $0) == true
+            AudioLevel.fileStaysBelow($0 == microphone ? AudioLevel.micAudibleFloor : AudioLevel.audibleFloor,
+                                      url: $0) == true
         }
     }
 
@@ -388,7 +389,8 @@ actor TranscriptionCoordinator {
         let originals = meta.tracks.map { dir.appendingPathComponent($0.file) }
         let (engine, choice) = try await preparedEngine(override: override)
         // Before any audio goes to the engine: zeros are a capture failure.
-        if Self.capturedNothing(originals) {
+        let micURL = meta.track(for: "me").map { dir.appendingPathComponent($0.file) }
+        if Self.capturedNothing(originals, microphone: micURL) {
             throw NoAudioCaptured()
         }
 
@@ -472,7 +474,6 @@ actor TranscriptionCoordinator {
                         + "mic segment(s) duplicating system audio")
                 }
             }
-            merged = MultichannelSpeakerLabels.collapseSingleSides(merged)
         case .mixed:
             merged = try await transcribeMixed(audioDirectory, meta: meta, engine: engine)
             merged.sort { $0.start_ms < $1.start_ms }
@@ -487,13 +488,27 @@ actor TranscriptionCoordinator {
             throw EmptyTranscript()
         }
 
+        // Use the same aligned, echo-cleaned mic as the engine when available.
+        let recognized = merged
+        if let mic = meta.track(for: "me") {
+            merged = EchoFilter.dropSilentMic(merged, track: mic, in: audioDirectory)
+        }
+        let quietMicDropped = recognized.count - merged.count
+        if quietMicDropped > 0 {
+            log(dir, "quiet_mic_dropped=\(quietMicDropped)")
+        }
+        if case .multichannel = engine.input {
+            merged = MultichannelSpeakerLabels.collapseSingleSides(merged)
+        }
         let transcript = Transcript(
             engine: engine.name,
             model: await engine.modelUsed(),
             language: choice?.language,
             created_at: ISO8601DateFormatter().string(from: Date()),
             segments: merged,
-            empty_tracks_for: emptyTracksFor
+            empty_tracks_for: emptyTracksFor,
+            quiet_mic_ranges_ms: merged.isEmpty && quietMicDropped > 0
+                ? recognized.map { [$0.start_ms, $0.end_ms] } : nil
         )
         try Task.checkCancellation()
         try transcript.write(to: dir)
@@ -508,7 +523,7 @@ actor TranscriptionCoordinator {
         ])
         log(dir, "done — \(merged.count) segments")
         // Keep both originals until the archive checks notes, capture warnings and sends.
-        guard emptyTracksFor == nil else { return false }
+        guard !merged.isEmpty else { return false }
 
         // The audio was recorded uncompressed so it would survive a crash, and
         // that only had to hold until the transcript existed. It does now, so
@@ -825,6 +840,7 @@ struct Transcript: Codable {
     let created_at: String
     let segments: [Segment]
     var empty_tracks_for: String? = nil
+    var quiet_mic_ranges_ms: [[Int]]? = nil
 
     /// Render transcript.md, then write transcript.json as the completion
     /// marker. Both writes are atomic (temp file + rename), and writing the

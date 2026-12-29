@@ -83,6 +83,67 @@ struct OfflineEchoAudioTests {
         return Array(UnsafeBufferPointer(start: b.floatChannelData![0], count: Int(b.frameLength)))
     }
 
+    @Test("Mic silence is local to the timed channel, independent of words and script")
+    func silentMicSegments() throws {
+        let dir = try folder()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let audio = dir.appendingPathComponent("audio.caf")
+        var local = [Float](repeating: 0.00003, count: 32_000)
+        for i in 16_000..<16_800 { local[i] = 0.0002 }
+        try write(audio, channels: [local, [Float](repeating: 0.1, count: local.count)])
+        let original = try Data(contentsOf: audio)
+        let segments: [Transcript.Segment] = [
+            .init(speaker: "me", start_ms: 500, end_ms: 1500, text: "phantom"),
+            .init(speaker: "me B", start_ms: 600, end_ms: 800, text: "шум"),
+            .init(speaker: "them A", start_ms: 500, end_ms: 1500, text: "question"),
+            .init(speaker: "me A", start_ms: 1500, end_ms: 1550, text: "да"),
+            .init(speaker: "me", start_ms: 500, end_ms: 2500, text: "yes"),
+            .init(speaker: "me", start_ms: 1520, end_ms: 2500, text: "Switch to English"),
+            .init(speaker: "me", start_ms: 0, end_ms: 510, text: "before"),
+            .init(speaker: "me", start_ms: 600, end_ms: 600, text: "untimed"),
+            .init(speaker: "me", start_ms: 1800, end_ms: 2600, text: "past end"),
+        ]
+        func kept(_ channel: Int) -> [String] {
+            let mic = SessionMeta.Track(file: "audio.caf", speaker: "me", offsetMs: 500, channel: channel)
+            return EchoFilter.dropSilentMic(segments, track: mic, in: dir).map(\.text)
+        }
+        #expect(kept(0) == segments.dropFirst(2).map(\.text))
+        #expect(kept(1) == segments.map(\.text))
+        #expect(kept(2) == segments.map(\.text))
+        #expect(try Data(contentsOf: audio) == original)
+    }
+
+    @Test("An all-filtered transcript logs a count and keeps the recording out of silent-call cleanup")
+    func allMicLinesFiltered() async throws {
+        struct Engine: TranscriptionEngine {
+            let name = "fixture", model = "fixture"
+            let input: TranscriptionInput = .perTrack
+            func prepare() async throws {}
+            func release() async {}
+            func transcribe(_ audio: URL) async throws -> [TranscriptSegment] {
+                [.init(start: 0, end: 1, text: "phantom")]
+            }
+        }
+        let dir = try folder()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let mic = dir.appendingPathComponent("mic.caf")
+        try write(mic, channels: [[Float](repeating: 0, count: 16_000) + [0.0002]])
+        let original = try Data(contentsOf: mic)
+        try JSONSerialization.data(withJSONObject: ["files": ["mic": "mic.caf"]])
+            .write(to: dir.appendingPathComponent("meta.json"))
+        try await TranscriptionCoordinator(engine: Engine(), onStop: { nil }).transcribeNow(dir)
+        let transcript = try #require(PostProcessor.readTranscript(dir))
+        #expect(transcript.segments.isEmpty)
+        #expect(transcript.empty_tracks_for == nil)
+        #expect(transcript.quiet_mic_ranges_ms == [[0, 1000]])
+        let item = try #require(SessionInventory.item(for: dir, policy: .init(names: true, summary: true)))
+        #expect(item.speakers == .off)
+        #expect(item.summary == .off)
+        let log = try String(contentsOf: dir.appendingPathComponent("transcribe.log"), encoding: .utf8)
+        #expect(log.contains("quiet_mic_dropped=1"))
+        #expect(try Data(contentsOf: mic) == original)
+    }
+
     @Test("Offline preparation preserves source bytes, aligns offsets, and never truncates a partial final frame")
     func preservesAndAligns() throws {
         let dir = try folder()

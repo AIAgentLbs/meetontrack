@@ -1,4 +1,5 @@
 using Amanu.App;
+using Amanu.Core.Processing;
 using Amanu.Core.Recording;
 using NAudio.Wave;
 using Xunit;
@@ -7,6 +8,44 @@ namespace Amanu.Live.Tests;
 
 public sealed class LiveAudioTests
 {
+    [Fact]
+    public void Only_fully_measured_silent_mic_lines_are_removed()
+    {
+        var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".wav");
+        try
+        {
+            var samples = Enumerable.Repeat((short)1, 32000).ToArray();
+            Array.Fill(samples, (short)7, 16000, 800);
+            var bytes = new byte[samples.Length * sizeof(short)];
+            Buffer.BlockCopy(samples, 0, bytes, 0, bytes.Length);
+            using (var writer = new WaveFileWriter(path, new WaveFormat(16000, 16, 1)))
+                writer.Write(bytes, 0, bytes.Length);
+            var original = File.ReadAllBytes(path);
+            var audio = new SessionAudio(Path.GetTempPath(), "fixture", path, null, null, 500, 0);
+            var transcript = new TranscriptDocument("fixture", "fixture", DateTimeOffset.UtcNow, [
+                new(500, 1500, "phantom", "me"),
+                new(600, 800, "шум", "me B"),
+                new(500, 1500, "question", "them A"),
+                new(1500, 1550, "да", "me A"),
+                new(500, 2500, "yes", "me"),
+                new(1520, 2500, "Switch to English", "me"),
+                new(0, 510, "before", "me"),
+                new(600, 600, "untimed", "me"),
+                new(1800, 2600, "past end", "me"),
+            ]);
+            var kept = AudioPreprocessor.DropSilentMic(audio, transcript);
+            Assert.Equal(transcript.Segments.Skip(2), kept.Segments);
+            Assert.Null(kept.QuietMicRangesMs);
+            var empty = AudioPreprocessor.DropSilentMic(audio, transcript with { Segments = [transcript.Segments[0]] });
+            Assert.Empty(empty.Segments);
+            Assert.Equal(new long[] { 500, 1500 }, Assert.Single(empty.QuietMicRangesMs!));
+            Assert.Equal(original, File.ReadAllBytes(path));
+            File.Delete(path);
+            Assert.Same(transcript, AudioPreprocessor.DropSilentMic(audio, transcript));
+        }
+        finally { File.Delete(path); }
+    }
+
     [Fact]
     public void Idle_decoder_skips_silence_but_keeps_a_frame_containing_quiet_speech()
     {

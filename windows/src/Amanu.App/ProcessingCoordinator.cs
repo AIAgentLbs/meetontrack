@@ -396,6 +396,9 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
         }
 
         var transcript = await ReadTranscriptAsync(directory, cancellationToken).ConfigureAwait(false);
+        if (transcript.Segments.Count == 0 && transcript.QuietMicRangesMs is { Length: > 0 })
+            foreach (var marker in new[] { "speakers.off", "summary.off" })
+                await AtomicFiles.WriteTextAsync(Path.Combine(directory, marker), "disabled", cancellationToken).ConfigureAwait(false);
         var namesSettled = await NameSpeakersAsync(directory, title, transcript, cancellationToken).ConfigureAwait(false);
         var summarySettled = await SummarizeAsync(directory, cancellationToken).ConfigureAwait(false);
         if (!namesSettled || !summarySettled) return;
@@ -439,6 +442,11 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
                 await GiveUpAsync(directory, T("No speech was heard in this recording.", "В записи не слышно речи."), cancellationToken).ConfigureAwait(false);
                 return false;
             }
+            var before = transcript.Segments.Count;
+            transcript = AudioPreprocessor.DropSilentMic(audio, transcript);
+            if (transcript.Segments.Count < before)
+                await File.AppendAllTextAsync(Path.Combine(directory, "transcribe.log"),
+                    $"{DateTimeOffset.UtcNow:O} quiet_mic_dropped={before - transcript.Segments.Count}{Environment.NewLine}", cancellationToken).ConfigureAwait(false);
             var speakers = await SpeakerFile.ReadAsync(directory, cancellationToken).ConfigureAwait(false);
             var replacing = Has(directory, TranscriptVersions.RequestFile);
             var names = replacing
@@ -458,6 +466,7 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
             File.Delete(Path.Combine(directory, "transcribe.deferred"));
             SessionsChanged?.Invoke(this, EventArgs.Empty);
             WriteLedger(directory, ReadLedger(directory) with { LastError = null });
+            if (transcript.Segments.Count == 0) return true; // Keep both tracks for a retry.
             try
             {
                 await SettleAudioAsync(audio, current.KeepAudio, cancellationToken).ConfigureAwait(false);

@@ -7,6 +7,60 @@ namespace Amanu.App;
 
 public static class AudioPreprocessor
 {
+    internal const float AudibleFloor = 0.0001f; // Existing live floor, -80 dBFS.
+
+    // MEETONTRACK-286: a short reply can disappear in a whole frame's average.
+    internal static bool HasMicSignal(ReadOnlySpan<float> samples)
+    {
+        foreach (var sample in samples)
+            if (!float.IsFinite(sample) || Math.Abs(sample) >= AudibleFloor) return true;
+        return false;
+    }
+
+    internal static TranscriptDocument DropSilentMic(SessionAudio audio, TranscriptDocument transcript)
+    {
+        if (audio.Microphone is null) return transcript;
+        try
+        {
+            using var reader = new AudioFileReader(audio.Microphone);
+            ISampleProvider samples = reader;
+            var format = reader.WaveFormat;
+            var buffer = new float[format.SampleRate * format.Channels];
+            bool Keep(TranscriptSegment segment)
+            {
+                if (segment.Speaker != SpeakerLabels.Me && segment.Speaker?.StartsWith("me ", StringComparison.Ordinal) != true)
+                    return true;
+                var start = segment.StartMs - audio.MicrophoneOffsetMs;
+                var end = segment.EndMs - audio.MicrophoneOffsetMs;
+                if (start < 0 || end <= start || end > reader.TotalTime.TotalMilliseconds) return true;
+                var first = start * format.SampleRate / 1000;
+                var last = (end * format.SampleRate + 999) / 1000;
+                reader.Position = first * format.BlockAlign;
+                if (reader.Position != first * format.BlockAlign) return true;
+                var remaining = (last - first) * format.Channels;
+                while (remaining > 0)
+                {
+                    var read = samples.Read(buffer.AsSpan(0, (int)Math.Min(remaining, buffer.Length)));
+                    if (read == 0 || HasMicSignal(buffer.AsSpan(0, read))) return true;
+                    remaining -= read;
+                }
+                return false;
+            }
+            var kept = transcript.Segments.Where(Keep).ToArray();
+            return transcript with
+            {
+                Segments = kept,
+                QuietMicRangesMs = kept.Length == 0
+                    ? transcript.Segments.Select(s => new[] { s.StartMs, s.EndMs }).ToArray() : null,
+            };
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or FormatException
+            or InvalidDataException or ArgumentException or NotSupportedException or System.Runtime.InteropServices.COMException)
+        {
+            return transcript; // An unreadable track is not evidence of silence.
+        }
+    }
+
     public sealed record ContextChunk(string Path, long OffsetMs, long StartMs, long EndMs);
 
     /// <summary>Bound Parakeet's attention memory while retaining context on each side of a cut.</summary>

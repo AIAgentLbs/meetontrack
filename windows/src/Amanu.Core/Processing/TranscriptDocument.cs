@@ -15,7 +15,11 @@ public sealed record TranscriptDocument(
     [property: JsonPropertyName("engine")] string Engine,
     [property: JsonPropertyName("model")] string Model,
     [property: JsonPropertyName("created_at")] DateTimeOffset CreatedAt,
-    [property: JsonPropertyName("segments")] IReadOnlyList<TranscriptSegment> Segments);
+    [property: JsonPropertyName("segments")] IReadOnlyList<TranscriptSegment> Segments)
+{
+    [JsonPropertyName("quiet_mic_ranges_ms"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long[][]? QuietMicRangesMs { get; init; }
+}
 
 public static class TranscriptWriter
 {

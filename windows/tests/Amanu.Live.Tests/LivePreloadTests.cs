@@ -11,6 +11,29 @@ namespace Amanu.Live.Tests;
 public sealed class LivePreloadTests
 {
     [Fact]
+    public async Task Silent_mic_frames_do_not_extend_a_brief_soft_reply_or_start_an_idle_decoder()
+    {
+        await using var fixture = new Fixture();
+        fixture.Source.Start();
+        await fixture.WaitStatus("live");
+        var lines = new ConcurrentQueue<LiveLine>();
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Live.LineReady += (_, line) =>
+        {
+            lines.Enqueue(line);
+            if (line.IsFinal) closed.TrySetResult();
+        };
+        var samples = new float[72_000];
+        Array.Fill(samples, 0.0002f, 1600, 800);
+        fixture.Source.Speech(samples);
+        await closed.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await fixture.Source.Stop();
+        Assert.Equal(new[] { false, true }, lines.Select(line => line.IsFinal));
+        Assert.All(lines, line => Assert.Equal(2240L, line.AudioThroughMs));
+        Assert.Single(fixture.Workers.First().Commands, command => command == 1);
+    }
+
+    [Fact]
     public async Task Enabled_live_preloads_while_idle_and_reuses_decoders_across_recordings()
     {
         await using var fixture = new Fixture();
@@ -208,10 +231,10 @@ public sealed class LivePreloadTests
         public Func<Task>? LiveStopping { get; set; }
         public void Start() { IsRunning = true; CaptureStarted?.Invoke(this, EventArgs.Empty); }
         public async Task Stop() { if (LiveStopping is { } stop) await stop(); IsRunning = false; }
-        public void Speech()
+        public void Speech(float[]? samples = null)
         {
             // Resampling has a short filter tail; supply more than one decoder frame.
-            var samples = Enumerable.Repeat(0.1f, 36_000).ToArray();
+            samples ??= Enumerable.Repeat(0.1f, 36_000).ToArray();
             var bytes = new byte[samples.Length * sizeof(float)];
             Buffer.BlockCopy(samples, 0, bytes, 0, bytes.Length);
             LiveAudioAvailable?.Invoke(true, bytes, WaveFormat.CreateIeeeFloatWaveFormat(16000, 1), false, 0);

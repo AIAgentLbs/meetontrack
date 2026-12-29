@@ -190,10 +190,15 @@ public sealed class LiveTranscriptionCoordinator : IAsyncDisposable
         var silentSamples = 0;
         var text = "";
         var id = 0L;
+        var microphone = speaker == SpeakerLabels.Me;
+        bool ShouldFeed() => microphone
+            ? AudioPreprocessor.HasMicSignal(frame.AsSpan(0, filled))
+            : utteranceSamples > 0 || HasAudibleAudio(frame.AsSpan(0, filled));
         async Task FeedAsync(int count, CancellationToken cancellation)
         {
             var watch = Stopwatch.StartNew();
             await stream.FeedAsync(frame, count, cancellation).ConfigureAwait(false);
+            utteranceSamples += count;
             Diagnostic?.Invoke(this, new LiveDiagnostic(speaker, "feed", watch.ElapsedMilliseconds, capture.ElapsedMs - frameAt - count * 1000L / 16000));
         }
         async Task CommandAsync(byte command, CancellationToken cancellation)
@@ -212,6 +217,7 @@ public sealed class LiveTranscriptionCoordinator : IAsyncDisposable
         }
         async Task CloseUtteranceAsync()
         {
+            if (microphone && utteranceSamples == 0) return;
             await CommandAsync(1, token).ConfigureAwait(false);
             Publish(true);
             await CommandAsync(2, token).ConfigureAwait(false);
@@ -228,7 +234,7 @@ public sealed class LiveTranscriptionCoordinator : IAsyncDisposable
                 // Loopback sends no packets in silence; close the block on its next packet.
                 if (previousEnd > 0 && packet.OffsetMs - previousEnd > 2000)
                 {
-                    if (filled > 0 && (utteranceSamples > 0 || HasAudibleAudio(frame.AsSpan(0, filled))))
+                    if (filled > 0 && ShouldFeed())
                     {
                         if (utteranceSamples == 0) utteranceAt = frameAt;
                         await FeedAsync(filled, token).ConfigureAwait(false);
@@ -250,11 +256,11 @@ public sealed class LiveTranscriptionCoordinator : IAsyncDisposable
                     filled += copy;
                     offset += copy;
                     if (filled < FrameSamples) continue;
-                    // An idle decoder must not run language detection on endless
-                    // silence. Keep the whole first audible frame, including its
-                    // leading audio; the durable recorder receives every packet.
-                    if (utteranceSamples == 0 && !HasAudibleAudio(frame.AsSpan(0, filled)))
+                    // Finish the previous reply before a silent mic frame can
+                    // extend it with invented words. The WAV receives every packet.
+                    if (!ShouldFeed())
                     {
+                        if (microphone) await CloseUtteranceAsync().ConfigureAwait(false);
                         filled = 0;
                         continue;
                     }
@@ -262,7 +268,6 @@ public sealed class LiveTranscriptionCoordinator : IAsyncDisposable
                     await FeedAsync(frame.Length, token).ConfigureAwait(false);
                     decodedThroughMs = frameAt + FrameSamples * 1000L / 16000;
                     filled = 0;
-                    utteranceSamples += FrameSamples;
                     var next = stream.Text;
                     silentSamples = next != text ? 0 : silentSamples + FrameSamples;
                     if (next != text) Publish(false);
@@ -280,14 +285,17 @@ public sealed class LiveTranscriptionCoordinator : IAsyncDisposable
                 using var finish = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                 try
                 {
-                    if (filled > 0 && (utteranceSamples > 0 || HasAudibleAudio(frame.AsSpan(0, filled))))
+                    if (filled > 0 && ShouldFeed())
                     {
                         if (utteranceSamples == 0) utteranceAt = frameAt;
                         await FeedAsync(filled, finish.Token).ConfigureAwait(false);
                         decodedThroughMs = frameAt + filled * 1000L / 16000;
                     }
-                    await CommandAsync(1, finish.Token).ConfigureAwait(false);
-                    Publish(true);
+                    if (!microphone || utteranceSamples > 0)
+                    {
+                        await CommandAsync(1, finish.Token).ConfigureAwait(false);
+                        Publish(true);
+                    }
                 }
                 catch (Exception exception) when (exception is OperationCanceledException or IOException) { }
             }
@@ -305,7 +313,8 @@ public sealed class LiveTranscriptionCoordinator : IAsyncDisposable
     {
         double energy = 0;
         foreach (var sample in samples) energy += sample * sample;
-        return energy > samples.Length * 0.00000001; // RMS above -80 dBFS; preserve very quiet speech.
+        const double floor = AudioPreprocessor.AudibleFloor;
+        return energy > samples.Length * floor * floor;
     }
     private async Task StopCoreAsync()
     {

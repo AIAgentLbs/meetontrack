@@ -8,6 +8,49 @@ import server
 
 
 class CanonicalTranscriptTests(unittest.TestCase):
+    def test_silent_mic_final_does_not_restore_live_words_in_report_or_talk_share(self):
+        from teleprompter import talk_share
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        recording = root / "recordings" / "fixture"
+        recording.mkdir(parents=True)
+        archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
+        started = "2026-10-16T09:00:00Z"
+        (recording / "meta.json").write_text(json.dumps({"started": started}))
+        mic = {"source": "microphone", "timestamp": started, "end_timestamp": "2026-10-16T09:00:01Z",
+               "text": "phantom"}
+        remote = {"source": "system", "timestamp": started, "text": "Вопрос"}
+        for index, others in enumerate([[], [remote]]):
+            meeting = f"synthetic-{index}"
+            live = {"version": 1, "source": "fixture", "meeting_id": meeting, "status": "finished", "started_at": started,
+                    "updated_at": started, "recording_dir": str(recording), "remote_attendees": ["Guest"],
+                    "segments": [mic, *others]}
+            path = root / "live.json"
+            path.write_text(json.dumps(live))
+            archive.sync_transcript(live)
+            final = {"engine": "fixture", "segments": []}
+            target = recording / "transcript.json"
+            for value in [None, [], [[0, 0]], [[-1, 1000]], [[True, 1000]], ["invalid"]]:
+                target.write_text(json.dumps(dict(final, quiet_mic_ranges_ms=value)))
+                self.assertIsNone(server.canonical_segments(live))
+            target.write_text(json.dumps(dict(final, quiet_mic_ranges_ms=[[0, 1000]])))
+            replies = [dict(mic, text="yes", end_timestamp="2026-10-16T09:00:01.001Z"),
+                       dict(mic, text="da", end_timestamp="unknown"),
+                       {"source": "microphone", "timestamp": started, "text": "да"}]
+            self.assertEqual(server.canonical_segments(dict(live, segments=[mic, *replies])), replies)
+            with patch.object(server, "capture_mentions"), patch.object(server, "RECOVERED_TRANSCRIPTS_ROOT", root):
+                bridge = server.TranscriptState(path)
+                bridge.refresh()
+                self.assertEqual(bridge.snapshot()["meeting_id"], meeting)
+                lines = bridge.snapshot()["segments"]
+                self.assertEqual([s["text"] for s in lines], [s["text"] for s in others])
+                self.assertEqual(talk_share(lines, server.datetime.fromisoformat(started).timestamp()), 0)
+            self.assertTrue(archive.import_final_transcript(live))
+            archive.sync_transcript(live)
+            detail = archive.report_detail(meeting)
+            self.assertEqual([s["text"] for s in detail["transcript"]], [s["text"] for s in others])
+            self.assertNotIn("phantom", archive._report_html(detail, []))
+
     def test_a_finished_report_does_not_change_on_replay(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)

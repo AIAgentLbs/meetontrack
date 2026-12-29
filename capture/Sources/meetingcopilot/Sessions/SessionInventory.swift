@@ -137,6 +137,7 @@ enum SessionInventory {
 
         let calendar = meta["calendar"] as? [String: Any]
         let transcript = PostProcessor.readTranscript(dir)
+        let empty = transcript?.empty_tracks_for != nil || transcript?.quiet_mic_ranges_ms != nil
         let names = SpeakerNames.read(from: dir)
 
         let transcriptStep: Step
@@ -169,14 +170,14 @@ enum SessionInventory {
                 dir: dir,
                 artifact: exists(SpeakerNames.file),
                 statusKey: SessionState.Key.speakersStatus,
-                enabled: policy.names && transcript?.empty_tracks_for == nil,
+                enabled: policy.names && !empty,
                 blocked: transcriptStep != .done
             ),
             summary: step(
                 dir: dir,
                 artifact: exists("summary.md"),
                 statusKey: SessionState.Key.summaryStatus,
-                enabled: policy.summary && transcript?.empty_tracks_for == nil,
+                enabled: policy.summary && !empty,
                 blocked: transcriptStep != .done
             ),
             namedSpeakers: counts,

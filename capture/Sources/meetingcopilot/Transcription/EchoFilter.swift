@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 /// Drops mic segments that are echoes of system playback. When a meeting
@@ -18,6 +19,30 @@ import Foundation
 /// `mic_voice_processing` prevents the echo at capture; this pass guards
 /// sessions recorded raw (or where the voice unit fell back).
 enum EchoFilter {
+    /// MEETONTRACK-286: one audible sample saves the whole phrase. A missing
+    /// channel, incomplete read or uncertain timing cannot prove silence.
+    static func dropSilentMic(
+        _ segments: [Transcript.Segment], track: SessionMeta.Track, in directory: URL
+    ) -> [Transcript.Segment] {
+        guard segments.contains(where: { isSide($0.speaker, "me") }),
+              let file = try? AVAudioFile(forReading: directory.appendingPathComponent(track.file)),
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 1 << 16)
+        else { return segments }
+        let framesPerMs = file.processingFormat.sampleRate / 1000
+        return segments.filter { segment in
+            guard isSide(segment.speaker, "me"), segment.start_ms >= track.offsetMs,
+                  segment.end_ms > segment.start_ms else { return true }
+            let start = (Double(segment.start_ms) - Double(track.offsetMs)) * framesPerMs
+            let end = (Double(segment.end_ms) - Double(track.offsetMs)) * framesPerMs
+            guard start >= 0, end > start, end <= Double(file.length) else { return true }
+            file.framePosition = AVAudioFramePosition(start)
+            guard file.framePosition == AVAudioFramePosition(start) else { return true }
+            return AudioLevel.fileStaysBelow(
+                AudioLevel.micAudibleFloor, file: file, buffer: buffer,
+                until: AVAudioFramePosition(ceil(end)), channel: track.channel) != true
+        }
+    }
+
     /// After acoustic cancellation, only exact sequences of at least five
     /// words are removable. A mixed echo/local segment survives in full unless
     /// every word is accounted for. ASR may split that sequence into words.
