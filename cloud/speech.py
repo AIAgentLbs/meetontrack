@@ -255,7 +255,10 @@ def register(app, database, require):
         finally:
             path.unlink(missing_ok=True)
         if provider is eleven:
-            eleven.dispatch()
+            try:
+                eleven.dispatch()
+            except (sqlite3.Error, RuntimeError, OSError):
+                pass  # The job is committed. Maintenance will dispatch it.
         return dict(id=job, status="queued")
 
     def poll(db, job, remote, provider):
@@ -323,8 +326,7 @@ def register(app, database, require):
             with db:
                 db.execute("DELETE FROM speech_uploads WHERE created<=?", (now - 900,))
                 db.execute("UPDATE speech_jobs SET reply=NULL,expires=NULL WHERE expires<=?", (now,))
-            eleven.dispatch()
-            eleven.retry_deletes()
+            eleven.maintain()
             rows = db.execute("""SELECT r.id,remote,engine,settled, collected OR j.id IS NULL OR r.created<=?
                                  FROM speech_remote r LEFT JOIN speech_jobs j USING(id)
                                  ORDER BY r.created""", (now - RETENTION,)).fetchall()

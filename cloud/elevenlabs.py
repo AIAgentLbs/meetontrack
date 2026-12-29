@@ -13,7 +13,8 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, nullcontext
+from contextlib import closing, nullcontext, suppress
+from itertools import chain
 from pathlib import Path
 from urllib.parse import quote
 
@@ -23,6 +24,8 @@ RETENTION = 86400 - 120
 LIVE = """SELECT r.remote, j.workspace FROM speech_remote r JOIN speech_jobs j USING(id)
           JOIN workspaces w ON w.id=j.workspace
           WHERE r.engine='elevenlabs' AND NOT r.collected AND r.created>?"""
+RUNNABLE = LIVE + """ AND NOT EXISTS (SELECT 1 FROM eleven_channels
+                                   WHERE job=r.remote AND state='failed')"""
 
 
 class Retry(Exception):
@@ -87,7 +90,7 @@ def duration(path):
 
 def utterances(words, channel):
     """Words to turns, in the labels the apps read: channel 2, second voice is 2B. Mono is A, B."""
-    turns, last = [], None
+    turns, last, prefix = [], None, ""
     for word in words:
         if word.get("type") == "audio_event" or not isinstance(word.get("text"), str):
             continue
@@ -95,6 +98,8 @@ def utterances(words, channel):
         if word.get("type") == "spacing" or type(start) not in (int, float) or type(end) not in (int, float):
             if turns:
                 turns[-1]["text"] += word["text"]
+            else:
+                prefix += word["text"]
             continue
         voice = word.get("speaker_id") or "speaker_0"
         if not turns or voice != last or start * 1000 - turns[-1]["end"] > PAUSE * 1000:
@@ -105,6 +110,9 @@ def utterances(words, channel):
                 letter = chr(65 + digit) + letter
             turns.append(dict(start=round(start * 1000), end=0, text="", speaker=f"{channel or ''}{letter}",
                               **({"channel": channel} if channel else {})))
+        if prefix:
+            turns[-1]["text"] = prefix.rstrip() + " "
+            prefix = ""
         turns[-1]["text"] += word["text"]
         turns[-1]["end"] = round(end * 1000)
         last = voice
@@ -120,6 +128,7 @@ class ElevenLabs:
         self.reserve = reserve
         self.lock = lock or threading.RLock()
         self.active = {}
+        self.pending = {}
         self.pool = ThreadPoolExecutor(4, thread_name_prefix="elevenlabs")
         with self.connect() as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS eleven_channels(
@@ -132,7 +141,7 @@ class ElevenLabs:
             for path in folder.iterdir():
                 if re.fullmatch(r"[a-f0-9]{64}", path.name) and path.name not in handles:
                     path.unlink()
-                elif re.fullmatch(r"[a-zA-Z0-9_-]+\.(src|fields|[0-9]+\.(part|json|flac))", path.name):
+                elif re.fullmatch(r"[a-zA-Z0-9_-]+\.(src|fields|[0-9]+\.(part|json|flac|id))", path.name):
                     jobs.add(path.name.split(".")[0])
             jobs.update(job for job, in db.execute("SELECT DISTINCT job FROM eleven_channels"))
             for job in jobs - live.keys():
@@ -154,7 +163,8 @@ class ElevenLabs:
                     path.rename(done)
                 else:
                     path.unlink()
-        for path in self.folder.glob(f"{job}.*.json"):
+        # A complete answer supersedes an ID saved before SQLite became writable.
+        for path in chain(self.folder.glob(f"{job}.*.id"), self.folder.glob(f"{job}.*.json")):
             channel = int(path.name.split(".")[1])
             try:
                 answer = json.loads(path.read_text())
@@ -197,18 +207,22 @@ class ElevenLabs:
         with self.lock, self.connect() as db:
             now = time.time()
             rows = db.execute(f"""SELECT job,channel,workspace FROM eleven_channels
-                                 JOIN ({LIVE}) ON remote=job WHERE state='ready' AND retry<=?
+                                 JOIN ({RUNNABLE}) ON remote=job WHERE state='ready' AND retry<=?
                                  ORDER BY retry,eleven_channels.rowid""", (now - RETENTION, now)).fetchall()
             for job, channel, workspace in rows:
                 if len(self.active) >= 4:
                     break
-                if (job, channel) in self.active or list(self.active.values()).count(workspace) >= 2:
+                if (job, channel) in self.active or (job, channel) in self.pending:
+                    continue
+                if list(self.active.values()).count(workspace) >= 2:
                     continue
                 self.active[job, channel] = workspace
-                if channel == -1:
-                    self.pool.submit(self.prepare, self.folder / f"{job}.src")
-                else:
-                    self.pool.submit(self.work, self.folder / f"{job}.{channel}.flac")
+                name = f"{job}.src" if channel == -1 else f"{job}.{channel}.flac"
+                try:
+                    self.pool.submit(self.work, self.folder / name)
+                except Exception:
+                    self.active.pop((job, channel), None)
+                    raise
 
     def __call__(self, method, path, body=None, length=None):
         job = path.rsplit("/", 1)[-1]
@@ -235,31 +249,6 @@ class ElevenLabs:
         data = json.dumps(value)
         with self.reserve(path, len(data)) if self.reserve else nullcontext():
             path.write_text(data)
-
-    def prepare(self, source):
-        job = source.stem
-        try:
-            files = split(source, source.with_suffix(""), self.reserve) if source.exists() else []
-        except (OSError, ValueError, subprocess.SubprocessError):
-            files = []
-        with self.lock, self.connect() as db:
-            self.active.pop((job, -1), None)
-            try:
-                with db:
-                    prepared = files and db.execute(
-                        "DELETE FROM eleven_channels WHERE job=? AND channel=-1", (job,)).rowcount
-                    if prepared:
-                        db.executemany("INSERT INTO eleven_channels(job,channel,state) VALUES(?,?,'ready')",
-                                       [(job, int(path.name.split(".")[1])) for path in files])
-            except sqlite3.Error:
-                prepared = False
-            source.unlink(missing_ok=True)
-            if not prepared:
-                for path in files:
-                    path.unlink(missing_ok=True)
-                with db:
-                    db.execute("UPDATE eleven_channels SET state='failed' WHERE job=? AND channel=-1", (job,))
-        self.dispatch()
 
     def request(self, method, path, body=None, headers=()):
         with closing(http.client.HTTPSConnection(self.base.netloc, timeout=3600 if body is not None else 30,
@@ -297,27 +286,47 @@ class ElevenLabs:
             "Content-Length": str(len(head) + path.stat().st_size + len(tail))}))
 
     def work(self, path):
-        job, number, _ = path.name.split(".")
-        channel = int(number)
+        job, suffix = path.name.split(".", 1)
+        channel = -1 if suffix == "src" else int(suffix.split(".")[0])
         try:
-            self.send(job, channel, path)
+            if channel == -1:
+                try:
+                    files = split(path, path.with_suffix(""), self.reserve) if path.exists() else []
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    files = []
+                result = dict(files=files) if files else dict(failed=True)
+            else:
+                result = self.send(job, channel, path)
+                if result is None:
+                    return
+            with self.lock:
+                if result.get("id") and (job, channel) not in self.pending:
+                    return  # Deletion already took the ID while we measured the audio.
+                self.pending[job, channel] = result
+                deleted = self.finish(job, channel)
+            if deleted:
+                self.retry_deletes(job)
+        except sqlite3.Error:
+            return  # Maintenance resumes an unclaimed input or finishes the pending result.
         finally:
             with self.lock:
                 self.active.pop((job, channel), None)
-            self.dispatch()
+        self.dispatch()
 
     def send(self, job, channel, path):
         # No synchronous idempotency key or lookup without a returned ID. An interrupted POST
         # may already have been billed, so only an explicit rejection may put it back in the queue.
         with self.lock, self.connect() as db, db:
+            if any(owner == job and result.get("failed") for (owner, _), result in self.pending.items()):
+                return
             row = db.execute(f"""UPDATE eleven_channels SET state='sending'
                                  WHERE job=? AND channel=? AND state='ready'
-                                 AND job IN (SELECT remote FROM ({LIVE})) RETURNING attempt""",
+                                 AND job IN (SELECT remote FROM ({RUNNABLE})) RETURNING attempt""",
                              (job, channel, time.time() - RETENTION)).fetchone()
             if not row:
                 return
 
-        answer = None
+        transcript = None
         try:
             fields = json.loads((self.folder / f"{job}.fields").read_text())
             reply = self.recognize(path, fields)
@@ -325,18 +334,10 @@ class ElevenLabs:
             if not isinstance(transcript, str) or not transcript:
                 transcript = None
             else:
-                # Retain the ID before probing or writing text, even if deletion won during the POST.
-                save = """INSERT INTO eleven_channels(job,channel,state,transcript) VALUES(?,?,'delete',?)
-                          ON CONFLICT(job,channel) DO UPDATE SET transcript=excluded.transcript"""
-                with self.lock, self.connect() as db:
-                    try:
-                        with db:
-                            db.execute(save, (job, channel, transcript))
-                    except sqlite3.Error:
-                        path.unlink(missing_ok=True)
-                        with db:
-                            db.execute(save, (job, channel, transcript))
-                        raise
+                # The ID must survive a locked database and a restart, even if probing fails.
+                with self.lock, suppress(OSError):
+                    self.pending[job, channel] = dict(id=transcript)
+                    self.write(path.with_suffix(".id"), self.pending[job, channel])
             seconds = reply.get("audio_duration_secs")
             if type(seconds) not in (int, float) or not 0 < seconds < 2**63:
                 seconds = duration(path)
@@ -346,44 +347,57 @@ class ElevenLabs:
                 raise ValueError
             turns = utterances(words or [], channel)
             if not turns and isinstance(text, str) and text.strip():
-                turns = [dict(start=0, end=round(seconds * 1000), text=text,
-                              **({"channel": channel} if channel else {}))]
-            answer = dict(id=transcript, seconds=seconds, turns=turns)
+                turns = utterances([dict(start=0, end=seconds, text=text)], channel)
+            return dict(id=transcript, seconds=seconds, turns=turns)
         except Retry:
             if row[0] < ATTEMPTS - 1:
-                with self.lock, self.connect() as db, db:
-                    db.execute("""UPDATE eleven_channels SET state='ready',attempt=attempt+1,retry=?
-                                  WHERE job=? AND channel=? AND state='sending'""",
-                               (int(time.time()) + 30 * 4 ** row[0], job, channel))
-                return
+                return dict(retry=int(time.time()) + 30 * 4 ** row[0])
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, Refused,
-                http.client.HTTPException, subprocess.SubprocessError, sqlite3.Error):
+                http.client.HTTPException, subprocess.SubprocessError):
             pass
+        return dict(id=transcript, failed=True)
 
-        with self.lock, self.connect() as db:
-            path.unlink(missing_ok=True)
-            if db.execute(LIVE + " AND r.remote=?", (time.time() - RETENTION, job)).fetchone():
-                part = path.with_suffix(".part")
-                try:
-                    if answer:
-                        self.write(part, answer)
-                        part.rename(path.with_suffix(".json"))
-                except OSError:
-                    answer = None
-                finally:
-                    part.unlink(missing_ok=True)
-                with db:
-                    db.execute("UPDATE eleven_channels SET state=? WHERE job=? AND channel=?",
-                               ("done" if answer else "failed", job, channel))
-                return
-            self.discard(db, job)
-        self.retry_deletes(job)
+    def finish(self, job, channel):
+        result = self.pending[job, channel]
+        with self.connect() as db, db:
+            if not db.execute(LIVE + " AND r.remote=?", (time.time() - RETENTION, job)).fetchone():
+                self.discard(db, job)
+                return True
+            if "files" in result:
+                db.execute("DELETE FROM eleven_channels WHERE job=? AND channel=-1", (job,))
+                db.executemany("INSERT INTO eleven_channels(job,channel,state) VALUES(?,?,'ready')",
+                               [(job, int(path.name.split(".")[1])) for path in result["files"]])
+            elif "retry" in result:
+                db.execute("""UPDATE eleven_channels SET state='ready',attempt=attempt+1,retry=?
+                              WHERE job=? AND channel=? AND state='sending'""", (result["retry"], job, channel))
+            else:
+                part = self.folder / f"{job}.{channel}.part"
+                done = part.with_suffix(".json")
+                if channel != -1:
+                    with suppress(OSError):  # Discard retries any remaining files.
+                        part.with_suffix(".flac").unlink(missing_ok=True)
+                if not result.get("failed") and not done.exists():
+                    try:
+                        self.write(part, result)
+                        part.rename(done)
+                    except OSError:
+                        pass
+                # A published answer also recovers the ID if SQLite cannot commit yet.
+                db.execute("UPDATE eleven_channels SET state=?,transcript=? WHERE job=? AND channel=?",
+                           ("done" if done.exists() else "failed", result.get("id"), job, channel))
+        del self.pending[job, channel]
+        if channel == -1:
+            (self.folder / f"{job}.src").unlink(missing_ok=True)
+        elif "retry" not in result:
+            part.unlink(missing_ok=True)
+            part.with_suffix(".id").unlink(missing_ok=True)
 
     def status(self, job):
         with self.lock, self.connect() as db:
             channels = db.execute("SELECT channel,state FROM eleven_channels WHERE job=?", (job,)).fetchall()
-            if not channels or any(state in ("failed", "delete") or
-                                   (state == "sending" and (job, n) not in self.active) for n, state in channels):
+            if not channels or any(state in ("failed", "delete", "cleanup") or
+                                   (state == "sending" and (job, n) not in self.active
+                                    and (job, n) not in self.pending) for n, state in channels):
                 return dict(status="error")
             if any(state != "done" for _, state in channels):
                 return dict(status="processing")
@@ -396,12 +410,40 @@ class ElevenLabs:
                 return dict(status="error")
 
     def discard(self, db, job):
+        pending = [key for key in self.pending if key[0] == job]
+        for key in pending:
+            if transcript := self.pending[key].get("id"):
+                db.execute("INSERT OR REPLACE INTO eleven_channels(job,channel,state,transcript) VALUES(?,?,'delete',?)",
+                           (*key, transcript))
         db.execute("DELETE FROM speech_remote WHERE engine='elevenlabs' AND remote=?", (job,))
         db.execute("DELETE FROM eleven_channels WHERE job=? AND transcript IS NULL", (job,))
         db.execute("UPDATE eleven_channels SET state='delete' WHERE job=?", (job,))
+        db.execute("INSERT INTO eleven_channels(job,channel,state) VALUES(?,-1,'cleanup')", (job,))
         db.commit()
+        for key in pending:
+            del self.pending[key]
+        self.remove_files(db, job)
+
+    def remove_files(self, db, job):
+        failed = False
         for path in self.folder.glob(f"{job}.*"):
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                failed = True
+        if not failed:
+            db.execute("DELETE FROM eleven_channels WHERE job=? AND state='cleanup'", (job,))
+
+    def maintain(self):
+        with self.lock:
+            for key in list(self.pending):
+                if key in self.pending and key not in self.active:
+                    self.finish(*key)
+            with self.connect() as db, db:
+                for job, in db.execute("SELECT job FROM eleven_channels WHERE state='cleanup'").fetchall():
+                    self.remove_files(db, job)
+        self.dispatch()
+        self.retry_deletes()
 
     def purge_deleted(self):
         with self.lock, self.connect() as db, db:

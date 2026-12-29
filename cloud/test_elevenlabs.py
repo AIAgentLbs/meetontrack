@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing, suppress
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -32,6 +33,12 @@ class UtterancesTest(unittest.TestCase):
     def test_speakers_after_z_stay_distinct(self):
         words = [word("Hi", n, n + .5, f"speaker_{n}") for n in (25, 26, 27)]
         self.assertEqual([x["speaker"] for x in utterances(words, 2)], ["2Z", "2AA", "2AB"])
+
+    def test_untimed_words_before_and_between_timed_words_survive(self):
+        words = [word("No", None, None), word("deal", 1, 2), word(" ", None, None, kind="spacing"),
+                 word("this", None, None), word(" ", None, None, kind="spacing"), word("time", 2, 3)]
+        self.assertEqual(utterances(words, 2), [dict(start=1000, end=3000, text="No deal this time",
+                                                   speaker="2A", channel=2)])
 
     def test_turns_follow_voice_and_pause(self):
         words = [word("Hi", 0, .4), word(" ", .4, .5, kind="spacing"), word("there.", .5, .9),
@@ -162,6 +169,113 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(reply.status_code, 200)
         return "transcript/" + reply.json["id"]
 
+    def test_untimed_stereo_keeps_speaker_labels(self):
+        self.answer = dict(text="Hello", words=[word("Hello", None, None)])
+        path = self.submit()
+        self.run_queue()
+        turns = self.call(path).json["utterances"]
+        self.assertEqual([(t["channel"], t.get("speaker")) for t in turns], [(1, "1A"), (2, "2A")])
+
+    def test_dispatch_failure_still_returns_committed_job(self):
+        self.channels = (0,)
+        with patch.object(ElevenLabs, "dispatch", side_effect=sqlite3.OperationalError("locked")):
+            path = self.submit()
+        self.cleanup()
+        self.run_queue()
+        reply = self.call(path)
+        self.assertEqual(reply.json["text"], "Channel1")
+        reply.close()
+        self.assertEqual(self.db.execute("SELECT seconds FROM speech_jobs").fetchall(), [(62,)])
+
+    def test_failed_preparations_release_all_slots(self):
+        self.channels = (0,)
+        for workspace in ("one", "one", "two", "two"):
+            self.submit(workspace)
+        self.assertEqual(len(self.queue), 4)
+        with patch.object(ElevenLabs, "connect", side_effect=sqlite3.OperationalError("offline")):
+            for _ in range(4):
+                with suppress(sqlite3.Error):
+                    self.run_queue(1)
+        with patch("time.time", return_value=time.time() + 86400):
+            self.cleanup()
+        path = self.submit()
+        self.run_queue()
+        self.assertEqual(self.call(path).json["status"], "completed")
+
+    def locked_answer(self, exclusive=False):
+        self.channels = (0,)
+        path = self.submit()
+        recognize = ElevenLabs.recognize
+
+        def locked(engine, *args):
+            reply = recognize(engine, *args)
+            self.db.execute("BEGIN EXCLUSIVE" if exclusive else "BEGIN IMMEDIATE")
+            return reply
+
+        with patch.object(ElevenLabs, "recognize", locked), patch.object(
+                ElevenLabs, "connect", lambda engine: closing(sqlite3.connect(self.database, timeout=0))):
+            with suppress(sqlite3.Error):
+                self.run_queue()
+        self.db.rollback()
+        return path
+
+    def test_database_lock_does_not_lose_paid_answer(self):
+        path = self.locked_answer()
+        self.cleanup()
+        self.run_queue()
+        reply = self.call(path)
+        self.assertEqual(reply.json.get("text"), "Channel1")
+        reply.close()
+        self.assertEqual([x[0] for x in self.requests], ["POST", "DELETE"])
+
+    def test_restart_recovers_paid_answer_after_locked_save(self):
+        path = self.locked_answer()
+        self.restart()
+        self.run_queue()
+        reply = self.call(path)
+        self.assertEqual(reply.json.get("text"), "Channel1")
+        reply.close()
+        self.assertEqual([x[0] for x in self.requests], ["POST", "DELETE"])
+
+    def test_unsaved_id_survives_workspace_deletion_and_restart(self):
+        self.locked_answer(exclusive=True)
+        self.drop_workspace()
+        self.restart()
+        self.cleanup()
+        self.assertEqual([x[:2] for x in self.requests], [
+            ("POST", "/v1/speech-to-text"), ("DELETE", "/v1/speech-to-text/transcripts/remote1")])
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_failed_unlink_is_retried_after_collection(self):
+        self.channels = (0,)
+        path = self.submit()
+        self.run_queue()
+        reply = self.call(path)
+        unlink = Path.unlink
+
+        def fail_json(file, **kwargs):
+            if file.suffix == ".json":
+                raise PermissionError
+            unlink(file, **kwargs)
+
+        with patch.object(Path, "unlink", fail_json):
+            reply.close()
+        self.drop_workspace()
+        with patch("time.time", return_value=time.time() + 3 * 86400):
+            self.cleanup()
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.assertEqual([x[0] for x in self.requests], ["POST", "DELETE"])
+
+    def test_terminal_failure_stops_a_sibling_retry(self):
+        path = self.submit()
+        self.statuses = [429, 422, 200]
+        self.run_queue()
+        with patch("time.time", return_value=time.time() + 60):
+            self.cleanup()
+            self.run_queue()
+        self.assertEqual([x[0] for x in self.requests], ["POST", "POST"])
+        self.assertEqual(self.call(path).json["status"], "error")
+
     def test_restart_discards_deleted_expired_and_unowned_before_work(self):
         for workspace in ("one", "two"):
             self.submit(workspace)
@@ -290,7 +404,7 @@ class ServiceTest(unittest.TestCase):
         path = self.submit()
 
         def dispatch(fn, *args):
-            if fn.__name__ == "prepare":
+            if args[0].suffix == ".src":
                 fn(*args)
             else:
                 self.queue.append((fn, *args))
@@ -459,9 +573,9 @@ class ServiceTest(unittest.TestCase):
         reply.close()
         path = self.submit()
         self.requests.clear()
-        self.statuses = [422, 500]
+        self.statuses = [422]
         self.run_queue()
-        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(len(self.requests), 1)
         reply = self.call(path)
         self.assertEqual(reply.json, dict(status="error", error="transcription_failed"))
         reply.close()
@@ -480,9 +594,9 @@ class ServiceTest(unittest.TestCase):
         path = self.submit()
         self.queue.clear()
         again = ElevenLabs(urlsplit("https://speech.invalid/v1"), "private", "chosen", self.folder, Failed)
-        self.assertEqual([call[0].__name__ for call in self.queue], ["prepare"])
+        self.assertEqual([call[1].suffix for call in self.queue], [".src"])
         self.run_queue(1)
-        self.assertEqual([call[0].__name__ for call in self.queue], ["work", "work"])
+        self.assertEqual([call[1].suffix for call in self.queue], [".flac", ".flac"])
         self.run_queue()
         reply = self.call(path)
         self.assertEqual(reply.json["status"], "completed")
