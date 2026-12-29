@@ -316,7 +316,7 @@ internal sealed class SetupForm
         live.Click += (_, _) => Change(settings => settings.LiveTranscription.Enabled = live.IsChecked == true);
         keepAudio.Click += (_, _) => Change(settings => settings.KeepAudio = keepAudio.IsChecked == true);
 
-        summaries.Click += (_, _) => Change(settings => settings.Summary.Enabled = summaries.IsChecked == true);
+        summaries.Click += (_, _) => Change(settings => MeetingEgress.SetSummariesEnabled(settings, summaries.IsChecked == true));
         tray.Click += (_, _) => Change(settings => settings.TrayIcon = tray.IsChecked == true);
         taskbar.Click += (_, _) => Change(settings => settings.TaskbarIcon = taskbar.IsChecked == true);
         autoRecord.Click += (_, _) => Change(settings => settings.AutoRecord.Enabled = autoRecord.IsChecked == true);

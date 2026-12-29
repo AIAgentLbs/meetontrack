@@ -940,10 +940,11 @@ class ApiKeyAdapter:
         key = self.key()
         return f"{self.base}|{hashlib.sha256(key.encode()).hexdigest()[:16] if key else ''}"
 
-    def _request(self, path, payload=None, timeout=20):
+    def _request(self, path, payload=None, timeout=20, *, base_url=None):
         headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {self.key()}"} if self.key() else {})}
         data = None if payload is None else json.dumps(payload).encode("utf-8")
-        with urllib.request.urlopen(urllib.request.Request(self.base + path, data=data, headers=headers),
+        base = self.base if base_url is None else base_url
+        with urllib.request.urlopen(urllib.request.Request(base + path, data=data, headers=headers),
                                     timeout=timeout) as response:
             return json.loads(response.read(OUTPUT_LIMIT).decode("utf-8"))
 
@@ -975,7 +976,7 @@ class ApiKeyAdapter:
         return _available(self, sorted(models, key=lambda model: model["id"]), "API key")
 
     def call(self, choice, prompt, *, executable="", env=None, timeout, roots=(), image=None, resume="",
-             keep_session=False, web=False, rules=""):
+             keep_session=False, web=False, rules="", base_url=None):
         if web:
             raise AIChoiceError("unavailable", f"{self.label} cannot search the web here.")
         if roots:
@@ -992,7 +993,7 @@ class ApiKeyAdapter:
         history = ([pinned] if pinned else []) + list(turns)
         try:
             reply = self._request("/chat/completions", {"model": choice["model"], "messages": history + [sent]},
-                                  timeout=timeout)
+                                  timeout=timeout, base_url=base_url)
         except urllib.error.HTTPError as error:
             raise RuntimeError(ai_failure(f"HTTP {error.code} " + error.read(4096).decode("utf-8", "replace"))) from None
         except (OSError, ValueError) as error:

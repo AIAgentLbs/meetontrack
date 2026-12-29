@@ -3,7 +3,7 @@
   const $ = id => document.getElementById(id);
   const en = () => document.documentElement.lang === "en";
   const word = (english, russian) => en() ? english : russian;
-  const windowsRecorder = location.hash === "#windows-ai";
+  const windowsRecorder = window.location?.hash === "#windows-ai";
   let current = {}, recording = false, starting = false;
   const labels = {
     "getting-started-heading": ["Start using MeetOnTrack", "Начать работу с MeetOnTrack"],

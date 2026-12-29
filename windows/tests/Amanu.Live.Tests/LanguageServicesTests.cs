@@ -63,6 +63,42 @@ public sealed class LanguageServicesTests
     }
 
     [Fact]
+    public void Remote_ollama_requires_setup_confirmation()
+    {
+        var settings = Settings("ollama");
+        settings.Summary.Backend = "ollama";
+        settings.Summary.OllamaModel = "local";
+        settings.Summary.OllamaBaseUrl = "http://localhost:9000";
+        const string remote = "https://remote.invalid";
+        Assert.True(MeetingEgress.Effective(settings, "127.0.0.1:8000").Shared);
+        MeetingEgress.SetSummariesEnabled(settings, false);
+        MeetingEgress.SetSummariesEnabled(settings, true);
+        Assert.Equal(new EgressRoute("ollama", "local"), MeetingEgress.Effective(settings, remote));
+        var choice = settings.Unknown!["ai"].GetProperty("choice");
+        settings.Unknown!["ai"] = JsonSerializer.SerializeToElement(new { choice, windows_choice_confirmed = true });
+        Assert.Equal(remote, MeetingEgress.Effective(settings, remote).OllamaBaseUrl);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Enabling_summaries_adopts_only_a_complete_choice(bool complete)
+    {
+        var settings = Settings("fixture-api");
+        settings.Summary.Enabled = false;
+        settings.Summary.Backend = "none";
+        if (!complete) settings.Unknown!["ai"] = JsonSerializer.SerializeToElement(new
+            { choice = new { provider = "fixture-api", model = "fixture" } });
+        Assert.Null(MeetingEgress.Route(EgressPurpose.Summary, settings));
+        MeetingEgress.SetSummariesEnabled(settings, true);
+        Assert.True(settings.Summary.Enabled);
+        var route = MeetingEgress.Route(EgressPurpose.Summary, settings);
+        if (complete) Assert.Equal("fixture-api", route?.Preference);
+        else Assert.Null(route);
+        Assert.False(settings.Unknown!["ai"].TryGetProperty("windows_choice_confirmed", out _));
+    }
+
+    [Fact]
     public async Task Partial_migration_keeps_only_an_explicit_route()
     {
         var settings = Settings("ollama");
@@ -98,9 +134,9 @@ public sealed class LanguageServicesTests
         var models = new LanguageModels(http, new SecretStore(), () => settings);
         await models.AskAsync(EgressPurpose.SpeakerNames, "rules", "speech", CancellationToken.None);
         var post = Assert.Single(handler.Posts);
-        Assert.Equal(LanguageModels.OllamaHost(Environment.GetEnvironmentVariable("OLLAMA_HOST")) + "/api/chat", post.Url);
-        Assert.Equal("http://localhost:9000", LanguageModels.OllamaHost("localhost:9000/"));
-        Assert.Equal(new SummarySettings().OllamaBaseUrl, LanguageModels.OllamaHost(null));
+        Assert.Equal(MeetingEgress.OllamaHost(Environment.GetEnvironmentVariable("OLLAMA_HOST")) + "/api/chat", post.Url);
+        Assert.Equal("http://localhost:9000", MeetingEgress.OllamaHost("localhost:9000/"));
+        Assert.Equal(new SummarySettings().OllamaBaseUrl, MeetingEgress.OllamaHost(null));
         Assert.Equal(expected, post.Body.GetProperty("think").GetRawText());
     }
 
@@ -171,20 +207,50 @@ public sealed class LanguageServicesTests
         Assert.Equal(cleared ? 1 : 2, handler.Posts.Count);
     }
 
-    [Fact]
-    public async Task Only_notes_are_marked_for_merge()
+    [Theory]
+    [InlineData("custom")]
+    [InlineData("ollama")]
+    public async Task Correct_before_splitting_and_mark_only_the_merge(string provider)
     {
         var directory = Directory.CreateTempSubdirectory();
         try
         {
-            var settings = Settings("fixture-api");
-            var handler = new Handler();
+            const string address = "http://localhost:9000/v1";
+            const string header = "hint\nTranscript:\n";
+            var settings = Settings(provider);
+            var choice = settings.Unknown!["ai"].GetProperty("choice");
+            settings.Unknown!["ai"] = JsonSerializer.SerializeToElement(new { choice, custom_base_url = address });
+            var transcript = string.Concat(Enumerable.Repeat("**[0:12] them:** xel\r\n", 2600));
+            var corrected = transcript.Replace("xel", "Zelmap", StringComparison.Ordinal);
+            var handler = new Handler(prepared: header + corrected);
             using var http = new HttpClient(handler);
             var models = new LanguageModels(http, new SecretStore(), () => settings) { Assistant = http, AssistantPort = () => "4567" };
-            await new SummaryService(models, () => settings).GenerateAsync(directory.FullName, new string('a', 60_001), CancellationToken.None);
-            Assert.Equal(3, handler.Posts.Count);
-            Assert.All(handler.Posts.Take(2), request => Assert.False(request.Body.TryGetProperty("phase", out _)));
-            Assert.Equal("merge", handler.Posts.Last().Body.GetProperty("phase").GetString());
+            await new SummaryService(models, () => settings).GenerateAsync(directory.FullName, transcript, CancellationToken.None);
+            Assert.Equal(4, handler.Posts.Count);
+            var first = handler.Posts[0];
+            Assert.EndsWith("/prepare", first.Url);
+            Assert.Equal("before_split", first.Body.GetProperty("phase").GetString());
+            Assert.Equal("Transcript:\n" + transcript, first.Body.GetProperty("prompt").GetString());
+            var calls = handler.Posts.Skip(1).Select(request => request.Body).ToArray();
+            if (provider == "custom")
+            {
+                Assert.All(calls, request =>
+                {
+                    Assert.Equal(address, request.GetProperty("custom_base_url").GetString());
+                    Assert.Equal("true", request.GetProperty("prepared").GetString());
+                });
+                Assert.All(calls.Take(2), request => Assert.False(request.TryGetProperty("phase", out _)));
+                Assert.Equal("merge", calls.Last().GetProperty("phase").GetString());
+            }
+            var prompts = calls.Select(request => provider == "custom" ? request.GetProperty("prompt").GetString()!
+                : request.GetProperty("messages")[1].GetProperty("content").GetString()!).ToArray();
+            Assert.All(prompts.Take(2), prompt =>
+            {
+                Assert.StartsWith(header, prompt);
+                Assert.True(prompt.Length <= SummaryChunker.MaximumCharacters);
+            });
+            Assert.Equal(corrected, string.Concat(prompts.Take(2).Select(prompt => prompt[header.Length..])));
+            Assert.StartsWith("hint\nreply", prompts.Last());
         }
         finally { directory.Delete(true); }
     }
@@ -233,7 +299,7 @@ public sealed class LanguageServicesTests
         Assert.Equal(expected, body.GetProperty("messages")[1].GetProperty("content").GetString());
     }
 
-    private sealed class Handler(bool online = true, string? error = null) : HttpMessageHandler
+    private sealed class Handler(bool online = true, string? error = null, string prepared = "prepared") : HttpMessageHandler
     {
         public List<(string Url, JsonElement Body)> Posts { get; } = [];
 
@@ -264,7 +330,7 @@ public sealed class LanguageServicesTests
             return new() { Content = new StringContent(uri.AbsolutePath switch
             {
                 "/api/ai/recorder" => """{"ok":true,"text":"reply","model":"actual"}""",
-                "/api/ai/recorder/prepare" => """{"ok":true,"text":"prepared"}""",
+                "/api/ai/recorder/prepare" => JsonSerializer.Serialize(new { ok = true, text = prepared }),
                 "/v1/chat/completions" => """{"choices":[{"message":{"content":"reply"}}]}""",
                 "/api/chat" => """{"message":{"content":"reply"}}""",
                 _ => throw new InvalidOperationException(),

@@ -9,7 +9,8 @@ public enum EgressPurpose
     SpeakerNames,
 }
 
-public sealed record EgressRoute(string Preference, string? Model, string Effort = "", string Speed = "", bool Shared = false);
+public sealed record EgressRoute(string Preference, string? Model, string Effort = "", string Speed = "",
+    bool Shared = false, string? OllamaBaseUrl = null);
 
 /// <summary>Setup, summaries and speaker names all use the same effective choice (MEETONTRACK-259).</summary>
 public static class MeetingEgress
@@ -22,7 +23,16 @@ public static class MeetingEgress
         return route.Preference == "none" ? null : route;
     }
 
-    public static EgressRoute Effective(AppSettings settings)
+    public static void SetSummariesEnabled(AppSettings settings, bool enabled)
+    {
+        var summary = settings.Summary;
+        // Retire the installer’s disabled selector only when the user turns on a complete choice.
+        if (enabled && !summary.Enabled && summary.Backend == "none" && Effective(settings, enabling: true).Shared)
+            summary.Backend = new SummarySettings().Backend;
+        summary.Enabled = enabled;
+    }
+
+    public static EgressRoute Effective(AppSettings settings, string? ollamaHost = null, bool enabling = false)
     {
         var summary = settings.Summary;
         var legacy = Legacy(summary);
@@ -35,10 +45,22 @@ public static class MeetingEgress
         if (Field("provider") is not { Length: > 0 } provider || Field("model") is not { Length: > 0 } model ||
             Field("effort") is not { } effort || Field("speed") is not { } speed)
             return legacy.Preference == "auto" ? new("", null) : legacy;
-        if ((legacy.Preference == "ollama" && provider != "ollama" || legacy.Preference == "none") &&
-            !(ai.TryGetProperty("windows_choice_confirmed", out var saved) && saved.ValueKind == JsonValueKind.True))
-            return legacy;
-        return new(provider, model, effort, speed, Shared: true);
+        var host = provider == "ollama" ? OllamaHost(ollamaHost ?? Environment.GetEnvironmentVariable("OLLAMA_HOST")) : null;
+        if (!ai.TryGetProperty("windows_choice_confirmed", out var saved) || saved.ValueKind != JsonValueKind.True)
+        {
+            if (legacy.Preference == "none" && !enabling) return legacy;
+            if (legacy.Preference == "ollama" && (host is null || IsLocal(summary.OllamaBaseUrl) && !IsLocal(host)))
+                return legacy;
+        }
+        return new(provider, model, effort, speed, Shared: true, OllamaBaseUrl: host);
+
+        static bool IsLocal(string url) => Uri.TryCreate(url, UriKind.Absolute, out var uri) && KeyRouting.IsLocal(uri);
+    }
+
+    public static string OllamaHost(string? host)
+    {
+        host = (string.IsNullOrEmpty(host) ? new SummarySettings().OllamaBaseUrl : host).TrimEnd('/');
+        return host.Contains("://", StringComparison.Ordinal) ? host : "http://" + host;
     }
 
     public static EgressRoute Legacy(SummarySettings summary, string? backend = null) =>

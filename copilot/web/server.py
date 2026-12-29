@@ -67,7 +67,8 @@ from teams_participants import teams_one_to_one_name, teams_participant_labels
 from zoom_participants import (SHARING, ZOOM_OCR_SPEAKERS, is_zoom_meeting, label_frames, shared_frame, shared_screen_speaker,
                                legacy_zoom_names, zoom_name, zoom_segments, zoom_tiles)
 from first_run import AIReadiness
-from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, NO_CHOICE, RECORDER_TASKS, SignIns, _file_lock
+from ai_providers import (AIChoiceError, AIService, ApiKeyAdapter, CustomApiAdapter, NO_CHOICE, OllamaAdapter,
+                          RECORDER_TASKS, SignIns, _file_lock)
 import contact_cards
 import memo_check
 from fact_check import FactChecks, extraction_rules, fetch_text, parse_claims, strip_claims, verify as verify_fact, with_speakers
@@ -4007,7 +4008,8 @@ class Handler(BaseHTTPRequestHandler):
                 # Only older Swift recorders need the prompt match (MEETONTRACK-318).
                 summary = task == "summary" and ("task" in payload or system.startswith(
                     "You are taking notes on a meeting from its transcript."))
-                glossary = ARCHIVE.glossary if summary else None
+                # New recorders prepare once before splitting. Applying aliases twice can change a corrected name.
+                glossary = ARCHIVE.glossary if summary and payload.get("prepared") != "true" else None
                 if glossary and payload.get("phase") == "merge":
                     prompt = glossary_hint(glossary) + prompt
                 elif glossary:
@@ -4024,8 +4026,15 @@ class Handler(BaseHTTPRequestHandler):
                     for line in respell_segments(None, speech, glossary):
                         lines[line["index"]] = line["label"] + line["text"]
                     body = "\n".join(lines)
-                    room = limit if payload.get("phase") == "before_split" else limit - len(body)
-                    prompt = glossary_hint(glossary, room) + header + separator + body
+                    if payload.get("phase") == "before_split" and "hint_tokens" in payload:
+                        budget = payload["hint_tokens"]
+                        if not isinstance(budget, str) or not budget.isdecimal() or len(budget) > 10:
+                            raise ValueError("Invalid request body")
+                        hint = glossary_hint(glossary, int(budget), measure=OllamaAdapter.tokens)
+                    else:
+                        room = limit if payload.get("phase") == "before_split" else limit - len(body)
+                        hint = glossary_hint(glossary, room)
+                    prompt = hint + header + separator + body
                 # A separate path cannot accidentally run a provider on an older server.
                 if path.endswith("/prepare"):
                     return self._json({"ok": True, "text": prompt})
@@ -4033,9 +4042,18 @@ class Handler(BaseHTTPRequestHandler):
                 if any(key in payload and payload[key] != (ticket.choice or {}).get(key)
                        for key in ("provider", "model")):
                     return self._json({"ok": False, "error": NO_CHOICE}, HTTPStatus.CONFLICT)
-                if ticket.state == "ready" and not isinstance(AI.adapters[ticket.choice["provider"]], ApiKeyAdapter):
+                adapter = AI.adapters.get((ticket.choice or {}).get("provider"))
+                options = {}
+                if "custom_base_url" in payload:
+                    expected = payload["custom_base_url"]
+                    base = adapter.base if isinstance(adapter, CustomApiAdapter) else None
+                    if not base or not isinstance(expected, str) or base != expected.rstrip("/"):
+                        return self._json({"ok": False, "error": NO_CHOICE}, HTTPStatus.CONFLICT)
+                    # Use this validated address even if the config changes again during dispatch.
+                    options["base_url"] = base
+                if ticket.state == "ready" and not isinstance(adapter, ApiKeyAdapter):
                     raise ValueError("The recorder runs this provider itself")
-                reply = AI.run(task, prompt, ticket, rules=system, timeout=1800)
+                reply = AI.run(task, prompt, ticket, rules=system, timeout=1800, **options)
                 self._json({"ok": True, "text": reply.text, "model": reply.model})
             elif path == "/api/ai/live_effort":
                 # Live tasks (the teleprompter) run the chosen model at this effort; '' means low (MEETONTRACK-234).

@@ -20,7 +20,7 @@ struct LLMBackend {
     let model: String
     /// (system prompt, user prompt) → the answer and the model that gave it.
     let call: (String, String) async throws -> LLMReply
-    var prepare: ((String, String) async throws -> LLMReply)?
+    var prepare: ((String, String, Int?) async throws -> LLMReply)?
     var merge: ((String, String) async throws -> LLMReply)?
     /// The most prompt units (see `measure`) one call may carry, when the provider has a
     /// limit worth sizing to (Ollama's context window); nil means no such limit.
@@ -49,42 +49,44 @@ struct LLMBackend {
         case .unavailable(let reason): return .unavailable(reason)
         case .ready(let choice):
             let served = AIChoice.served.contains(choice.provider)
-            func post(_ system: String, _ prompt: String, phase: String? = nil) async throws -> LLMReply {
+            let customURL = (config?["ai"] as? [String: Any])?["custom_base_url"] as? String ?? ""
+            func post(_ system: String, _ prompt: String, phase: String? = nil, hintTokens: Int? = nil) async throws -> LLMReply {
                 var body = ["task": task, "system": system, "prompt": prompt,
                             "provider": choice.provider, "model": choice.model]
+                if choice.provider == "custom" { body["custom_base_url"] = customURL }
                 body["phase"] = phase
-                return try await recorder(choice, body, !served)
+                let preparing = phase == "before_split"
+                if let hintTokens { body["hint_tokens"] = String(hintTokens) }
+                if !preparing, task == "summary" { body["prepared"] = "true" }
+                return try await recorder(choice, body, preparing)
             }
-            if served {
-                var backend = LLMBackend(name: choice.provider, model: choice.model) { try await post($0, $1) }
-                backend.merge = { try await post($0, $1, phase: "merge") }
-                return .ready(backend)
-            }
-            let direct: LLMBackend
+            var backend: LLMBackend
             switch choice.provider {
+            case _ where served:
+                backend = LLMBackend(name: choice.provider, model: choice.model) { try await post($0, $1) }
+                backend.merge = { try await post($0, $1, phase: "merge") }
             case "codex":
                 guard let path = tool("codex") else { return .unavailable("the codex CLI is not installed") }
-                direct = codex(path: path, choice: choice)
+                backend = codex(path: path, choice: choice)
             case "claude":
                 guard let path = tool("claude") else { return .unavailable("the claude CLI is not installed") }
                 guard ["", "standard", "fastMode"].contains(choice.speed) else {
                     return .unavailable("claude offers no speed tier \(choice.speed)")
                 }
-                direct = claude(path: path, choice: choice)
+                backend = claude(path: path, choice: choice)
             case "antigravity":
                 guard let path = tool("agy") else { return .unavailable("the agy CLI is not installed") }
                 // `agy models` reports no speed tiers (same rule as Python choice_problem).
                 guard choice.speed.isEmpty else {
                     return .unavailable("antigravity offers no speed tier \(choice.speed)")
                 }
-                direct = antigravity(path: path, choice: choice, environment: environment)
+                backend = antigravity(path: path, choice: choice, environment: environment)
             default:
-                direct = ollama(choice: choice, url: ollamaChatURL(environment: environment))
+                backend = ollama(choice: choice, url: ollamaChatURL(environment: environment))
             }
             // A missing glossary can still have repository seeds (MEETONTRACK-318).
-            var backend = direct
             if task == "summary", (config?["glossary"] as? [Any])?.isEmpty != true {
-                backend.prepare = { try await post($0, $1, phase: "before_split") }
+                backend.prepare = { try await post($0, $1, phase: "before_split", hintTokens: $2) }
             }
             return .ready(backend)
         }

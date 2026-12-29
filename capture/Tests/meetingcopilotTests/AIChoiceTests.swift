@@ -396,7 +396,7 @@ struct AIChoiceTests {
         let box = Box()
         let budget = 6000
         var backend = LLMBackend(name: "fake", model: "m") { system, prompt in
-            box.add(system.count + prompt.count)
+            box.add(LLMBackend.ollamaTokens("\(system)\n\n\(prompt)"))
             return LLMReply(text: String(repeating: "n", count: 1500), model: "m")
         }
         backend.inputLimit = { budget }
@@ -404,6 +404,12 @@ struct AIChoiceTests {
             .joined(separator: "\n")
         _ = try await Summarizer.produce(body: body, header: "", language: nil, backend: backend)
         #expect(box.sizes.count > 1)
+        // A pair of notes fits only when the spelling list gives way.
+        backend.prepare = { _, prompt, _ in
+            LLMReply(text: String(repeating: "名", count: 900) + prompt, model: "m")
+        }
+        backend.measure = LLMBackend.ollamaTokens
+        _ = try await Summarizer.produce(body: body, header: "", language: nil, backend: backend)
         #expect(box.sizes.allSatisfy { $0 <= budget }, "a request exceeded the budget: \(box.sizes)")
 
         #expect(Summarizer.mergeBatches(["a", "b", "c"], limit: 1) == [["a"], ["b"], ["c"]])
@@ -563,7 +569,7 @@ struct AIChoiceTests {
 
     // MARK: - API-key providers (MEETONTRACK-252)
 
-    @Test("The app runs both key-backed tasks and only prepares direct summaries")
+    @Test("The app runs both key-backed tasks and prepares both summary routes")
     func recorderTasks() async throws {
         let dir = try scratch()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -572,25 +578,35 @@ struct AIChoiceTests {
             {"type":"item.completed","item":{"type":"agent_message","text":"direct"}}
             """)
         for provider in ["custom", "codex"] {
-            let settings = config(["provider": provider, "model": "fixture", "effort": "", "speed": ""])
+            let address = "http://localhost:9000/v1"
+            let settings: [String: Any] = ["ai": ["custom_base_url": address,
+                "choice": ["provider": provider, "model": "fixture", "effort": "", "speed": ""]] as [String: Any]]
             for task in ["summary", "speaker_names"] {
                 let backend = try ready(LLMBackend.resolve(
                     config: settings, tool: { _ in cli.path }, task: task, recorder: { choice, body, prepare in
                         #expect(body["provider"] == provider && body["model"] == "fixture")
                         #expect(body["task"] == task)
-                        #expect(prepare == (provider == "codex"))
+                        if provider == "custom" { #expect(body["custom_base_url"] == address) }
                         if prepare {
                             #expect(task == "summary" && body["phase"] == "before_split")
                             #expect(body["prompt"] == "\n\n---\noriginal")
                             return LLMReply(text: "hint\n\n---\nprepared", model: choice.model)
                         }
-                        #expect(body["system"] == "rules" && body["prompt"] == "original")
+                        if task == "summary" {
+                            #expect(body["prepared"] == "true")
+                            #expect(body["prompt"]?.hasSuffix("---\nprepared") == true)
+                        } else {
+                            #expect(body["system"] == "rules" && body["prompt"] == "original")
+                        }
                         return LLMReply(text: "served", model: choice.model)
                     }))
-                if provider == "codex" && task == "summary" {
-                    _ = try await Summarizer.produce(body: "original", header: "", language: nil, backend: backend)
-                    let sent = try recorded(log)
-                    #expect(sent.stdin.contains("hint") && sent.stdin.hasSuffix("---\nprepared"))
+                if task == "summary" {
+                    let reply = try await Summarizer.produce(body: "original", header: "", language: nil, backend: backend)
+                    #expect(reply.text == (provider == "custom" ? "served" : "direct"))
+                    if provider == "codex" {
+                        let sent = try recorded(log)
+                        #expect(sent.stdin.contains("hint") && sent.stdin.hasSuffix("---\nprepared"))
+                    }
                 } else {
                     #expect(backend.prepare == nil)
                     let reply = try await backend.call("rules", "original")
@@ -615,24 +631,59 @@ struct AIChoiceTests {
             return LLMReply(text: "note", model: "fixture")
         }
         backend.inputLimit = { 6000 }
-        backend.prepare = { _, _ in
+        backend.prepare = { _, _, _ in
             LLMReply(text: "hint\n\n---\n" + corrected.joined(separator: "\n"), model: "fixture")
         }
         _ = try await Summarizer.produce(body: "original", header: "", language: nil, backend: backend)
         #expect(lines == corrected)
     }
 
-    @Test("Only calls merging partial notes carry the merge phase")
+    @Test("A large glossary cannot displace a fitting Ollama transcript")
+    func spellingHintFitsOllamaBudget() async throws {
+        let budget = LLMBackend.ollamaInputLimit(contextLength: 8192)
+        let settings = config(["provider": "ollama", "model": "fixture", "effort": "", "speed": ""])
+        for honorsBudget in [true, false] {
+            let resolved = try ready(LLMBackend.resolve(config: settings, tool: { _ in nil }, recorder: { _, request, preparing in
+                #expect(preparing)
+                let room = Int(request["hint_tokens"] ?? "") ?? -1
+                #expect(room > 0 && room < budget)
+                let hint = String(repeating: "名", count: honorsBudget ? max(0, room / 3) : 1000)
+                return LLMReply(text: hint + (request["prompt"] ?? ""), model: "fixture")
+            }))
+            var backend = LLMBackend(name: "fixture", model: "fixture") { system, prompt in
+                #expect(LLMBackend.ollamaTokens(system + "\n\n" + prompt) <= budget)
+                #expect(prompt.hasPrefix("名") == honorsBudget)
+                #expect(prompt.hasSuffix("me: speech"))
+                return LLMReply(text: "ok", model: "fixture")
+            }
+            backend.prepare = resolved.prepare
+            backend.inputLimit = { budget }
+            backend.measure = LLMBackend.ollamaTokens
+            _ = try await Summarizer.produce(body: "me: speech", header: "", language: nil, backend: backend)
+        }
+    }
+
+    @Test("Served summaries split corrected speech and mark only the merge")
     func recorderMerge() async throws {
         let settings = config(["provider": "custom", "model": "fixture", "effort": "", "speed": ""])
-        let backend = try ready(LLMBackend.resolve(config: settings, tool: { _ in nil }, recorder: { _, body, _ in
-            let merging = body["prompt"]?.contains("Owner: Zelmap") == true
-            #expect((body["phase"] == "merge") == merging)
+        let body = String(repeating: "me: xel\n", count: 7000)
+        var lines = 0
+        let backend = try ready(LLMBackend.resolve(config: settings, tool: { _ in nil }, recorder: { _, request, preparing in
+            let prompt = request["prompt"] ?? ""
+            if preparing {
+                #expect(prompt == "\n\n---\n" + body)
+                return LLMReply(text: "hint\n" + prompt.replacingOccurrences(of: "xel", with: "Zelmap"), model: "fixture")
+            }
+            #expect(request["prepared"] == "true")
+            #expect(prompt.hasPrefix("hint\n") && prompt.count <= 60_000)
+            let merging = prompt.contains("Owner: Zelmap")
+            #expect((request["phase"] == "merge") == merging)
+            lines += prompt.components(separatedBy: "\n").filter { $0 == "me: Zelmap" }.count
             return LLMReply(text: merging ? "merged" : "Owner: Zelmap", model: "fixture")
         }))
-        let body = String(repeating: "me: original\n", count: 6000)
         let result = try await Summarizer.produce(body: body, header: "", language: nil, backend: backend)
         #expect(result.text == "merged")
+        #expect(lines == 7000)
     }
 
     @Test("An API-key provider runs through the app's server, found by its port file")
