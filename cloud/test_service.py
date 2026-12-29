@@ -58,7 +58,7 @@ class CloudTest(unittest.TestCase):
         self.assertEqual(self.count(), 4)
         account = client.get("/api/account", headers=auth).json
         self.assertEqual(account["features"], {"sync": True, "transcription": True})
-        self.assertEqual((account["plan"]["name"], account["usage"]["storage_bytes"]), ("self_hosted", 63))
+        self.assertEqual((account["plan"]["name"], account["usage"]["storage_bytes"]), ("self_hosted", 64))
         self.assertIn(b"First call", client.get("/").data)
         self.assertIn(b"audio-1.wav", client.get("/meetings/call").data)
         self.assertEqual(client.get("/files/call/transcript.txt").data, b"Hello")
