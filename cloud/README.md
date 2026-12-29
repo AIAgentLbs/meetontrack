@@ -78,7 +78,11 @@ Monitor `GET /health` for HTTP 200 and `{"ok":true}`. It checks SQLite without a
 Set `SPEECH_URL` (HTTPS), `SPEECH_KEY` and `SPEECH_MODEL`. Without all three the service answers 503 `not_configured`. The model is your choice, there is no default. Audio leaves your server for that provider.
 
 * An AssemblyAI v2 compatible service needs nothing more.
-* For ElevenLabs set `SPEECH_ENGINE=elevenlabs` and the address that ends in `/v1`. The service needs `ffmpeg`, which the image includes. Each channel is sent and billed as a separate file. The provider deletes a transcript when the service asks for it, after the app has collected the text or within a day. A reply lost on the network can leave a transcript there. Check the data use setting of the account before accepting other people's recordings.
+* For ElevenLabs set `SPEECH_ENGINE=elevenlabs` and the address that ends in `/v1`. The service needs `ffmpeg`, which the image includes. Each channel is sent and billed as a separate file. The 3 GB temporary storage limit includes the expanded FLAC files. If ElevenLabs omits the duration, usage counts the longest channel including silence.
+
+The service requests deletion after collection, workspace deletion or within a day, and retries until confirmed. If an ElevenLabs response is lost, the job fails without an automatic resubmission. The provider may have charged for the request and retained a transcript the service cannot delete without its ID. Check the data use setting of the account before accepting other people's recordings.
+
+Changing `SPEECH_ENGINE` affects new jobs. Until old jobs and deletions finish, keep the previous provider's URL and key available as `ASSEMBLYAI_URL` and `ASSEMBLYAI_KEY` or `ELEVENLABS_URL` and `ELEVENLABS_KEY`.
 
 ## Optional Stripe billing
 

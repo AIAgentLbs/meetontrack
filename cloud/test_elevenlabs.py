@@ -1,3 +1,4 @@
+import errno
 import io
 import json
 import os
@@ -5,6 +6,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -14,6 +16,8 @@ from urllib.parse import urlsplit
 import elevenlabs
 from elevenlabs import ElevenLabs, utterances
 from service import SCHEMA, create_app, digest
+
+real_split = elevenlabs.split
 
 
 def word(text, start, end, voice="speaker_0", kind="word"):
@@ -25,6 +29,10 @@ class Failed(Exception):
 
 
 class UtterancesTest(unittest.TestCase):
+    def test_speakers_after_z_stay_distinct(self):
+        words = [word("Hi", n, n + .5, f"speaker_{n}") for n in (25, 26, 27)]
+        self.assertEqual([x["speaker"] for x in utterances(words, 2)], ["2Z", "2AA", "2AB"])
+
     def test_turns_follow_voice_and_pause(self):
         words = [word("Hi", 0, .4), word(" ", .4, .5, kind="spacing"), word("there.", .5, .9),
                  word("(laughs)", .9, 1, kind="audio_event"), word("Yes.", 1, 1.3, "speaker_1"),
@@ -49,6 +57,9 @@ class SplitTest(unittest.TestCase):
                 raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-"],
                                      capture_output=True, check=True).stdout
                 self.assertAlmostEqual(len(raw) / 32000, 2, delta=.1)
+                head = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                                      capture_output=True, text=True, check=True).stdout
+                self.assertAlmostEqual(float(head), len(raw) / 32000, places=3)
                 peaks.append(max(abs(x) for x in memoryview(raw).cast("h")))
             self.assertGreater(peaks[0], 1000)
             self.assertLess(peaks[1], 50)
@@ -60,28 +71,31 @@ class SplitTest(unittest.TestCase):
 
 class ServiceTest(unittest.TestCase):
     def setUp(self):
-        for target in ("service.boto3.client", "elevenlabs.time.sleep"):
-            started = patch(target)
-            started.start()
-            self.addCleanup(started.stop)
+        self.enterContext(patch("service.boto3.client"))
+        self.sleep = self.enterContext(patch("elevenlabs.time.sleep"))
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name + "/cloud.db.speech")
-        db = sqlite3.connect(temp.name + "/cloud.db")
+        self.database = temp.name + "/cloud.db"
+        db = sqlite3.connect(self.database, check_same_thread=False)
+        db.execute("PRAGMA foreign_keys=ON")
         self.addCleanup(db.close)
         db.executescript(SCHEMA)
         with db:
-            db.execute("INSERT INTO workspaces VALUES('one',100)")
-            db.execute("INSERT INTO users VALUES('one')")
-            db.execute("INSERT INTO members VALUES('one','one','owner')")
-            db.execute("INSERT INTO sessions VALUES(?,'one','one','app',?)", (digest("one"), int(time.time()) + 600))
+            for name in ("one", "two"):
+                db.execute("INSERT INTO workspaces VALUES(?,100)", (name,))
+                db.execute("INSERT INTO users VALUES(?)", (name,))
+                db.execute("INSERT INTO members VALUES(?,?,'owner')", (name, name))
+                db.execute("INSERT INTO sessions VALUES(?,?,?,'app',?)",
+                           (digest(name), name, name, int(time.time()) + 600))
         self.db, self.requests, self.statuses, self.broken = db, [], [], False
+        self.channels, self.answer = (1, 2), {}
 
-        def split(source, target):
+        def split(source, target, *args):
             self.assertEqual(Path(source).read_bytes(), b"stereo")
             if self.broken:
                 raise ValueError
-            files = [Path(f"{target}.{n}.flac") for n in (1, 2)]
+            files = [Path(f"{target}.{n}.flac") for n in self.channels]
             for n, path in enumerate(files, 1):
                 path.write_bytes(b"channel%d" % n)
             return files
@@ -91,14 +105,22 @@ class ServiceTest(unittest.TestCase):
             started.start()
             self.addCleanup(started.stop)
         # Work runs when the test says so.
-        pool = patch("elevenlabs.ThreadPoolExecutor").start()
-        self.addCleanup(patch.stopall)
+        self.pool = self.enterContext(patch("elevenlabs.ThreadPoolExecutor")).return_value
         self.queue = []
-        pool.return_value.submit.side_effect = lambda *call: self.queue.append(call)
-        env = dict(CLOUD_URL="https://example.invalid", S3_BUCKET="meetings", SPEECH_ENGINE="elevenlabs",
-                   SPEECH_URL="https://speech.invalid/v1", SPEECH_KEY="private", SPEECH_MODEL="chosen")
-        with patch.dict(os.environ, env), patch("speech.threading.Thread"):
-            self.client = create_app(temp.name + "/cloud.db").test_client()
+        self.pool.submit.side_effect = lambda *call: self.queue.append(call)
+        self.env = dict(CLOUD_URL="https://example.invalid", S3_BUCKET="meetings", SPEECH_ENGINE="elevenlabs",
+                        SPEECH_URL="https://speech.invalid/v1", SPEECH_KEY="private", SPEECH_MODEL="chosen")
+        self.restart()
+
+    def restart(self, **env):
+        self.queue.clear()
+        with patch.dict(os.environ, {**self.env, **env}), patch("speech.threading.Thread") as thread:
+            self.client = create_app(self.database).test_client()
+            self.cleanup = thread.call_args.kwargs["args"][1]
+
+    def drop_workspace(self):
+        with self.db:
+            self.db.execute("DELETE FROM workspaces WHERE id='one'")
 
     def connect(self, host, **_):
         test = self
@@ -113,9 +135,9 @@ class ServiceTest(unittest.TestCase):
 
             def getresponse(self):
                 channel = 2 if b"channel2" in test.requests[-1][2] else 1
-                reply = io.BytesIO(json.dumps(dict(
-                    transcription_id=f"remote{channel}", audio_duration_secs=61.5,
-                    words=[word(f"Channel{channel}", 3 - channel, 3.5 - channel)])).encode())
+                data = dict(transcription_id=f"remote{channel}", audio_duration_secs=61.5,
+                            words=[word(f"Channel{channel}", 3 - channel, 3.5 - channel)])
+                reply = io.BytesIO(json.dumps({**data, **test.answer}).encode())
                 reply.status = test.statuses.pop(0) if test.statuses else 200
                 return reply
 
@@ -130,15 +152,280 @@ class ServiceTest(unittest.TestCase):
             call, *args = self.queue.pop(0)
             call(*args)
 
-    def call(self, path, **kwargs):
+    def call(self, path, workspace="one", **kwargs):
         return self.client.open("/stt/v2/" + path, method="POST" if kwargs else "GET",
-                                headers={"Authorization": "Bearer one"}, **kwargs)
+                                headers={"Authorization": "Bearer " + workspace}, **kwargs)
 
-    def submit(self):
-        handle = self.call("upload", data=b"stereo").json["upload_url"]
-        reply = self.call("transcript", json=dict(audio_url=handle, multichannel=True, language_code="en_us"))
+    def submit(self, workspace="one", data=b"stereo"):
+        handle = self.call("upload", workspace, data=data).json["upload_url"]
+        reply = self.call("transcript", workspace, json=dict(audio_url=handle, multichannel=True, language_code="en_us"))
         self.assertEqual(reply.status_code, 200)
         return "transcript/" + reply.json["id"]
+
+    def test_restart_discards_deleted_expired_and_unowned_before_work(self):
+        for workspace in ("one", "two"):
+            self.submit(workspace)
+        self.run_queue(2)
+        self.drop_workspace()
+        with self.db:
+            self.db.execute("UPDATE speech_remote SET created=1 WHERE id IN (SELECT id FROM speech_jobs)")
+        (self.folder / "orphan.fields").write_text("{}")
+        (self.folder / "orphan.0.flac").write_bytes(b"channel1")
+        self.restart()
+        self.run_queue()
+        self.assertEqual(self.requests, [])
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_switch_away_still_collects_and_deletes_elevenlabs(self):
+        path = self.submit()
+        self.restart(SPEECH_ENGINE="assemblyai", SPEECH_URL="https://other.invalid/v2", SPEECH_KEY="other",
+                     ELEVENLABS_URL=self.env["SPEECH_URL"], ELEVENLABS_KEY=self.env["SPEECH_KEY"])
+        self.run_queue()
+        reply = self.call(path)
+        self.assertEqual(reply.json["status"], "completed")
+        reply.close()
+        self.assertEqual([x[0] for x in self.requests], ["POST", "POST", "DELETE", "DELETE"])
+
+    def test_legacy_job_migrates_with_its_payload(self):
+        self.channels = (0,)
+        path = self.submit()
+        self.run_queue(1)
+        with self.db:
+            self.db.execute("DROP TABLE IF EXISTS eleven_channels")
+            if "engine" in {row[1] for row in self.db.execute("PRAGMA table_info(speech_remote)")}:
+                self.db.execute("ALTER TABLE speech_remote DROP COLUMN engine")
+        self.restart(SPEECH_ENGINE="assemblyai", SPEECH_URL="https://other.invalid/v2", SPEECH_KEY="other",
+                     ELEVENLABS_URL=self.env["SPEECH_URL"], ELEVENLABS_KEY=self.env["SPEECH_KEY"])
+        self.run_queue()
+        reply = self.call(path)
+        self.assertEqual(reply.json["status"], "completed")
+        reply.close()
+        self.assertEqual([x[0] for x in self.requests], ["POST", "DELETE"])
+
+    def test_late_answer_deletion_retries_after_restart_without_text(self):
+        self.channels = (0,)
+        self.submit()
+        self.run_queue(1)
+        recognize = ElevenLabs.recognize
+
+        def late(engine, *args):
+            reply = recognize(engine, *args)
+            self.drop_workspace()
+            self.cleanup()
+            self.statuses = [503]
+            return reply
+
+        with patch.object(ElevenLabs, "recognize", late):
+            self.run_queue()
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.assertEqual(self.requests[-1][:2], ("DELETE", "/v1/speech-to-text/transcripts/remote1"))
+        self.restart()
+        self.cleanup()
+        self.assertEqual([x[0] for x in self.requests], ["POST", "DELETE", "DELETE"])
+        self.cleanup()
+        self.assertEqual(len(self.requests), 3)
+
+    def test_account_deletion_drops_local_text_before_provider_cleanup(self):
+        self.channels = (0,)
+        self.submit()
+        self.run_queue()
+        with self.db:
+            self.db.execute("UPDATE sessions SET kind='web' WHERE workspace='one'")
+        self.client.set_cookie("cloud", "one")
+        reply = self.client.post("/delete-account", data=dict(owned="one"))
+        self.assertEqual(reply.status_code, 302)
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.statuses = [503]
+        self.cleanup()
+        self.assertEqual([x[0] for x in self.requests], ["POST", "DELETE"])
+        self.restart()
+        self.cleanup()
+        self.assertEqual([x[0] for x in self.requests], ["POST", "DELETE", "DELETE"])
+
+    def test_deletion_during_publication_keeps_the_id(self):
+        self.channels = (0,)
+        self.submit()
+        self.run_queue(1)
+        rename = Path.rename
+        started = threading.Event()
+        errors = []
+
+        def remove():
+            try:
+                self.drop_workspace()
+                started.set()
+                self.cleanup()
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=remove)
+
+        def overlap(file, target):
+            if file.suffix == ".part":
+                thread.start()
+                self.assertTrue(started.wait(1))
+                thread.join(.1)
+            return rename(file, target)
+
+        with patch.object(Path, "rename", overlap):
+            self.run_queue()
+        thread.join(1)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.cleanup()
+        self.assertIn(("DELETE", "/v1/speech-to-text/transcripts/remote1"), [x[:2] for x in self.requests])
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_insert_failure_never_enqueues_or_keeps_audio(self):
+        self.db.execute("""CREATE TRIGGER reject_job BEFORE INSERT ON speech_remote
+                           BEGIN SELECT raise(ABORT, 'full'); END""")
+        handle = self.call("upload", data=b"stereo").json["upload_url"]
+        reply = self.call("transcript", json=dict(audio_url=handle))
+        self.run_queue()
+        self.assertEqual((self.requests, list(self.folder.iterdir())), ([], []))
+        self.assertEqual(reply.json, {"error": "speech_unavailable"})
+
+    def test_restart_finishing_prepare_during_scan_sends_once(self):
+        self.channels = (0,)
+        path = self.submit()
+
+        def dispatch(fn, *args):
+            if fn.__name__ == "prepare":
+                fn(*args)
+            else:
+                self.queue.append((fn, *args))
+
+        self.pool.submit.side_effect = dispatch
+        self.restart()
+        self.assertEqual(len(self.queue), 1)
+        self.run_queue()
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.call(path).json["status"], "completed")
+
+    def test_published_answer_wins_over_leftover_flac(self):
+        self.channels = (0,)
+        path = self.submit()
+        self.run_queue()
+        next(self.folder.glob("*.json")).with_suffix(".flac").write_bytes(b"channel2")
+        self.restart()
+        self.run_queue()
+        reply = self.call(path)
+        self.assertEqual(reply.json["text"], "Channel1")
+        reply.close()
+        self.assertEqual([x[0] for x in self.requests], ["POST", "DELETE"])
+        self.assertTrue(self.requests[-1][1].endswith("/remote1"))
+
+    def test_crash_in_post_is_not_replayed(self):
+        self.channels = (0,)
+        path = self.submit()
+        with patch.object(ElevenLabs, "recognize", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.run_queue()
+        self.restart()
+        self.run_queue()
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.call(path).json["status"], "error")
+
+    def test_lost_reply_is_never_bought_again(self):
+        self.channels = (0,)
+        path = self.submit()
+        recognize = ElevenLabs.recognize
+
+        def disconnect(engine, *args):
+            reply = recognize(engine, *args)
+            if len(self.requests) == 1:
+                raise ConnectionResetError
+            return reply
+
+        with patch.object(ElevenLabs, "recognize", disconnect):
+            self.run_queue()
+        self.restart()
+        self.run_queue()
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.call(path).json["status"], "error")
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_expansion_cannot_overrun_remaining_space(self):
+        source = self.folder.parent / "stereo.m4a"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=2", "-ac", "2",
+                        "-b:a", "32k", str(source)], check=True)
+        with patch("speech.SPOOL_LIMIT", source.stat().st_size + 2048), patch("elevenlabs.split", real_split):
+            path = self.submit(data=source.read_bytes())
+            self.run_queue()
+        self.assertFalse(self.requests)
+        reply = self.call(path)
+        self.assertEqual(reply.json["status"], "error")
+        reply.close()
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_no_space_staging_or_publishing_leaves_a_clean_failure(self):
+        handle = self.call("upload", data=b"stereo").json["upload_url"]
+        with patch.object(Path, "write_text", side_effect=OSError(errno.ENOSPC, "full")):
+            reply = self.call("transcript", json=dict(audio_url=handle))
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.assertEqual(reply.json, {"error": "speech_unavailable"})
+        self.channels = (0,)
+        path = self.submit()
+        self.run_queue(1)
+        with patch.object(Path, "write_text", side_effect=OSError(errno.ENOSPC, "full")):
+            self.run_queue()
+        self.restart()
+        self.run_queue()
+        reply = self.call(path)
+        self.assertEqual(reply.json["status"], "error")
+        reply.close()
+        self.cleanup()
+        self.assertEqual([x[0] for x in self.requests], ["POST", "DELETE"])
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_rate_limited_workspace_leaves_workers_free(self):
+        self.submit()
+        self.submit()
+        self.run_queue(2)
+        self.assertLess(len(self.queue), 4)
+        self.statuses = [429] * 4
+        self.run_queue()
+        self.sleep.assert_not_called()
+        self.assertEqual(len(self.requests), 4)
+        self.channels = (0,)
+        path = self.submit("two")
+        self.run_queue()
+        self.assertEqual(self.call(path, "two").json["status"], "completed")
+
+    def test_second_poll_keeps_success_after_first_closes(self):
+        path = self.submit()
+        self.run_queue()
+        status = ElevenLabs.status
+
+        def interleave(engine, job):
+            with self.client.application.app_context(), patch.object(ElevenLabs, "status", status):
+                first = self.call(path)
+                self.assertEqual(first.json["status"], "completed")
+                first.close()
+            return status(engine, job)
+
+        with patch.object(ElevenLabs, "status", interleave):
+            self.assertEqual(self.call(path).json["status"], "completed")
+        self.assertEqual(self.call(path).json["status"], "completed")
+        self.assertEqual(self.db.execute("SELECT seconds FROM speech_jobs").fetchone(), (62,))
+
+    def test_untimed_speech_preserves_provider_text(self):
+        self.channels = (0,)
+        self.answer = dict(text="Hello", words=[word("Hello", None, None)])
+        path = self.submit()
+        self.run_queue()
+        self.assertEqual(self.call(path).json["text"], "Hello")
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_missing_duration_measures_the_channel_including_silence(self):
+        source = self.folder.parent / "mono.flac"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=60",
+                        str(source)], check=True)
+        self.answer = dict(audio_duration_secs=None, words=[word("Hello", 0, 1)])
+        with patch("elevenlabs.split", real_split):
+            path = self.submit(data=source.read_bytes())
+            self.run_queue()
+        self.assertEqual(self.call(path).json["audio_duration"], 60)
+        self.assertEqual(self.db.execute("SELECT seconds FROM speech_jobs").fetchone(), (60,))
 
     def test_two_channels_become_one_answer_and_nothing_stays(self):
         path = self.submit()
@@ -161,14 +448,18 @@ class ServiceTest(unittest.TestCase):
 
     def test_busy_service_is_tried_again_and_a_refusal_is_not(self):
         path = self.submit()
-        self.statuses = [429, 500, 200, 200]
+        self.statuses = [429, 429, 200, 200]
         self.run_queue()
+        self.assertEqual(self.call(path).json["status"], "processing")
+        with patch("time.time", return_value=time.time() + 60):
+            self.cleanup()
+            self.run_queue()
         reply = self.call(path)
         self.assertEqual(reply.json["status"], "completed")
         reply.close()
         path = self.submit()
         self.requests.clear()
-        self.statuses = [422, 200]
+        self.statuses = [422, 500]
         self.run_queue()
         self.assertEqual(len(self.requests), 2)
         reply = self.call(path)
