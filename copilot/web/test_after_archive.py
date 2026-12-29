@@ -77,6 +77,29 @@ class AfterArchiveTests(unittest.TestCase):
     def due_retry(self) -> None:
         self.archive.retry_pending_deliveries(meeting_ids=self.archive.after.due())
 
+    def test_glossary_does_not_rebuild_pending_or_delivered_reports(self):
+        meeting = self.archive.archive_root / "m1/meeting.json"
+        meeting.write_text(meeting.read_text().replace("one quarter", "Zel map"))
+        original = meeting.read_bytes()
+        self.archive.generate_report("m1", deliver=False)
+        before, html = self.report(), self.page()
+        archive._atomic_json(self.archive.config_root / "config.json",
+                             {"glossary": [{"name": "Zelmap", "mishearings": ["zel map"]}]})
+        for status in ("pending", "sent"):
+            archive._atomic_json(self.reports / "m1/report.json", dict(before, mail_status=status))
+            detail = self.archive.report_detail("m1")
+            self.assertIn("Zelmap", detail["transcript"][0]["text"])
+            self.assertIn("Zel map", detail["transcript"][0]["original_text"])
+            self.assertEqual(detail["raw_signature"], before["raw_signature"])
+            self.assertEqual(self.archive.source_signature(detail), before["source_signature"])
+            self.assertFalse(self.archive.needs_report("m1"))
+            self.archive.create_due_report("m1")
+            self.assertEqual(self.sent, 0)
+            self.assertEqual(self.page(), html)
+            self.assertEqual(meeting.read_bytes(), original)
+        self.archive.generate_report("m1", deliver=False)
+        self.assertIn("Zelmap", self.page())
+
     def test_retry_cannot_send_a_removed_fact_on_upgrade(self):
         self.archive.generate_report("m1", deliver=False)
         meta = self.report()

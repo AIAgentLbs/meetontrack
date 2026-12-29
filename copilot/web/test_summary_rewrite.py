@@ -19,6 +19,24 @@ class SummaryRewriteTests(unittest.TestCase):
                                      "started_at": "2026-01-01T10:00:00Z", "updated_at": "2026-01-01T10:10:00Z",
                                      "segments": [{"text": "The pilot has not been approved.", "timestamp": "2026-01-01T10:01:00Z"}]})
 
+    def test_glossary_is_optional_and_only_corrected_speech_reaches_the_summary(self):
+        prompts = []
+        jobs = SummaryRewrites(self.archive, lambda prompt: prompts.append(prompt) or "invalid")
+        path = self.archive.archive_root / "old/meeting.json"
+        path.write_text(path.read_text().replace("pilot", "xelmap"))
+        config = self.archive.config_root / "config.json"
+        jobs.submit("old", "Shorten").join(3)
+        self.assertNotIn("Names that may appear", prompts[0])
+        _atomic_json(config, {"glossary": []})
+        jobs.submit("old", "Shorten").join(3)
+        self.assertEqual(prompts[1], prompts[0])
+        _atomic_json(config, {"glossary": [{"name": "Zelmap", "mishearings": ["xelmap"]}, {"name": "Nuvoro"}]})
+        jobs.submit("old", "Shorten").join(3)
+        self.assertIn("Names that may appear", prompts[2])
+        self.assertIn("Nuvoro", prompts[2])
+        self.assertIn("The Zelmap has", prompts[2])
+        self.assertNotIn("xelmap", prompts[2])
+
     def test_rewrite_is_isolated_audited_and_does_not_change_report_delivery_source(self):
         before = self.archive.source_signature(self.archive.detail("old"))
         prompts = []

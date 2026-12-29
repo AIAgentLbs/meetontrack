@@ -56,7 +56,7 @@ from delivery_retry import DeliveryRetry
 from release_updates import RECORDING, ReleaseUpdates, installed_release
 from summary_rewrite import SummaryRewrites
 import library_ask
-from respell import original_segments
+from respell import glossary_hint, original_segments, respell_segments
 import mcp_server
 import markdown_export
 from question_quality import register_question, useful_question
@@ -2491,6 +2491,7 @@ ASK формулируй как одну короткую реплику, кот
         scope: dict,
         kind: str = "answer",
         show_user: bool = True,
+        names: str = "",
     ) -> str:
         question = question.strip()
         if not question:
@@ -2552,6 +2553,7 @@ ASK формулируй как одну короткую реплику, кот
                 meeting_id, list(getattr(TRANSCRIPT, "remote_attendees", []))
                 if getattr(TRANSCRIPT, "meeting_id", None) == meeting_id else [], meeting)
             transcript += local_context
+            question = names + question  # Spelling hints must not influence repository or search selection.
             prompt = (
                 self._base_prompt(question, transcript, meeting, scope)
                 if first_turn
@@ -3121,10 +3123,10 @@ def transcript_line(item: dict) -> str:
     return f"[{item.get('timestamp', '')}] {speaker}: {item.get('text', '')}"
 
 
-def analysis_window(snap: dict) -> tuple[int, int]:
+def analysis_window(snap: dict, size: int = ANALYSIS_WINDOW) -> tuple[int, int]:
     """Character range of the full transcript text the live analysis reads (its last WINDOW)."""
     end = len("\n".join(map(transcript_line, snap.get("segments", []))))
-    return max(0, end - ANALYSIS_WINDOW), end
+    return max(0, end - size), end
 
 
 def live_call(snap: dict) -> bool:
@@ -3261,8 +3263,12 @@ def rebuild_analysis(meeting_id: str, skip=frozenset(), progress=lambda key, don
     if detail.get("status") in ARCHIVE_BUSY:
         raise ValueError("Встреча еще идет; разбор строится после ее окончания")
     segments = [item for item in detail.get("transcript", []) if not item.get("provisional")]
+    source = transcript_signature(detail.get("transcript", []), detail)
+    if skip and REBUILDS.snapshot(meeting_id).get("source") == source:
+        return source  # A spelling change can move window boundaries without changing any recorded words.
     snap = {**detail, "meeting_id": meeting_id, "meeting": detail.get("title") or "", "segments": segments}
-    windows = transcript_chunks(segments, transcript_line)
+    names = glossary_hint(ARCHIVE.glossary)
+    windows = transcript_chunks(segments, transcript_line, ANALYSIS_WINDOW - len(names))
     session = CodexSession()  # not COPILOT: an AI thread of its own, nothing persisted
     for number, window in enumerate(windows, 1):
         key = chunk_key(window)
@@ -3270,10 +3276,11 @@ def rebuild_analysis(meeting_id: str, skip=frozenset(), progress=lambda key, don
             context, chat = analysis_context(snap, Handler._transcript_text({**snap, "segments": window}))
             scope = REPOSITORIES.resolve(snap["meeting"], context, meeting_id=meeting_id)
             question, context = analysis_question(snap, context)
-            answer = session.ask(question, context, snap["meeting"], meeting_id, scope, kind="insight", show_user=False)
+            answer = session.ask(question, context, snap["meeting"], meeting_id, scope, kind="insight",
+                                 show_user=False, names=names)
             apply_analysis({**snap, "segments": window}, answer, chat)
         progress(key, number, len(windows))
-    return transcript_signature(segments)
+    return source
 
 
 REBUILDS = AnalysisRebuilds(HOME / ".config/meeting-copilot/analysis-rebuilds.json", rebuild_analysis)
@@ -3292,11 +3299,16 @@ ARCHIVE.analysis_pending = analysis_pending
 def rebuild_state(meeting_id: str, detail: dict | None = None) -> dict:
     """Rebuild progress, and whether the archive should offer it (missing or failed analysis)."""
     detail = detail if detail is not None else ARCHIVE.detail(meeting_id) or {}
-    state = REBUILDS.snapshot(meeting_id, transcript_signature(detail.get("transcript", [])))
+    state = REBUILDS.snapshot(meeting_id, transcript_signature(detail.get("transcript", []), detail))
     analysed = any(item.get("source") in {"copilot", "transcript"} for item in detail.get("journal", []))
     state["suggested"] = state["state"] in {"needed", "error"} or (
         state["state"] == "idle" and bool(detail.get("transcript")) and not analysed and not detail.get("fact_checks"))
     return state
+
+
+def live_spelling(snapshot, glossary):
+    snapshot["segments"] = respell_segments(None, snapshot["segments"], glossary)
+    return snapshot
 
 
 class AnnotationCache:
@@ -3317,7 +3329,8 @@ class AnnotationCache:
             edits = (stat.st_ino, stat.st_size, stat.st_mtime_ns) if stat else None
         except (OSError, ValueError):
             edits = None
-        key = (id(TRANSCRIPT), id(FRAMES), id(ARCHIVE), id(TRANSLATIONS), raw.get("revision"),
+        glossary = ARCHIVE.glossary
+        key = (id(TRANSCRIPT), id(FRAMES), id(ARCHIVE), id(TRANSLATIONS), raw.get("revision"), glossary,
                meeting_id, raw.get("boundary_revision"), FRAMES.index_mtime_ns, id(FRAMES.items), len(FRAMES.items),
                edits, recorder_names(raw.get("recording_dir"))[0])
         with self.lock:
@@ -3330,7 +3343,7 @@ class AnnotationCache:
                 self.builds += 1
             # Translation backfill changes text metadata, never speaker attribution.
             if self.translated is None or self.translated.get("translation_revision", 0) != TRANSLATIONS.revision:
-                self.translated = TRANSLATIONS.annotate(self.value)
+                self.translated = live_spelling(TRANSLATIONS.annotate(self.value), glossary)
             return {**deepcopy(self.translated),
                     **{field: raw[field] for field in ("live", "latest_age_seconds", "refreshing", "error")}}
 
@@ -3990,6 +4003,19 @@ class Handler(BaseHTTPRequestHandler):
                 ticket = AI.resolve("summary")
                 if ticket.state == "ready" and not isinstance(AI.adapters[ticket.choice["provider"]], ApiKeyAdapter):
                     raise ValueError("The recorder runs this provider itself")
+                # shortcut: the recorder supplies no task id. Match Summarizer.swift until the protocol carries one.
+                if system.startswith("You are taking notes on a meeting from its transcript.") and (glossary := ARCHIVE.glossary):
+                    header, separator, body = prompt.partition("\n\n---\n")
+                    limit = 60_000  # Summarizer.maxCharsPerCall
+                    lines = body.split("\n")
+                    speech = [{"index": i, "label": m[0], "text": line[m.end():]} for i, line in enumerate(lines)
+                              if (m := re.match(r"(?:me|them)(?: [A-Z]+)?: ", line))]
+                    for line in respell_segments(None, speech, glossary):
+                        lines[line["index"]] = line["label"] + line["text"]
+                    corrected = "\n".join(lines)
+                    if len(corrected) <= limit:
+                        body = corrected
+                    prompt = glossary_hint(glossary, limit - len(body)) + header + separator + body
                 reply = AI.run("summary", prompt, ticket, rules=system, timeout=1800)
                 self._json({"ok": True, "text": reply.text, "model": reply.model})
             elif path == "/api/ai/live_effort":
@@ -4232,7 +4258,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Встреча изменилась; повторите поиск")
                 self._json({"ok": True, **result})
             elif path == "/api/chat":
-                snap = ARCHIVE.annotate_speakers(FRAMES.annotate(TRANSCRIPT.snapshot()))
+                snap = live_spelling(ARCHIVE.annotate_speakers(FRAMES.annotate(TRANSCRIPT.snapshot())), ARCHIVE.glossary)
                 # A question asked for one call (the Call view sends which) is never answered with the next one (M4).
                 asked_for = payload.get("meeting_id")
                 if asked_for is not None and asked_for != snap["meeting_id"]:
@@ -4330,13 +4356,16 @@ class Handler(BaseHTTPRequestHandler):
                 # send it to an analysis provider unless the owner asks explicitly.
                 if raw_snap["meeting_id"]:
                     ARCHIVE.sync_transcript(raw_snap)  # unannotated: see archive_loop (MEETONTRACK-121)
-                snap = ARCHIVE.annotate_speakers(raw_snap)
+                glossary = ARCHIVE.glossary
+                snap = live_spelling(ARCHIVE.annotate_speakers(raw_snap), glossary)
                 candidate = ARCHIVE.detail(snap["meeting_id"]) if snap["meeting_id"] else None
                 force = bool(payload.get("force", False))
                 if candidate and not force and ARCHIVE._short_automatic(candidate) and not live_call(snap):
                     self._json({"ok": True, "skipped": True, "reason": "short_automatic_recording"})
                     return
-                context, chat = analysis_context(snap, self._transcript_text(snap))
+                names = glossary_hint(glossary)
+                size = ANALYSIS_WINDOW - len(names)
+                context, chat = analysis_context(snap, self._transcript_text(snap, size))
                 urgent = payload.get("urgent") is True
                 COPILOT.bind_meeting(snap["meeting_id"])
                 segments = snap.get("segments", [])
@@ -4357,10 +4386,11 @@ class Handler(BaseHTTPRequestHandler):
                     scope,
                     kind="insight",
                     show_user=False,
+                    names=names,
                 )
                 signal_answer = apply_analysis(snap, answer, chat)
                 COPILOT.record_analysis(answer=signal_answer, meeting_id=snap["meeting_id"])
-                REBUILDS.analysed(snap["meeting_id"], *analysis_window(snap))
+                REBUILDS.analysed(snap["meeting_id"], *analysis_window(snap, size))
                 self._json({"ok": True, "answer": signal_answer})
             elif path == "/api/repositories":
                 paths = payload.get("paths", [])

@@ -216,6 +216,7 @@ class RebuildTests(unittest.TestCase):
         self.journal = server.MeetingJournal(root / "journal.json")
         self.reports = []
         archive = SimpleNamespace(
+            glossary=[],
             detail=lambda meeting_id: dict(DETAIL, journal=self.journal.snapshot(meeting_id))
             if meeting_id == "m-archived" else None,
             generate_report=lambda *args, **kwargs: self.reports.append(args))
@@ -240,6 +241,39 @@ class RebuildTests(unittest.TestCase):
 
     def risks(self):
         return [item["text"] for item in self.journal.snapshot("m-archived") if item["category"] == "RISK"]
+
+    def test_pre_glossary_analysis_already_used_the_participant_spelling(self):
+        old = [{"id": "q", "text": "Then Zelmar spoke."}]
+        self.rebuilds._update("m", state="done", chunks=["q"], source=analysis_rebuild.chunk_key(old))
+        detail = {"participants": [{"name": "Zelmar"}], "transcript": [
+            {"id": "q", "text": "Then Qoqri spoke.", "original_text": "Then Zelman spoke."}]}
+        self.assertEqual(server.rebuild_state("m", detail)["state"], "done")
+
+    def test_glossary_fits_every_window_and_never_requeues_completed_analysis(self):
+        root = Path(self.temp.name)
+        archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
+        lines = [dict(line, text="Xelmap " * 120 + f"end{n}") for n, line in enumerate(SEGMENTS[:36])]
+        archive.sync_transcript({"meeting_id": "m", "status": "finished", "segments": lines})
+        with patch.object(server, "ARCHIVE", archive):
+            self.assertTrue(self.rebuilds.run("m"))
+            self.assertNotIn("Names that may appear", self.adapter.calls[0][1])
+            self.adapter.calls.clear()
+            entries = [{"name": "Zelmapia", "mishearings": ["xelmap"]}] + [
+                {"name": f"Qoqri{n}"} for n in range(1600)]
+            server.save_preferences(root / "config.json", {"glossary": entries})
+            self.assertEqual(server.rebuild_state("m")["state"], "done")
+            self.assertTrue(self.rebuilds.run("m"))
+            self.assertEqual(self.adapter.calls, [])
+            server.rebuild_analysis("m")
+            self.assertGreater(len(self.adapter.calls), 1)
+            for _, prompt, _ in self.adapter.calls:
+                hint = next(line for line in prompt.splitlines() if line.startswith("Names that may appear"))
+                self.assertIn("Qoqri0", hint)
+                self.assertIn("Zelmapia", hint)
+                self.assertNotIn("xelmap", prompt.casefold())
+                body = prompt.split("<transcript>\n")[1].split("\n</transcript>")[0]
+                self.assertLessEqual(len(body) + len(hint) + 1, WINDOW)
+            self.assertEqual(sum(p.count("Zelmapia ") for _, p, _ in self.adapter.calls), len(lines) * 120)
 
     def test_talk_prompt_applies_to_every_window_including_the_audience_questions(self):
         for local in (False, True):
@@ -364,12 +398,21 @@ class RebuildTests(unittest.TestCase):
         self.assertEqual(self.rebuilds.pending(), [])
 
     def test_the_endpoint_starts_a_rebuild_and_reports_progress(self):
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        self.addCleanup(httpd.server_close)
-        self.addCleanup(httpd.shutdown)
+        try:
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        except PermissionError:
+            httpd = None  # The sandbox can forbid even loopback sockets.
+        else:
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            self.addCleanup(httpd.server_close)
+            self.addCleanup(httpd.shutdown)
 
         def request(method, path, body=None, headers=None):
+            if httpd is None:
+                from test_state_poll import response as in_memory
+                fields = "".join(f"{key}: {value}\r\n" for key, value in (headers or {}).items())
+                raw = in_memory(method, path, headers=fields, body=body)
+                return int(raw.split()[1]), raw.split(b"\r\n\r\n", 1)[1]
             conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=10)
             conn.request(method, path, json.dumps(body) if body is not None else None,
                          {"Content-Type": "application/json", **(headers or {})})

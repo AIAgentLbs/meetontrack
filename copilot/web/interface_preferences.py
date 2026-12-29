@@ -10,6 +10,15 @@ from private_dirs import private_dir
 from stt import _atomic_write
 
 
+def _term(value):
+    return isinstance(value, str) and 0 < len(value) <= 80 and value == value.strip() and value.isprintable()
+
+
+def _glossary_entry(item):
+    return (isinstance(item, dict) and set(item) <= {"name", "mishearings"} and _term(item.get("name"))
+            and isinstance(item.get("mishearings", []), list) and all(map(_term, item.get("mishearings", []))))
+
+
 def valid_cloud_status(value):
     if value == {"reason": "expired", "features": {"sync": False, "transcription": False}}:
         return True  # A token saved before plan status was available has already expired.
@@ -29,6 +38,7 @@ def valid_cloud_status(value):
 
 # Explicit supported values only. Do not expose keys, paths or other settings.
 CHOICES = {
+    "glossary": lambda value: isinstance(value, list) and all(map(_glossary_entry, value)),
     "interface_language": lambda value: value in ("en", "ru"),
     "transcript_hidden": lambda value: isinstance(value, bool),
     # Call overview status filter: the statuses shown, each at most once (an empty list hides all).
@@ -54,14 +64,33 @@ CHOICES = {
 _WRITE_LOCK = threading.Lock()
 
 
-def interface_preferences(config_path: Path) -> dict:
+def _read_object(path: Path) -> dict:
     try:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
-    if not isinstance(config, dict):
-        return {}
-    return {key: config[key] for key, valid in CHOICES.items() if key in config and valid(config[key])}
+
+
+def interface_preferences(config_path: Path) -> dict:
+    config = _read_object(config_path)
+    prefs = {key: config[key] for key, valid in CHOICES.items() if key in config and valid(config[key])}
+    # MEETONTRACK-239: an explicit empty list clears the seeds, even after the repository selection changes.
+    if "glossary" in prefs:
+        return prefs
+    entries = config.get("glossary")
+    if isinstance(entries, list) and (valid := [entry for entry in entries if _glossary_entry(entry)]):
+        prefs["glossary"] = valid
+        return prefs
+    repos = _read_object(config_path.with_name("active-repos.json")).get("repositories")
+    names = {}
+    if isinstance(repos, list):
+        for repo in repos:
+            if isinstance(repo, dict) and _term(name := repo.get("name")):
+                names.setdefault(name.casefold(), {"name": name})
+    if names:
+        prefs["glossary"] = list(names.values())
+    return prefs
 
 
 def save_preferences(config_path: Path, change, *, sign_out=False) -> dict:

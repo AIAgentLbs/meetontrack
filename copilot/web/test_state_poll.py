@@ -19,8 +19,10 @@ from call_plan import CallPlans
 from google_context import run_gws
 
 
-def response(method, path, disconnect=None, headers=""):
-    raw = (f"{method} {path} HTTP/1.0\r\nHost: localhost:8000\r\n{headers}Content-Length: 2\r\n\r\n{{}}").encode()
+def response(method, path, disconnect=None, headers="", body=None):
+    payload = json.dumps(body or {}).encode()
+    raw = (f"{method} {path} HTTP/1.0\r\nHost: localhost:8000\r\n{headers}"
+           f"Content-Length: {len(payload)}\r\n\r\n").encode() + payload
     output = io.BytesIO()
 
     def send(data):
@@ -40,6 +42,73 @@ def request(method, path, disconnect=None):
 
 
 class PollTests(unittest.TestCase):
+    def test_recorder_summary_has_spelling_hints_but_speaker_identification_is_unchanged(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
+        system = "You are taking notes on a meeting from its transcript."
+        prompt = "Meeting notes\n\n---\nme: Xelmap arrived."
+        with patch.object(server, "ARCHIVE", archive), patch.object(server.AI, "resolve"), \
+                patch.object(server.AI, "run", return_value=SimpleNamespace(text="ok", model="fixture")) as run:
+            def sent(rules):
+                result = response("POST", "/api/ai/recorder", body={"system": rules, "prompt": prompt})
+                self.assertIn(b" 200 ", result.splitlines()[0])
+                self.assertEqual(run.call_args.kwargs["rules"], rules)
+                return run.call_args.args[1]
+
+            self.assertEqual(sent(system), prompt)
+            server.save_preferences(root / "config.json", {"glossary": [{"name": "Zelmap", "mishearings": ["xelmap"]},
+                                                                        {"name": "Nuvoro", "mishearings": ["me"]}]})
+            summary = sent(system)
+            self.assertIn("Names that may appear", summary)
+            self.assertIn("Nuvoro", summary)
+            self.assertIn("me: Zelmap arrived.", summary)
+            self.assertEqual(sent("You are identifying who spoke in a meeting transcript."), prompt)
+            prompt = "Meeting notes\n\n---\nme: " + "x" * 59996
+            self.assertEqual(sent(system), prompt)
+
+    def test_live_glossary_changes_the_view_and_analysis_but_not_the_recording(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
+        state = server.TranscriptState(root / "live.json")
+        state.meeting_id, state.status = "spell", "recording"
+        line = {"source": "system", "timestamp": "2026-09-29T10:00:25+02:00", "text": "Xelmap, Xelmap."}
+        state.segments = [line]
+        config = root / "config.json"
+        session = server.CodexSession(None)
+        with patch.multiple(server, TRANSCRIPT=state, ARCHIVE=archive, COPILOT=session,
+                            FRAMES=server.MeetingFrames(root / "frames.json"), ANNOTATED_CACHE=server.AnnotationCache(),
+                            CAPTURE_CONFIG_FILE=config, JOURNAL=server.MeetingJournal(root / "journal.json")), \
+                patch.object(server.LOCAL_CONTEXT, "augment", return_value=""), \
+                patch.object(server.GOOGLE_CONTEXT, "augment", return_value=""), \
+                patch.object(server.TWENTY_CONTEXT, "augment", return_value=""), \
+                patch.object(server.REBUILDS, "analysed"), \
+                patch.object(server, "apply_analysis", return_value="НЕТ НОВОГО СИГНАЛА") as apply, \
+                patch.object(session, "_run_ai", return_value="НЕТ НОВОГО СИГНАЛА") as run:
+            def analyze():
+                raw = response("POST", "/api/analyze", body={"force": True})
+                self.assertIn(b" 200 ", raw.splitlines()[0])
+                return run.call_args.args[0]
+
+            self.assertEqual(server.annotated_snapshot()["segments"][0]["text"], line["text"])
+            before = analyze()
+            self.assertNotIn("Names that may appear", before)
+            server.save_preferences(config, {"glossary": [{"name": "Zelmap", "mishearings": ["xelmap"]},
+                                                           {"name": "Nuvoro"}]})
+            shown = server.annotated_snapshot()["segments"][0]
+            self.assertEqual((shown["text"], shown["original_text"]), ("Zelmap, Zelmap.", "Xelmap, Xelmap."))
+            prompt = analyze()
+            self.assertIn("Zelmap, Zelmap.", prompt)
+            self.assertIn("Names that may appear", prompt)
+            self.assertIn("Nuvoro", prompt)
+            self.assertNotIn("xelmap", prompt.casefold())
+            self.assertEqual(apply.call_args.args[0]["segments"][0]["text"], shown["text"])
+            stored = json.loads((root / "archive/spell/meeting.json").read_text())["segments"][0]
+            self.assertEqual(stored["text"], "Xelmap, Xelmap.")
+            self.assertNotIn("original_text", stored)
+            server.save_preferences(config, {"glossary": []})
+            self.assertEqual(server.annotated_snapshot()["segments"][0]["text"], "Xelmap, Xelmap.")
+            self.assertEqual(analyze(), before)
+
     def test_api_get_allows_native_same_origin_and_top_level_navigation(self):
         def status(headers, path="/api/health?test=1"):
             return int(response("GET", path, headers=headers).split()[1])
