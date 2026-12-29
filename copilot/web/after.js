@@ -65,7 +65,9 @@ function afterBoard(state, after) {
       // An ask that says a memo question again is that question (the board's own de-duplication in Call).
       if (open && !questions.some(question => callSame(callLine(question.text).rest, callLine(item.text).rest))) put("ask", row(key, item.text, "no_answer", extra));
     } else if (item.category === "INCOMING_QUESTION" || item.category === "OPEN_QUESTION") {
-      put("asked", row(key, item.question || item.text, open ? "no_answer" : "answered", {
+      put("asked", row(key, item.question || item.text, open ? "no_answer" : "answered", !open && item.answer_at ? {
+        quote: item.answer_quote, speaker: item.answer_speaker, at: item.answer_at,
+      } : {
         ...extra, at: item.anchor_at || item.created_at, reply: questionReply(item),
         answerQuote: !open && item.answer_quote !== item.answer ? item.answer_quote : "",
       }, true), !open);

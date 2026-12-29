@@ -1735,9 +1735,11 @@ class MeetingArchive:
         if result is None:
             return None
         with self.lock:
-            if result.get("incoming"):
+            if result.get("incoming") or result.get("general"):
                 # The final check wrote the journal during this history pass (MEETONTRACK-194).
-                getattr(self._index_state, "values", {}).pop("journal.json", None)
+                indexes = getattr(self._index_state, "values", {})
+                for key in ("journal.json", "$journal", "$by_id:journal"):
+                    indexes.pop(key, None)
             path = self.reports_root / detail["meeting_id"] / "report.json"
             stored = _json(path, None)
             if isinstance(stored, dict):
@@ -3168,7 +3170,8 @@ class MeetingArchive:
     def outcome_markdown(self, detail: dict) -> str:
         """The call's outcome for the client's hub (MEETONTRACK-242): the report's own lines, no new summary."""
         subject, header = self.mail_identity(detail)
-        journal = detail.get("journal") or []
+        journal = [item for item in detail.get("journal") or []
+                   if item.get("category") != "OPEN_QUESTION" or item.get("status") not in {"resolved", "closed"}]
         def lines(*categories):
             return list(dict.fromkeys(filter(None, (self._brief_line(item.get("text")) for item in journal
                                                     if item.get("category") in categories))))[:12]
@@ -3771,6 +3774,19 @@ class MeetingArchive:
             toc.append('<li><a href="#transcript">Стенограмма</a></li>')
 
         notes_sections = []
+        answered = [item for item in groups.get("OPEN_QUESTION", [])
+                    if item.get("status") == "resolved" and item.get("answer_quote") and item.get("answer_at")]
+        if answered:
+            speakers = {line.get("segment_id"): line.get("speaker") for line in detail["transcript"]}
+            rows = []
+            for item in answered:
+                speaker = speakers.get(item.get("answer_segment_id")) or item.get("answer_speaker")
+                moment = _date(item["answer_at"])
+                clock = moment.astimezone().strftime("%H:%M:%S") if moment else ""
+                rows.append(f'<article class="note"><p><strong>{esc(item.get("question") or item["text"])}</strong></p>'
+                            f'<p>«{esc(item["answer_quote"])}»</p><small class="provenance">'
+                            f'{esc(speaker)} · {clock}</small></article>')
+            notes_sections.append("<h3>Отвечено на звонке</h3>" + "".join(rows))
         for category in [*priority, "CONTRADICTION", "QUESTION", "NOTE", "URL", "PRODUCT", "SERVICE"]:
             items = groups.get(category, [])
             if not items:

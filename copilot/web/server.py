@@ -854,14 +854,19 @@ class MeetingJournal:
         _atomic_json(self.path, {"version": 1, "items": self.items})
 
     def settle(self, result: dict):
-        verdicts = {entry["id"]: entry for entry in result.get("incoming", [])}
+        verdicts = {entry["id"]: entry for group in ("incoming", "general") for entry in result.get(group, [])}
         if not verdicts:
             return
         with self.lock:
             for item in self.items:
                 verdict = verdicts.get(item.get("id"))
-                if verdict and item.get("category") == "INCOMING_QUESTION" and item.get("status_source") != "manual":
-                    item.update(verdict, evidence=item["text"], status_source="final", answer_model=result.get("model", ""))
+                if (verdict and item.get("status_source") != "manual" and (
+                        item.get("category") == "INCOMING_QUESTION"
+                        or item.get("category") == "OPEN_QUESTION" and item.get("status") not in {"resolved", "closed"})):
+                    if item["category"] == "INCOMING_QUESTION":
+                        item["evidence"] = item["text"]
+                    model = "general_model" if item["category"] == "OPEN_QUESTION" and "general_model" in result else "model"
+                    item.update(verdict, status_source="final", answer_model=result.get(model, ""))
             self._save()
 
     @staticmethod
@@ -1117,7 +1122,8 @@ class MeetingChat:
             for item in self.snapshot(target):
                 if not item.get("boundary_unassigned") and "?" in item["text"]:
                     JOURNAL.add("OPEN_QUESTION", item["text"], item["meeting_id"], meeting, "meeting_chat",
-                                speaker=item["sender"], evidence=f"Чат · {item.get('displayed_at') or 'время неизвестно'} · {item['id']}")
+                                speaker=item["sender"], anchor_at=item.get("captured_at", ""),
+                                evidence=f"Чат · {item.get('displayed_at') or 'время неизвестно'} · {item['id']}")
         return added
 
 
