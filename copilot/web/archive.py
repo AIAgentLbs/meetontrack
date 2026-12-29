@@ -57,6 +57,11 @@ def _digest(material) -> str:
     return hashlib.sha256(json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _report_journal(items):
+    return [{k: v for k, v in row.items() if k != "site_checked"} if "site_checked" in row else row
+            for row in items]
+
+
 def _json(path: Path, fallback: Any) -> Any:
     try:  # utf-8-sig: recorder files written on Windows may start with a byte order mark.
         return json.loads(path.read_text(encoding="utf-8-sig"))
@@ -1200,7 +1205,7 @@ class MeetingArchive:
         if me := recorder_names(result["recording_dir"])[0]:
             saved["me"] = me
         result["raw_signature"] = _digest([
-            saved, frames, journal, chat, participants,
+            saved, frames, _report_journal(journal), chat, participants,
             [item for item in result["fact_checks"] if item.get("status") != "checking"],
         ])
         result["final_wait"] = self._final_wait(
@@ -2551,7 +2556,7 @@ class MeetingArchive:
             "segments": original_segments(detail.get("transcript", [])),
             "speaker_revision": detail.get("speaker_revision", 0),
             "capture_warnings": detail.get("capture_warnings", []),
-            "journal": detail.get("journal", []),
+            "journal": _report_journal(detail.get("journal", [])),
             "frames": [
                 {key: item.get(key) for key in ("id", "captured_at", "speaker", "participant_labels", "path")}
                 | ({"kind": item["kind"], "visual_text": item.get("visual_text")} if item.get("kind") else {})

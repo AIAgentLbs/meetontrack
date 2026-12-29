@@ -2993,10 +2993,12 @@ function journalLinks(item) {
   if (!["URL", "PRODUCT", "SERVICE"].includes(item.category)) return root;
   root.className = "journal-links";
   const urls = new Set();
-  const candidates = `${item.url || ""} ${item.text || ""}`.match(/(?:https?:\/\/|www\.)[^\s<>"'\])}]+/giu) || [];
+  const candidates = item.url_source === "web" && item.url ? [item.url]
+    : ((item.text || "").match(/(?:https?:\/\/|www\.)[^\s<>"'\])}]+/giu) || [])
+      .map(value => value.replace(/[.,;:!?]+$/u, "").replace(/^www\./iu, "https://www."));
   for (const candidate of candidates) {
     try {
-      const url = new URL(candidate.replace(/[.,;:!?]+$/u, "").replace(/^www\./iu, "https://www."));
+      const url = new URL(candidate);
       if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || /(^|\.)zoom\.us$/iu.test(url.hostname)) continue;
       url.search = "";
       url.hash = "";

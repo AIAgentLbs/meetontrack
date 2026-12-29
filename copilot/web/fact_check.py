@@ -358,7 +358,7 @@ def verify(row: dict, *, ai, knowledge, fetch) -> dict:
     return {**result, "model": reply.model, "web": web}
 
 
-def official_site(name: str, *, ai, fetch) -> dict:
+def official_site(name: str, *, ai, fetch, before_search=lambda: True) -> dict:
     """A fresh fact-check turn. The search has no transcript, session or connected sources."""
     ticket = ai.resolve("fact_check")
     if ticket.state != "ready" or not ai.web_search(ticket.choice)[0]:
@@ -369,6 +369,8 @@ def official_site(name: str, *, ai, fetch) -> dict:
         '\nReturn only {"confidence":"high","url":"https://...","quote":"..."} for the publisher’s own '
         "product page you opened, with a verbatim sentence naming the product. No directories, reviews, "
         "tracking parameters or guessed domains. If uncertain or multiple products match, return {}.")
+    if not before_search():
+        return {}
     reply = ai.run("fact_check", prompt, ticket=ticket, web=True, timeout=180)
     try:
         data = json.loads(reply.text)
@@ -396,6 +398,7 @@ class FactChecks:
         self.wake = threading.Event()
         self.items: list[dict] = []
         self.started: deque[float] = deque()
+        self.sites = {}
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(payload.get("items"), list):
@@ -440,10 +443,10 @@ class FactChecks:
             self.wake.set()
         return added
 
-    def queue_site(self, lookup) -> None:
-        # Share the worker and its rate limit, but never persist or replay a live lookup as a claim.
+    def queue_site(self, meeting_id, key, remaining, lookup) -> None:
         with self.lock:
-            self.queue.append({"lookup": lookup})
+            if sum(mid == meeting_id for mid, _ in self.sites) < remaining:
+                self.sites.setdefault((meeting_id, key), lookup)
         self.wake.set()
 
     def next_row(self) -> dict | None:
@@ -452,10 +455,13 @@ class FactChecks:
             now = self.clock()
             while self.started and now - self.started[0] >= 60:
                 self.started.popleft()
-            if not self.queue or len(self.started) >= self.PER_MINUTE or not self.idle():
+            if not (self.queue or self.sites) or len(self.started) >= self.PER_MINUTE or not self.idle():
                 return None
+            if not self.queue:
+                # Only a lookup still eligible at dispatch consumes a start.
+                return {"lookup": self.sites.pop(next(iter(self.sites)))}
             row = self.queue.popleft()
-            if "lookup" not in row and row.get("status") != "checking":
+            if row.get("status") != "checking":
                 return None
             self.started.append(now)
             return dict(row)

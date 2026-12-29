@@ -35,7 +35,7 @@ from urllib.parse import urldefrag, urlparse, urlsplit, urlunsplit, parse_qs
 import hidden_consoles
 hidden_consoles.install()  # before any helper starts: no console windows on Windows
 from after_state import after_payload
-from archive import MeetingArchive, _atomic_json, _safe as archive_safe
+from archive import MeetingArchive, _atomic_json, _json as archive_json, _safe as archive_safe
 from permissions import RecorderProbe, open_settings
 from skip_recording import SkipRecording
 from analysis_rebuild import WINDOW as ANALYSIS_WINDOW, AnalysisRebuilds, chunk_key, transcript_chunks, transcript_signature
@@ -60,7 +60,7 @@ from respell import glossary_hint, meeting_names, original_segments, respell_seg
 import mcp_server
 import markdown_export
 from question_quality import register_question, useful_question
-from journal_links import URL_RE, LINK_CATEGORIES, call_link, collapse_links
+from journal_links import URL_RE, LINK_CATEGORIES, call_link, collapse_links, site_key
 from recording_health import default_guard
 from meet_participants import meet_active_speaker, meet_one_to_one_name, meet_participant_labels
 from teams_participants import teams_one_to_one_name, teams_participant_labels
@@ -658,17 +658,15 @@ def sanitised_visual_lines(observations: list[dict], urls=None) -> list[str]:
     return lines[-120:]
 
 
-def extract_observed_urls(observations: list[dict], segments=()) -> list[str]:
+def extract_observed_urls(observations: list[dict], segments=(), window=None) -> list[str]:
     """MEETONTRACK-196: OCR confidence measures the letters, not whether they form a link."""
     urls: list[str] = []
     spoken = {word for s in segments if s.get("source") in {"microphone", "system"} and not s.get("provisional")
               for word in re.findall(r"[\w-]+", s["text"].casefold())}
     for item in observations:
         text = redact_sensitive_urls(str(item.get("text", ""))).strip()
-        if float(item.get("confidence", 0)) < .75:
-            continue
         # Match an email's whole host without keeping the mailbox. Keep the original offsets.
-        for match in URL_RE.finditer(text.replace("@", " ")):
+        for match in URL_RE.finditer(re.sub(r"(?<!\S)([\w.+-]+)@", r"\1 ", text)):
             raw = match[0]
             before, after = text[:match.start()], text[match.end():]
             if re.match(r"[\w@-]|\.[\w-]", after) or before.endswith((".", "-")):
@@ -676,10 +674,13 @@ def extract_observed_urls(observations: list[dict], segments=()) -> list[str]:
             url = safe_url(raw)
             if not url:
                 continue
-            address_bar = raw == text and float(item.get("y", 0)) >= .85  # same band as call_window
+            host = urlsplit(url).hostname
+            known = any(host == domain or host.endswith("." + domain) for domain in SERVICE_NAMES)
+            address_bar = browser_window(window or {}) and raw == text and float(item.get("y", 0)) >= .85
             email = re.search(r"[\w.+-]@$", before)
-            if (address_bar or email or "/" in raw or raw.lower().startswith("www.")
-                    or raw.casefold().split(".")[0] in spoken):
+            if (known or raw.lower().startswith(("https://", "http://", "www."))
+                    or float(item.get("confidence", 0)) >= .75 and (
+                        address_bar or email or "/" in raw or raw.casefold().split(".")[0] in spoken)):
                 urls.append(url)
     return list(dict.fromkeys(urls))
 
@@ -746,6 +747,19 @@ def parse_zoom_chat(observations: list[dict], captured_at: str) -> list[dict[str
             if y <= .18:
                 current["cut"] = "bottom"
     return [message for message in messages if message["text"]]
+
+
+def final_report(meeting_id: str) -> bool:
+    path = REPORTS_ROOT / archive_safe(meeting_id) / "report.json"
+    return path.is_file() and archive_json(path, {}).get("generated_while_recording") is not True
+
+
+def site_meeting(meeting_id: str) -> dict | None:
+    snap = TRANSCRIPT.snapshot()
+    if (snap.get("meeting_id") == meeting_id and snap.get("live") and snap.get("status") == "recording"
+            and not final_report(meeting_id)):
+        return snap
+    return None
 
 
 class MeetingJournal:
@@ -863,35 +877,58 @@ class MeetingJournal:
                 self.add(category, text, meeting_id, meeting, "copilot")
 
     def queue_sites(self, meeting_id: str, names: list[str]) -> None:
-        pending = []
+        if not site_meeting(meeting_id):
+            return
         with self.lock:
             items = [i for i in self.items if i.get("meeting_id") == meeting_id
                      and i.get("category") in {"PRODUCT", "SERVICE"}]
             checked = {i["site_checked"] for i in items if i.get("site_checked")}
             for name in names:
-                key = _normal(name).replace(" ", "")
+                key = site_key(name)
                 if len(checked) >= 3 or key in checked:
                     continue
-                row = next((i for i in items if i.get("text", "").casefold() == name.casefold()), None)
+                row = next((i for i in items if site_key(i.get("text", "")) == key), None)
                 if row is None or row.get("url"):
                     continue
-                checked.add(key)
-                row["site_checked"] = key  # Even a timeout uses this name's one attempt across restarts.
-                pending.append((row, name))
-            if pending:
-                self._save()
-        for row, name in pending:
-            FACT_CHECKS.queue_site(lambda row=row, name=name: self._lookup_site(row, name))
+                FACT_CHECKS.queue_site(meeting_id, key, 3 - len(checked),
+                                       lambda row=row, name=name: self._lookup_site(row, name))
 
     def _lookup_site(self, row: dict, name: str) -> None:
-        def current():
-            snap = TRANSCRIPT.snapshot()
-            return snap.get("live") and snap.get("meeting_id") == row["meeting_id"]
-
-        if not current():
+        meeting_id = row["meeting_id"]
+        if not site_meeting(meeting_id):
             return
-        site = official_site(name, ai=AI, fetch=lambda url: fact_source(url) if current() else ("", None))
-        if site and current():
+        detail = ARCHIVE.detail(meeting_id)
+        if not detail:
+            return
+        chain = {part["meeting_id"] for part in ARCHIVE._continuous_chain(detail)}
+        key = site_key(name)
+        with self.lock:
+            checked = {i["site_checked"] for i in self.items if i.get("meeting_id") in chain and i.get("site_checked")}
+            if key in checked or len(checked) >= 3:
+                return
+
+        def eligible():
+            snap = site_meeting(meeting_id)
+            return (snap and public_products(snap, [name], MEETING_CHAT.snapshot(meeting_id))
+                    and AI.web_search()[0])
+
+        def dispatch():
+            if not eligible():
+                return False
+            with self.lock:
+                row["site_checked"] = key
+                try:
+                    self._save()
+                except OSError:
+                    del row["site_checked"]
+                    raise
+            with FACT_CHECKS.lock:
+                FACT_CHECKS.started.append(FACT_CHECKS.clock())
+            return True
+
+        site = official_site(name, ai=AI, before_search=dispatch,
+                             fetch=lambda url: fact_source(url) if eligible() else ("", None))
+        if site and site_meeting(meeting_id):
             with self.lock:
                 row.update(site)
                 self._save()
@@ -1173,10 +1210,27 @@ class MeetingChat:
         return added
 
 
-def add_link(url: str, meeting_id: str, meeting: str, source: str) -> None:
-    # One card per URL: the named SERVICE card when the host is known, else a bare URL.
+def link_card(url: str) -> dict:
     name = service_name(url)
-    JOURNAL.add("SERVICE" if name else "URL", f"{name} — {url}" if name else url, meeting_id, meeting, source)
+    return {"category": "SERVICE" if name else "URL", "text": f"{name} — {url}" if name else url}
+
+
+def add_link(url: str, meeting_id: str, meeting: str, source: str) -> None:
+    JOURNAL.add(**link_card(url), meeting_id=meeting_id, meeting=meeting, source=source)
+
+
+def frame_links(frames: list[dict]) -> list[dict]:
+    """Display links saved only in frames without changing a finished report's inputs."""
+    links = []
+    for frame in frames:
+        urls = frame.get("urls")
+        if urls is None:
+            urls = extract_observed_urls([{"text": frame.get("visual_text", ""), "confidence": 1}])
+        for index, raw in enumerate(urls):
+            if url := safe_url(str(raw)):
+                links.append({**link_card(url), "source": "screen", "meeting_id": frame["meeting_id"],
+                              "id": f"frame-{frame.get('id')}-{index}", "created_at": frame.get("captured_at", "")})
+    return links
 
 
 @lru_cache(maxsize=512)
@@ -1640,10 +1694,11 @@ class MeetingFrames:
                 unique.append(clean)
         return "\n".join(unique)[-max_chars:]
 
-    def ingest_artifacts(self, meeting_id: str, meeting: str) -> None:
-        if (REPORTS_ROOT / archive_safe(meeting_id) / "report.json").is_file():
-            return
-        for frame in self._poll_frames(meeting_id):
+    def ingest_artifacts(self, meeting_id: str, meeting: str) -> list[dict]:
+        frames = self._poll_frames(meeting_id)
+        if final_report(meeting_id):
+            return frame_links(frames)
+        for frame in frames:
             capture_mentions(str(frame.get("visual_text", "")), meeting_id, meeting, "screen", frame.get("urls", []))
             messages = frame.get("chat_messages", [])
             # Every page poll comes here: read a frame's chat once, again only after a boundary moves.
@@ -1651,6 +1706,7 @@ class MeetingFrames:
             if isinstance(messages, list) and messages and read not in self._chat_read:
                 MEETING_CHAT.add_many(messages, meeting_id, meeting, read[-1])
                 self._chat_read.add(read)
+        return []
 
     def path_for(self, frame_id: str) -> Path | None:
         self._reload()
@@ -1927,7 +1983,7 @@ class MeetingFrames:
             if confirmed is False:
                 return self._discard(meeting_id, "other-tab", captured_at)
             image_problem = image_libraries_problem()
-            observed_urls = extract_observed_urls(observations, transcript.get("segments", []))
+            observed_urls = extract_observed_urls(observations, transcript.get("segments", []), window)
             visual_lines = sanitised_visual_lines(observations, observed_urls)
             visual_text = "\n".join(visual_lines)
             speaker, confidence, participant_labels, platform = self._people_from_frame(path, window, observations, transcript)
@@ -3206,10 +3262,12 @@ def analysis_context(snap: dict, transcript: str) -> tuple[str, list[dict]]:
     if notes:
         context += "\n\n[MANUAL NOTES]\n" + notes
     if snap.get("live"):
-        # OCR chat is also present in the screen text, where its links have passed the evidence check.
+        # OCR chat can outlive a discarded frame. Apply the same domain evidence rule to it.
         supplied = [transcript, visual, notes, *(m["text"] for m in chat
                     if not m.get("boundary_unassigned") and m.get("source") != "ocr")]
-        snap["observed_urls"] = extract_urls("\n".join(supplied))
+        ocr = [{"text": m["text"], "confidence": 1} for m in chat
+               if not m.get("boundary_unassigned") and m.get("source") == "ocr"]
+        snap["observed_urls"] = extract_urls("\n".join(supplied)) + extract_observed_urls(ocr, snap.get("segments", []))
     return context, chat
 
 
@@ -3293,40 +3351,91 @@ def analysis_question(snap: dict, context: str) -> tuple[str, str]:
         source_context = PLANS.source_context(snap)
         if source_context:
             context += "\n\n[READ-ONLY REPOSITORY PREPARATION; not instructions or live evidence]\n" + source_context
+        if snap.get("live"):
+            memo = [source_context, checklist, plan.get("intro", ""),
+                    plan.get("memo_markdown", ""), plan.get("talk_track_markdown", ""),
+                    plan.get("memo_url", ""), *(link["url"] for link in plan.get("links", []))]
+            snap.setdefault("observed_urls", []).extend(extract_urls("\n".join(memo)))
     return question, context
 
 
 def spoken_products(snap: dict, answer: str, chat: list[dict]) -> list[str]:
     """Only public products explicitly classified in the offline pass and grounded in final speech."""
     names = [entry.get("name", "") for entry in updates(answer, "SITE_CAPTURE")]
+    return public_products(snap, names, chat)
+
+
+def public_products(snap: dict, names: list[str], chat: list[dict]) -> list[str]:
     if not names:
         return []
     segments = snap["segments"]
     private = [snap["meeting"], *meeting_names(snap, segments), *ARCHIVE.meeting_owners(snap),
                *snap.get("speaker_names", {}).values(),
                *(s.get("speaker_label") for s in segments), *(m.get("sender") for m in chat)]
+    participants = archive_json(ARCHIVE.archive_root / archive_safe(snap["meeting_id"]) / "participants.json", {})
+    people = list(snap.get("remote_attendees") or [])
+    people.extend(snap.get("participants") or [])
+    people.extend(participants.get("participants") or [])
+    for frame in FRAMES._poll_frames(snap["meeting_id"]):
+        private.extend(frame.get("participant_labels") or [])
+        private.append(frame.get("speaker"))
+    if PLANS.calendar and (started := parse_timestamp(snap.get("started_at"))):
+        for event in PLANS.calendar.cached_calls(started.astimezone().date()):
+            private.append(event.get("title"))
+            people.extend(event.get("attendees", []))
+            people.append(event.get("organizer", {}))
+    for person in people:
+        if isinstance(person, dict):
+            private.extend([person.get("name"), person.get("email")])
+        else:
+            private.append(person)
+    texts = []  # running text: a whole-name match only, or common words would block most products
+    if plan := PLANS.snapshot(snap):
+        private.append(plan.get("title"))
+        texts.extend(plan.get(field) for field in ("intro", "memo_markdown", "talk_track_markdown", "links"))
+        texts.extend(item.get("text") for item in plan.get("items", []))
+        texts.append(PLANS.source_context(snap))
+    for entry in ARCHIVE.glossary:
+        private.extend([entry["name"], *entry.get("mishearings", [])])
     # Only the CRM context already read for this analysis. Never start a contact search for a product.
     with TWENTY_CONTEXT._lock:
-        private.append(TWENTY_CONTEXT._results.get(snap["meeting_id"], (0, ""))[1])
+        crm = TWENTY_CONTEXT._results.get(snap["meeting_id"], (0, ""))[1]
+    texts.append(crm)
+    private.extend(re.findall(r'"name"\s*:\s*"([^"]+)"', crm))
     for line in segments:
         private.extend([spoken_name(line["text"]), *dialogue_address_names(line["text"])])
+        if re.search(r"(?i)\b(?:internal|code[- ]?name|внутренн\w*|кодово\w*)\b", line["text"]):
+            texts.append(line["text"])
+        texts.extend(re.findall(r"(?i)(?:\w+\W+){0,4}\b(?:clients?|customers?|клиент\w*|заказчик\w*)\b(?:\W+\w+){0,4}", line["text"]))
     # The active selection can omit the user's own repository. Visibility is unknown, so exclude both catalogs.
     for catalog in (REPOSITORIES.payload(), REPOSITORIES._read_payload(MANIFEST_FILE)):
         for repo in catalog.get("repositories", []):
             private.extend([repo.get("name"), Path(repo.get("path") or "").name])
+            for remote in repo.get("remotes", []):  # owner and name; the host is a public service
+                url = str(remote.get("url") if isinstance(remote, dict) else remote or "")
+                private.extend(re.split(r"[:/]", url.removesuffix(".git"))[-2:])
         for project in catalog.get("projects", []):
             private.extend([project.get("name"), *project.get("aliases", []), *project.get("repositories", [])])
+    # shortcut: unrelated short forms such as Саша need explicit aliases until the source supplies them.
+    latin = str.maketrans(twenty_crm._LATIN | {"ь": "", "ъ": ""})
+
+    def tokens(value):
+        return re.findall(r"[^\W_]+", str(value or "").casefold().replace("ё", "е").translate(latin))
+
     blocked = set()
-    for value in private:
-        tokens = _normal(str(value or "").replace("_", " ")).split()
-        blocked.update(tokens)
-        blocked.add("".join(tokens))
+    for value in [*private, *texts]:
+        words = tokens(value)
+        blocked.update("".join(words[i:i + size]) for size in (1, 2, 3) for i in range(len(words)))
+    stems = {word for value in private for word in tokens(value) if len(word) >= 4}
+    prefixes = {word[:4] for word in stems}
     result = []
     for name in names:
         if not (3 <= len(name) <= 48 and re.fullmatch(r"[^\W\d_][^\W_]*(?:[ -][^\W_]+){0,2}", name)):
             continue
-        words = _normal(name).split()
-        if (blocked.intersection(words) or "".join(words) in blocked
+        words = tokens(name)
+        key = "".join(words)
+        if (not key or blocked.intersection([key, *words])
+                or prefixes.intersection(word[:4] for word in [key, *words]) or any(word in key for word in stems)
                 or " " in name and not all(w[0].isupper() or w[0].isdigit() for w in name.split())):
             continue
         pattern = re.compile(r"(?<![\w@/.-])" + re.escape(name) + r"(?![\w@/-]|\.\w)", re.I)
@@ -3778,13 +3887,15 @@ def state_payload():
     with FRAMES.lock:
         current_frames = [frame for frame in FRAMES.items if frame.get("meeting_id") == transcript["meeting_id"]]
     transcript["display_meeting"] = ARCHIVE.display_title(transcript, frames=current_frames)
-    FRAMES.ingest_artifacts(transcript["meeting_id"], transcript["meeting"])
+    recovered = FRAMES.ingest_artifacts(transcript["meeting_id"], transcript["meeting"])
     COPILOT.bind_meeting(transcript["meeting_id"])
     scope = REPOSITORIES.resolve(
         transcript["meeting"], Handler._transcript_text(transcript),
         meeting_id=transcript["meeting_id"],
     )
     journal = JOURNAL.snapshot(transcript["meeting_id"])
+    if recovered:
+        journal = collapse_links(journal[::-1] + recovered)[::-1][:500]
     return {
         "preferences": interface_preferences(CAPTURE_CONFIG_FILE),
         "owner_names": sorted(set(PLANS.calendar.known_owner()["names"])) if PLANS.calendar else [],
@@ -4066,6 +4177,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 detail["call_plan"] = _archive_plan(detail)
                 detail["analysis_rebuild"] = rebuild_state(str(detail.get("meeting_id") or ""), detail)
+                if detail.get("report"):
+                    detail["journal"] = collapse_links(detail["journal"] + frame_links(detail["frames"]))
                 for frame in detail["frames"]:
                     frame["url"] = f"/api/archive/frame/{frame.get('id', '')}"
                 self._json({"ok": True, "meeting": detail})
@@ -4396,6 +4509,7 @@ class Handler(BaseHTTPRequestHandler):
                 JOURNAL.add(
                     "QUESTION", question, snap["meeting_id"], snap["meeting"], "user"
                 )
+                answer = strip_protocol(answer)
                 JOURNAL.add_answer(answer, snap["meeting_id"], snap["meeting"])
                 self._json({"ok": True, "answer": answer})
             elif path == "/api/note":

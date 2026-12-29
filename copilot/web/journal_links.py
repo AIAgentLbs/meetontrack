@@ -35,8 +35,12 @@ def call_link(host: str, path: str = "") -> bool:
             or bool(CALL_ROUTE_RE.match(host + path)))
 
 
-def _parts(raw: str) -> tuple[str, str] | None:
-    value = raw.strip().rstrip(".,;:!?)]}>")
+def site_key(name: str) -> str:
+    return re.sub(r"[\W_]", "", name.casefold().replace("ё", "е"))
+
+
+def _parts(raw: str, *, structured=False) -> tuple[str, str] | None:
+    value = raw if structured else raw.strip().rstrip(".,;:!?)]}>")
     if not re.match(r"(?i)^https?://", value):
         value = "https://" + value
     try:
@@ -65,18 +69,25 @@ def collapse_links(items: list[dict]) -> list[dict]:
     links stays while any of them is new. Other items pass through untouched.
     """
     kept: list[dict] = []
+    mentions = {}
     groups: list[tuple[str, list[tuple[str, bool]], int]] = []  # host, (path, from OCR), index in kept
     for item in items:
         if item.get("category") not in LINK_CATEGORIES:
             kept.append(item)
             continue
-        urls = URL_RE.findall(str(item.get("text", "")))
-        if item.get("url_source") == "web" and item.get("url"):
-            urls.append(str(item["url"]))
-        links = [parts for raw in urls if (parts := _parts(raw))]
+        text = str(item.get("text", ""))
+        verified = item.get("url_source") == "web" and bool(item.get("url"))
+        urls = [item["url"]] if verified else URL_RE.findall(text)
+        links = [parts for raw in urls if (parts := _parts(raw, structured=verified))]
         own = list(dict.fromkeys(parts for parts in links if not call_link(*parts)))
         if links and not own:
             continue
+        if item.get("category") in {"PRODUCT", "SERVICE"} and (verified or not own):
+            key = site_key(text)
+            if key in mentions:
+                if not verified or mentions[key].get("url_source") == "web":
+                    continue
+            mentions[key] = item
         if not own:
             kept.append(item)  # A named mention without a URL.
             continue
@@ -101,4 +112,5 @@ def collapse_links(items: list[dict]) -> list[dict]:
             if not group:
                 groups.append((host, [(path, ocr)], len(kept)))
         kept.append(item)
-    return kept
+    return [item for item in kept if item.get("category") not in {"PRODUCT", "SERVICE"}
+            or mentions.get(site_key(str(item.get("text", ""))), item) is item]
