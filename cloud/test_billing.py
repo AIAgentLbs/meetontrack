@@ -120,7 +120,7 @@ class BillingTest(unittest.TestCase):
         params = self.requests[-1][2]
         for field, value in {"mode": "subscription", "customer": "cus_one",
                              "line_items[0][price]": "monthly", "automatic_tax[enabled]": "true",
-                             "tax_id_collection[enabled]": "true", "allow_promotion_codes": "false",
+                             "tax_id_collection[enabled]": "true", "allow_promotion_codes": "false", "adaptive_pricing[enabled]": "false",
                              "billing_address_collection": "required", "customer_update[name]": "auto",
                              "customer_update[address]": "auto"}.items():
             self.assertEqual(params[field], [value])

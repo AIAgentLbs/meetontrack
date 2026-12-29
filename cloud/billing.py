@@ -196,6 +196,7 @@ def register(app, url, require):
                 "automatic_tax": {"enabled": True}, "billing_address_collection": "required",
                 "customer_update": {"name": "auto", "address": "auto"},
                 "tax_id_collection": {"enabled": True}, "allow_promotion_codes": False,
+                "adaptive_pricing": {"enabled": False},  # The site and the invoices say USD.
                 "success_url": url + "/account?billing=return", "cancel_url": url + "/account",
             })
         return render_template("redirect.html", destination=session.url)

@@ -1089,7 +1089,7 @@ Object.assign(translations.ru, {
   "cloud.logout": "Выйти", "cloud.own": "Свой сервер",
   "cloud.usage": "После входа отправлять статистику использования без содержимого встреч",
   "cloud.code": "Проверьте, что в браузере показан код {code}",
-  "cloud.denied": "Подключение отклонено.", "cloud.timeout": "Срок действия кода истёк. Войдите снова.",
+  "cloud.denied": "Подключение отклонено.", "cloud.timeout": "Срок действия кода истек. Войдите снова.",
   "cloud.retry": "Не удалось подключиться. Попробуйте снова.",
   "cloud.until": "До {date}", "cloud.used": "Использовано {hours} ч и {storage} ГБ",
   "cloud.self_hosted": "Свой сервер", "cloud.none": "Нет тарифа", "cloud.trial": "Пробный период",
