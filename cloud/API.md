@@ -23,6 +23,7 @@ A feature that is off answers 402 `plan_inactive`. An ended plan never blocks re
 `POST /api/meetings/<id>` (bearer, multipart, see README) with the field `digest` (SHA-256 of the content, chosen by the app).
 201 new, 200 same digest, 200 with `"replaced": true` when the digest differs: the new files replace the old ones only after all are stored.
 413 `storage_full` applies to uploads with audio. The app then sends the meeting once more without audio, which is accepted up to 100 MB.
+One request may carry 2 GB, more is 413 too. 409 `upload_busy` and 503 mean try again later.
 
 ## Cloud transcription
 `/stt/v2/upload`, `/stt/v2/transcript`, `/stt/v2/transcript/<id>` speak the same JSON as the AssemblyAI v2 calls the desktop adapters already make, with the app token as the key. The server owner sets the provider address, key and model in the environment; the app names no model. 402 `plan_inactive`, 402 `hours_used`, 503 `not_configured`. `speech_jobs` holds the seconds used.

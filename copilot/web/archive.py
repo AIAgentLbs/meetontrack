@@ -278,6 +278,7 @@ class MeetingArchive:
         self.after = AfterState(reports_root)
         # Called with the meeting id once a report is made (the Markdown copy, MEETONTRACK-219).
         self.after_report: Callable[[str], None] | None = None
+        self.report_failed: Callable[[], None] | None = None
         self.delivery_monitor = DeliveryHealth(
             reports_root, config_root / "delivery-health.json", self.delivery_retry_days, archive_root, self._meeting_header
         )
@@ -1690,6 +1691,8 @@ class MeetingArchive:
 
     def _record_report_failure(self, meeting_id: str, exc: Exception, fallback: str = "") -> None:
         path = self.reports_root / _safe(str(meeting_id)) / REPORT_FAILURE
+        if self.report_failed and not fallback:  # HTML ready without a PDF still counts as a report.
+            self.report_failed()
         try:
             previous = _json(path, {})
             attempts = int(previous.get("attempts") or 0) if isinstance(previous, dict) else 0

@@ -154,7 +154,8 @@ public sealed class AutoRecordSettings
 
 public sealed class TranscriptionSettings
 {
-    public static readonly IReadOnlyList<string> CloudEngines = ["assemblyai", "openai", "elevenlabs"];
+    public const string MeetOnTrackCloud = "meetontrack_cloud";
+    public static readonly IReadOnlyList<string> CloudEngines = ["assemblyai", "openai", "elevenlabs", MeetOnTrackCloud];
     public static readonly IReadOnlyList<string> LocalEngines = ["parakeet", "whisper", "gigaam"];
 
     [JsonPropertyName("enabled")]

@@ -181,6 +181,72 @@ class SaveChoiceTests(STTTestCase):
                 self.service().save_choice(bad)
         self.assertFalse(self.config.exists())
 
+    def test_managed_engine_follows_account_and_preserves_local_choice(self):
+        self.save(language="ru")
+        local = self.stored()
+        service = self.service()
+        choice = dict(engine="meetontrack_cloud", model="MeetOnTrack Cloud", language="auto")
+        with self.assertRaisesRegex(ValueError, "from the list"):
+            service.save_choice(choice)
+        data = json.loads(self.config.read_text())
+        data["cloud_account"] = dict(workspace="one", url="https://example.invalid", email="a@example.invalid")
+        self.config.write_text(json.dumps(data))
+        options = json.loads(FIXTURE)
+        engine = dict(id=choice["engine"], kind="cloud", managed=True, available=False, reason="hours used",
+                      models=[dict(id=choice["model"], auto_detect=True)])
+        options["engines"].append(engine)
+        self.runner.stdout = json.dumps(options)
+        with self.assertRaisesRegex(ValueError, "hours used"):
+            service.save_choice(choice)
+        engine["available"] = True
+        self.runner.stdout = json.dumps(options)
+        service.options(refresh=True)
+        service.save_choice(choice)
+        with service.adopting:
+            pass
+        self.assertEqual(self.stored(), choice)
+        self.assertEqual(json.loads(self.config.read_text())["stt"]["local_choice"], local)
+        with self.assertRaisesRegex(ValueError, "takes no API key"):
+            service.save_key(choice["engine"], "unused")
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_managed_picker_after_sign_in(self):
+        probe = r"""
+const assert = require("node:assert/strict");
+const elements = {}, create = () => ({
+  children: [], append(child) {this.children.push(child);}, replaceChildren(...items) {this.children = items;},
+  querySelector() {}, addEventListener(name, fn) {this[name] = fn;}
+});
+global.document = {documentElement: {lang: "en"}, createElement: create,
+  getElementById: id => elements[id] ||= create()};
+let reopen, engines = [], saved;
+global.MutationObserver = class {constructor(fn) {reopen = fn;} observe() {}};
+global.fetch = async (path, params) => {
+  if (params.body) saved = JSON.parse(params.body).choice;
+  return {ok: true, json: async () => ({ok: true, engines, choice: {choice: saved}})};
+};
+require("./speech.js");
+const picker = () => elements["speech-choice"].children[0].children[1].children[0];
+const tick = () => new Promise(resolve => setImmediate(resolve));
+(async () => {
+  await tick();
+  assert.equal(picker().children.length, 1);
+  const label = "MeetOnTrack Cloud";
+  engines = [{id: "managed", label, available: false, reason: "hours used", managed: true,
+              models: [{id: label, auto_detect: true, available: true}]}];
+  reopen(); await tick();
+  assert.equal(picker().children[1].disabled, true);
+  assert.match(picker().children[1].textContent, /hours used/);
+  engines[0].available = true;
+  reopen(); await tick();
+  picker().value = "managed";
+  await picker().change();
+  assert.deepEqual(saved, {engine: "managed", model: label, language: "auto"});
+  assert.equal(elements["speech-choice"].children[0].children.length, 2);
+})().catch(error => {console.error(error); process.exitCode = 1;});
+"""
+        subprocess.run(["node", "-e", probe], cwd=WEB, check=True, timeout=30)
+
     def test_auto_only_with_auto_detect(self):
         options = json.loads(FIXTURE)
         options["engines"][0]["models"][0]["auto_detect"] = False

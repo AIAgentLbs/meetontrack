@@ -1,20 +1,8 @@
-<!doctype html>
-<html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{ title or 'MeetOnTrack Cloud' }}</title>
-<style>
-body { max-width: 56rem; margin: 3rem auto; padding: 0 1rem; font: 1rem/1.6 system-ui; color: #172635 }
-input,button { padding: .6rem; font: inherit }
-button { cursor: pointer }
-iframe,img,audio { width: 100%; border: 0 }
-iframe { height: 65vh }
-code { overflow-wrap: anywhere }
-form { margin: 1rem 0 }
-</style>
-<main>
-<a href="/">MeetOnTrack Cloud</a>
-{% if mid %}
+{% extends "base.html" %}
+{% block main %}
+{% if billing_error %}
+<p role="alert">Billing is unavailable. Please try again.</p>
+{% elif mid %}
 <h1>{{ title }}</h1>
 {% for name in files %}
 {% set src = url_for('file', mid=mid, name=name) %}
@@ -25,21 +13,23 @@ form { margin: 1rem 0 }
 {% endif %}
 {% endfor %}
 <form method="post" action="/meetings/{{ mid }}/delete">
-<button>Delete meeting for everyone in this workspace</button>
+<button class="plain">Delete meeting for everyone in this workspace</button>
 </form>
 {% elif email %}
-<h1>Meetings</h1>
+<h1>Account</h1>
 <p>{{ email }}</p>
-<ul>{% for id,title in meetings %}<li><a href="/meetings/{{ id }}">{{ title }}</a></li>
-{% else %}<li>No meetings yet</li>{% endfor %}</ul>
-<form method="post" action="/app-token"><button>Get app sign-in token</button></form>
-<form method="post" action="/logout"><button>Sign out</button></form>
+{% if plan %}{% include 'billing.html' %}{% endif %}
+<div class="row">
+<form method="post" action="/app-token"><button class="plain">Get app sign-in token</button></form>
+<form method="post" action="/logout"><button class="plain">Sign out</button></form>
+</div>
 <details><summary>Delete account</summary>
 <form method="post" action="/delete-account">
 {% for workspace in owned %}<input type="hidden" name="owned" value="{{ workspace }}">{% endfor %}
 <p>{% if owned %}This permanently deletes all meetings for everyone in each workspace where you are the last owner.
 {% else %}Your workspace meetings stay available to other members.{% endif %} Local recordings stay on your device.</p>
-<button>Delete my account permanently</button>
+{% if plan and owned %}<p>Subscriptions for those workspaces end immediately. We keep a hash of your email to prevent repeat trials.</p>{% endif %}
+<button class="plain">Delete my account permanently</button>
 </form></details>
 {% elif token %}
 <h1>Connect the app</h1>
@@ -57,5 +47,4 @@ form { margin: 1rem 0 }
 </form>
 <p>We use your email for your account and a session cookie to keep you signed in for up to seven days.</p>
 {% endif %}
-</main>
-</html>
+{% endblock %}

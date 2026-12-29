@@ -11,12 +11,35 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
   const root = path.resolve(__dirname, '../copilot/web');
   const errors = [], saved = [];
   let preferences = {interface_language: 'ru', user_name: 'Иван Петров'};
+  const cloud = [];
+  const server = 'https://cloud.example.test';
+  const verify = server + '/connect?code=ABCD-EFGH';
   try {
     const context = await browser.newContext({viewport: {width: 1440, height: 900}});
     const page = await context.newPage();
     page.on('pageerror', error => errors.push(String(error)));
     await context.route('http://preferences-ui.test/**', async route => {
       const url = new URL(route.request().url());
+      if (url.pathname.startsWith('/api/cloud/')) {
+        const action = url.pathname.split('/').pop();
+        const data = route.request().postDataJSON();
+        cloud.push({action, data});
+        if (action === 'device') return route.fulfill({json: {ok: true, state: 'pending', interval: data.sync ? 1 : 30,
+          user_code: 'ABCD-EFGH', verify_url: verify}});
+        if (action === 'poll') {
+          preferences.cloud_account = {email: 'ivan@example.test', url: server};
+          preferences.cloud_sync = cloud.findLast(c => c.action === 'device').data.sync;
+          preferences.cloud_status = {plan: {name: 'personal', until: 1900000000}, features: {sync: true},
+            usage: {transcription_seconds: 5400, storage_bytes: 2000000000}};
+          return route.fulfill({json: {ok: true, state: 'connected'}});
+        }
+        if (action === 'sign-out') {
+          delete preferences.cloud_account;
+          delete preferences.cloud_status;
+          preferences.cloud_sync = false;
+        }
+        return route.fulfill({json: {ok: true}});
+      }
       if (url.pathname === '/api/preferences') {
         const change = route.request().postDataJSON();
         saved.push(change);
@@ -69,6 +92,41 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     assert.equal(await page.locator('#cloud-settings').isVisible(), false);
     preferences = {...preferences, cloud_account: {email: 'ivan@example.test', url: 'https://cloud.example.test'}};
     await page.locator('#cloud-settings').waitFor({state: 'visible'});
+    await page.evaluate(() => {
+      location.hash = 'cloud';
+      window.open = url => { window.openedCloud = url; };
+    });
+    await page.locator('#cloud-sign-out').click();
+    await page.locator('#cloud-login').waitFor();
+    assert.equal(await page.locator('#cloud-sync').isChecked(), false);
+    assert.equal(await page.locator('#cloud-usage').isChecked(), true);
+    assert.equal(await page.locator('#cloud-token').isVisible(), false);
+    await page.locator('#cloud-usage').uncheck();
+    await page.locator('#cloud-own summary').click();
+    await page.locator('#cloud-url').fill(server);
+    await page.locator('#cloud-login').click();
+    await page.locator('#cloud-code').waitFor();
+    assert.match(await page.locator('#cloud-code').innerText(), /ABCD-EFGH/);
+    assert.equal(await page.evaluate(() => window.openedCloud), verify);
+    const canceled = page.waitForRequest(r => r.url().endsWith('/api/cloud/cancel'));
+    await page.locator('#settings-close').click();
+    await canceled;
+    await page.locator('#menu-button').click();
+    await page.locator('#settings-open').click();
+    await page.locator('#cloud-sync').check();
+    await page.locator('#cloud-login').click();
+    await page.waitForFunction(() => document.querySelector('#cloud-used').textContent.includes('1.5 h'));
+    assert.equal(preferences.cloud_sync, true);
+    assert.equal(preferences.usage_analytics, false);
+    assert.equal(await page.locator('#cloud-account').getAttribute('href'), server);
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({width, height: 844});
+      const section = page.locator('#cloud-settings');
+      await section.scrollIntoViewIfNeeded();
+      assert.equal(await section.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+      assert.ok((await section.screenshot()).length);
+    }
+    await page.setViewportSize({width: 1440, height: 900});
     await page.locator('#settings-close').click();
 
     // After shows its own view; the old panes and their Show transcript are gone from it.

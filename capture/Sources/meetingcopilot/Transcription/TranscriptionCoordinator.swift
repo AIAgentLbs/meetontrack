@@ -370,6 +370,20 @@ actor TranscriptionCoordinator {
         try SessionClaim.acquire(dir, stage: .transcribe)
         defer { SessionClaim.release(dir) }
 
+        do {
+            return try await runEngine(dir, override: override)
+        } catch let deferred as TranscriptionDeferred {
+            let config = Config.current()
+            let selected = override?.engine ?? (STTChoice.stored(in: config)?["engine"] as? String)
+            guard selected == CloudSpeech.id, !Task.isCancelled,
+                  let local = STTChoice.localFallback(in: config), case .ready = STTRuntime.check(local)
+            else { throw deferred }
+            log(dir, "\(deferred.reason) \(CloudSpeech.id) → \(local.model)")
+            return try await runEngine(dir, override: local)
+        }
+    }
+
+    private func runEngine(_ dir: URL, override: STTChoice?) async throws -> Bool {
         var meta = try SessionMeta.read(from: dir)
         let originals = meta.tracks.map { dir.appendingPathComponent($0.file) }
         let (engine, choice) = try await preparedEngine(override: override)
@@ -467,6 +481,9 @@ actor TranscriptionCoordinator {
         guard emptyTracksFor != nil || merged.contains(where: {
             !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }) else {
+            if engine.name == CloudSpeech.id {
+                throw TranscriptionDeferred(kind: .unavailable, reason: CloudSpeech.unavailable)
+            }
             throw EmptyTranscript()
         }
 
@@ -685,7 +702,7 @@ actor TranscriptionCoordinator {
         guard case .ready(let choice) = resolution else {
             throw TranscriptionDeferred(resolution)!
         }
-        if let engine, engineChoice == choice { return (engine, choice) }
+        if let engine, engineChoice == choice, choice.engine != CloudSpeech.id { return (engine, choice) }
         await releaseEngine()
         let engine = try STTRuntime.engine(for: choice)
         try await engine.prepare()

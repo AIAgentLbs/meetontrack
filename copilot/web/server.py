@@ -1333,6 +1333,10 @@ class TranscriptState:
                 ):
                     return
                 previous_id = self.meeting_id
+                recording_ended = (previous_id and self.status != "finished"
+                                   and (previous_id != meeting_id or status == "finished"))
+            if recording_ended:
+                CLOUD.usage.record("recording_finished")
             if previous_id != meeting_id and previous_id in BOUNDARIES.open_sessions():
                 for part in self.snapshots():
                     ARCHIVE.sync_transcript(part)
@@ -2665,12 +2669,17 @@ def copy_to_markdown(meeting_id: str | None = None) -> None:
                                  lambda: interface_preferences(CAPTURE_CONFIG_FILE).get("markdown_folder"))
 
 
+CLOUD = cloud_sync.Cloud(CAPTURE_CONFIG_FILE, ARCHIVE, UPDATES.identity)
+
+
 def after_report(meeting_id: str) -> None:
-    cloud_sync.schedule(ARCHIVE, CAPTURE_CONFIG_FILE, meeting_id)
+    CLOUD.usage.record("report_ready")
+    CLOUD.schedule(meeting_id)
     copy_to_markdown(meeting_id)
 
 
 ARCHIVE.after_report = after_report
+ARCHIVE.report_failed = lambda: CLOUD.usage.record("report_failed")
 
 
 def _archive_plan(detail: dict) -> dict | None:
@@ -3975,13 +3984,36 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": True, "sign_in": SIGN_INS.state()})
                 else:
                     self._json({"ok": False, "error": "A sign-in for this AI tool is already open."}, HTTPStatus.CONFLICT)
-            elif path == "/api/cloud/connect":
-                cloud_sync.connect(CAPTURE_CONFIG_FILE, payload)
+            elif path in ("/api/cloud/device", "/api/cloud/connect", "/api/cloud/poll"):
+                try:
+                    result = (CLOUD.poll(payload["id"]) if path == "/api/cloud/poll"
+                              else CLOUD.begin(payload, pasted=path == "/api/cloud/connect"))
+                except Exception:
+                    CLOUD.cancel(payload.get("id"))
+                    result = {"state": "failed"}
+                self._json({"ok": True, **result})
+            elif path == "/api/cloud/cancel":
+                CLOUD.cancel(payload.get("id"))
+                self._json({"ok": True})
+            elif path == "/api/cloud/sign-out":
+                CLOUD.sign_out()
+                self._json({"ok": True})
+            elif path == "/api/cloud/refresh":
+                CLOUD.request_refresh()
+                self._json({"ok": True})
+            elif path == "/api/cloud/transcription":
+                # The recorder reports only the HTTP outcome of a completed cloud speech job.
+                code = payload.get("status")
+                if type(code) is not int or not 200 <= code <= 599:
+                    raise ValueError("Invalid status")
+                CLOUD.usage.record("cloud_transcription_done" if code < 300 else "cloud_transcription_failed")
+                if code in (401, 402):
+                    CLOUD.rejected(interface_preferences(CAPTURE_CONFIG_FILE).get("cloud_account"), code, "transcription")
                 self._json({"ok": True})
             elif path == "/api/preferences":
-                if "cloud_account" in payload or "cloud_since" in payload:
-                    raise ValueError("Use Cloud sign-in")
-                saved = save_preferences(CAPTURE_CONFIG_FILE, payload)
+                saved = (CLOUD.preferences(payload) if isinstance(payload, dict) and any(
+                    key.startswith("cloud_") or key == "usage_analytics" for key in payload)
+                    else save_preferences(CAPTURE_CONFIG_FILE, payload))
                 if saved.get("markdown_folder"):  # a folder just chosen gets the earlier meetings too
                     threading.Thread(target=copy_to_markdown, name="markdown-copy", daemon=True).start()
                 self._json({"ok": True, "preferences": saved})
@@ -4098,6 +4130,7 @@ class Handler(BaseHTTPRequestHandler):
                     subprocess.run(command, check=True, timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self._json({"ok": True})
             elif path == "/api/library/ask":
+                CLOUD.usage.record("question_asked")
                 self._json({"ok": True, **ask_library(payload.get("question"), payload.get("meeting_ids"))})
             elif path == "/api/archive/rewrite":
                 identity = str(payload.get("meeting_id") or "")
@@ -4185,6 +4218,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": False, "error": "meeting_changed"}, HTTPStatus.CONFLICT)
                     return
                 question = str(payload.get("question", ""))
+                CLOUD.usage.record("question_asked")
                 context, _ = analysis_context(snap, self._transcript_text(snap))
                 plan = PLANS.snapshot(snap)
                 if plan:
@@ -4395,6 +4429,10 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError) as exc:
             self._json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except Exception as exc:
+            if isinstance(exc, AIChoiceError):
+                CLOUD.usage.record("error", "ai_choice" if exc.state == "needs_choice" else "ai_unavailable")
+            else:
+                CLOUD.usage.record("error", "generic")
             if path == "/api/analyze":
                 COPILOT.record_analysis(error=str(exc), meeting_id=str(snap.get("meeting_id") or ""))
                 REBUILDS.failed(str(snap.get("meeting_id") or ""))
@@ -4655,6 +4693,8 @@ def main() -> None:
     if args.exit_with_parent:
         leads_group = own_process_group()
     ARCHIVE.remove_print_leftovers()  # Ours now: before any report prints.
+    threading.Thread(target=CLOUD.loop, args=(TRANSCRIPT.stop,), name="cloud-account", daemon=True).start()
+    threading.Thread(target=CLOUD.uploads, args=(TRANSCRIPT.stop,), name="cloud-uploads", daemon=True).start()
     poller = threading.Thread(target=TRANSCRIPT.loop, name="meeting-copilot-poller", daemon=True)
     poller.start()
     recognition_worker = threading.Thread(

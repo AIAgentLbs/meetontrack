@@ -456,7 +456,8 @@ enum SettingsSchema {
     /// (docs/config.schema.json): `ai` is the one AI choice, read here for
     /// summaries and naming, and `stt` the one speech recognition choice.
     /// Known, so never "not read", and not a control.
-    static let ownedSubtrees = ["ai", "stt"]
+    static let ownedSubtrees = ["ai", "stt", "cloud_account", "cloud_status", "cloud_sync",
+                                "cloud_since", "usage_analytics"]
 
     /// Older releases exposed these choices. Retained audio now always becomes
     /// one compact stereo M4A, but accepting the keys keeps an old config from

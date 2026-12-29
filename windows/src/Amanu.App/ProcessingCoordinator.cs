@@ -418,7 +418,7 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
 
         var engine = ReadText(directory, "transcribe.engine") ?? current.Transcription.Engine;
         var plan = EngineResolver.Plan(engine, current.Transcription.Cloud, current.Transcription.LocalEngine,
-            provider => !string.IsNullOrWhiteSpace(secrets.Get(provider)), models.IsReady);
+            provider => provider == CloudSpeech.Id ? CloudSpeech.Connected(current) : !string.IsNullOrWhiteSpace(secrets.Get(provider)), models.IsReady);
         if (!plan.Usable)
         {
             await DeferAsync(directory, "transcribe.deferred", plan.Missing!, cancellationToken).ConfigureAwait(false);
@@ -434,6 +434,8 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
                 transcript = transcript with { Segments = TranscriptEchoFilter.Filter(transcript.Segments) };
             if (transcript.Segments.All(segment => string.IsNullOrWhiteSpace(segment.Text)))
             {
+                if (transcript.Engine == CloudSpeech.Id)
+                    throw new ProcessingFailure(FailureKind.Environmental, EngineResolver.CloudUnavailable);
                 await GiveUpAsync(directory, T("No speech was heard in this recording.", "В записи не слышно речи."), cancellationToken).ConfigureAwait(false);
                 return false;
             }
@@ -512,13 +514,22 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
         {
             try
             {
-                return await WatchedAsync(createCloud(cloud), audio, limit, cancellationToken).ConfigureAwait(false);
+                var result = await WatchedAsync(createCloud(cloud), audio, limit, cancellationToken).ConfigureAwait(false);
+                if (cloud == CloudSpeech.Id && result.Segments.All(segment => string.IsNullOrWhiteSpace(segment.Text)))
+                    throw new ProcessingFailure(FailureKind.Environmental, EngineResolver.CloudUnavailable);
+                return result;
             }
-            catch (ProcessingFailure failure) when (plan.Local is not null && failure.Kind != FailureKind.Recording)
+            catch (Exception failure) when (!cancellationToken.IsCancellationRequested &&
+                (cloud == CloudSpeech.Id || (plan.Local is not null && failure is ProcessingFailure { Kind: not FailureKind.Recording })))
             {
+                // A cloud failure never consumes a recording attempt, including a watchdog timeout.
+                var reason = cloud == CloudSpeech.Id && failure is not ProcessingFailure { Kind: FailureKind.Environmental }
+                    ? EngineResolver.CloudUnavailable : failure.Message;
+                if (plan.Local is null)
+                    throw new ProcessingFailure(FailureKind.Environmental, reason);
                 var message = T("Cloud transcription failed, transcribing on this computer…", "Облачная расшифровка не удалась, расшифровываю на этом компьютере…");
                 await File.AppendAllTextAsync(Path.Combine(audio.Directory, "transcribe.log"),
-                    $"{DateTimeOffset.UtcNow:O} {cloud} → {plan.Local}: {failure.Message}{Environment.NewLine}" +
+                    $"{DateTimeOffset.UtcNow:O} {cloud} → {plan.Local}: {reason}{Environment.NewLine}" +
                     $"{DateTimeOffset.UtcNow:O} {message}{Environment.NewLine}", cancellationToken).ConfigureAwait(false);
                 Publish(audio.Directory, "transcribing", message, true);
             }
@@ -562,9 +573,14 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
 
     public ITranscriptionEngine CreateCloud(string provider, AppSettings current, bool cache)
     {
+        var expected = MeetingLanguages.Expected(current.Transcription.Language);
+        if (provider == CloudSpeech.Id)
+        {
+            var cloud = CloudSpeech.Load(current) ?? throw new ProcessingFailure(FailureKind.Environmental, EngineResolver.CloudUnavailable);
+            return new AssemblyAiTranscriptionEngine(cloud, expected, cache);
+        }
         var key = secrets.Get(provider) ?? throw new ProcessingFailure(FailureKind.Environmental,
             T($"{EngineResolver.DisplayName(provider)} needs a key.", $"Для {EngineResolver.DisplayName(provider)} нужен ключ."));
-        var expected = MeetingLanguages.Expected(current.Transcription.Language);
         return provider switch
         {
             "openai" => new OpenAiTranscriptionEngine(httpClient, key, current.Transcription.OpenAi.Model, MeetingLanguages.Pin(expected), cache),

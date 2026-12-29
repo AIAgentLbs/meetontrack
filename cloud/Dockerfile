@@ -6,4 +6,4 @@ COPY *.py ./
 COPY templates templates
 RUN useradd --system --uid 10001 app && mkdir -p /data && chown app /data
 USER app
-CMD ["gunicorn", "-b", "0.0.0.0:8000", "--threads", "4", "--timeout", "600", "service:create_app()"]
+CMD ["gunicorn", "-b", "0.0.0.0:8000", "--threads", "32", "--timeout", "600", "service:create_app()"]

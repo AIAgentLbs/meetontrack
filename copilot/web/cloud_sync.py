@@ -1,21 +1,34 @@
 """Opt-in upload of new, finished reports to MeetOnTrack Cloud (MEETONTRACK-272)."""
+import hashlib
 import http.client
 import json
+import os
 import re
 import secrets
+import shutil
+import socket
 import tempfile
 import threading
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import cloud_usage
 from archive import _atomic_json, _date, _json
 from delivery_settings import PasswordStore
 from interface_preferences import CHOICES, interface_preferences, save_preferences
+from private_dirs import private_dir
+from stt import _atomic_write
+
+
+DEFAULT_URL = "https://cloud.meetontrack.com"
+REFRESH_INTERVAL = 6 * 3600
 
 
 def connection(url):
     parsed = urlsplit(url)
-    if not parsed.hostname or parsed.username is not None or parsed.path or parsed.query or parsed.fragment:
+    if (re.search(r"[\s\\]", url) or not parsed.hostname or parsed.username is not None
+            or parsed.path or parsed.query or parsed.fragment):
         raise ValueError("Enter the server origin")
     if parsed.scheme == "https":
         return http.client.HTTPSConnection(parsed.netloc, timeout=300)
@@ -24,38 +37,96 @@ def connection(url):
     raise ValueError("Use HTTPS or a local server")
 
 
+class TokenFile:
+    """keys/meetontrack_cloud, private like the speech keys beside it. The recorder is another program and
+    reads it too: a Keychain item of this process would ask the person for a password in every recording."""
+    def __init__(self, path):
+        self.path = path
+
+    def get(self):
+        return self.path.read_text(encoding="utf-8")
+
+    def set(self, value):
+        private_dir(self.path.parent)
+        _atomic_write(self.path, value)
+
+    def delete(self):
+        self.path.unlink(missing_ok=True)
+
+
 def credentials(config):
-    return PasswordStore(config.parent, "com.aiagentlbs.meetontrack.cloud", "cloud.dpapi")
+    if os.name == "nt":  # Every program of the same Windows user can open this one.
+        return PasswordStore(config.parent, "com.aiagentlbs.meetontrack.cloud", "cloud.dpapi")
+    return TokenFile(config.parent / "keys" / "meetontrack_cloud")
 
 
-def connect(config, payload):
-    url = str(payload.get("url", "")).strip().rstrip("/")
-    token = str(payload.get("token", "")).strip()
-    if not re.fullmatch(r"[a-zA-Z0-9_-]{43}", token):
-        raise ValueError("Invalid app token")
+def request(url, path, body=None, token=None):
     conn = connection(url)
     try:
         conn.timeout = 15
-        conn.request("GET", "/api/account", headers={"Authorization": "Bearer " + token})
+        headers = {"Authorization": "Bearer " + token} if token else {}
+        if body is None:
+            conn.request("GET", path, headers=headers)
+        else:
+            headers["Content-Type"] = "application/json"
+            conn.request("POST", path, body=json.dumps(body).encode(), headers=headers)
         reply = conn.getresponse()
-        if reply.status != 200:
-            raise ValueError("Cloud sign-in failed")
-        account = json.loads(reply.read(4096))
-        if not isinstance(account, dict) or not isinstance(account.get("email"), str):
-            raise ValueError("Invalid cloud account")
+        return reply.status, json.loads(reply.read(16384)) if reply.status in (200, 201) else {}
     finally:
         conn.close()
-    # Bind the credential to its destination even if a config write fails or the URL changes.
-    identity = {"url": url, "email": account["email"], "workspace": account.get("workspace")}
-    if not CHOICES["cloud_account"](identity):
+
+
+def account_info(url, data):
+    identity = {"url": url, "email": data.get("email"), "workspace": data.get("workspace")}
+    status = {key: {k: data[key][k] for k in ("storage_bytes", "transcription_seconds")}
+              for key in ("limits", "usage")}
+    status["features"] = data["features"]
+    status["plan"] = {k: data["plan"][k] for k in ("name", "until")}
+    status["reason"] = ""
+    if not CHOICES["cloud_account"](identity) or not CHOICES["cloud_status"](status):
         raise ValueError("Invalid cloud account")
-    credentials(config).set(json.dumps([identity, token]))
-    save_preferences(config, {"cloud_account": identity, "cloud_sync": False})
+    if not status["features"]["transcription"]:
+        limit = status["limits"]["transcription_seconds"]
+        used = status["usage"]["transcription_seconds"]
+        status["reason"] = "hours_used" if limit is not None and used >= limit else "plan_inactive"
+    expire(status)
+    return identity, status
+
+
+def expire(status):
+    until = status.get("plan", {}).get("until")
+    if until is not None and until <= time.time() and any(status["features"].values()):
+        status.update(features={"sync": False, "transcription": False}, reason="plan_inactive")
+        return True
+    return False
+
+
+def blocked_upload(prefs):
+    status = prefs.get("cloud_status", {})
+    expire(status)
+    if not status.get("features", {}).get("sync"):
+        return "expired" if status.get("reason") == "expired" else "waiting"
+
+
+def bound_token(config, account):
+    identity, token = json.loads(credentials(config).get())
+    if identity != account:
+        raise ValueError("Invalid cloud account")
+    return token
+
+
+def revoke(url, token):
+    try:
+        request(url, "/api/sign-out", {}, token)
+    except Exception:
+        pass  # Offline sign-out still removes the local credential.
 
 
 def parts(archive, detail):
     mid = detail["meeting_id"]
     yield "title", detail["title"].encode()
+    yield "started_at", str(detail["started_at"]).encode()
+    yield "seconds", str(detail["duration_seconds"]).encode()
     yield "index.html", archive.report_path(mid, "index.html")
     yield "transcript.txt", "\n".join(f"{line.get('speaker') or line.get('source') or ''}: {line.get('text', '')}"
                                       for line in detail["transcript"]).encode()
@@ -81,7 +152,7 @@ def upload(url, token, mid, fields):
     boundary = secrets.token_hex(24)
     chunks = []
     for name, value in fields:
-        filename = "" if name == "title" else f'; filename="{name}"'
+        filename = "" if name in ("title", "digest", "started_at", "seconds") else f'; filename="{name}"'
         chunks.extend([f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"{filename}\r\n\r\n'.encode(),
                        value, b"\r\n"])
     chunks.append(f"--{boundary}--\r\n".encode())
@@ -106,41 +177,333 @@ def stream(chunks):
             yield chunk
 
 
-def schedule(archive, config, mid):
-    prefs = interface_preferences(config)
-    account = prefs.get("cloud_account")
-    if not account or not prefs.get("cloud_sync"):
-        return
-    path = archive.reports_root / mid / "cloud.json"
-    previous = _json(path, {})
-    if previous.get("workspace") == account["workspace"] and previous.get("status") == "uploaded":
-        return
+def digest(files):
+    result = hashlib.sha256()
+    for name, value in files.items():
+        size = value.stat().st_size if isinstance(value, Path) else len(value)
+        result.update(f"{name}:{size}:".encode())
+        for chunk in stream([value]):
+            result.update(chunk)
+    return result.hexdigest().encode()
 
-    def sync():
+
+class Cloud:
+    def __init__(self, config, archive, release):
+        self.config = config
+        self.archive = archive
+        self.usage = cloud_usage.Usage(config, release)
+        self.lock = threading.RLock()
+        self.attempt = None
+        self.generation = 0
+        self.wake = threading.Event()
+        self.next_refresh = 0
+        self.pending = {}
+        self.work = threading.Condition()
+
+    def cancel(self, attempt):
+        with self.lock:
+            if self.attempt and self.attempt["id"] == attempt:
+                self.attempt = None
+
+    def begin(self, payload, pasted=False):
+        url = str(payload.get("url") or DEFAULT_URL).strip().rstrip("/")
+        attempt = {"id": payload.get("id"), "url": url, "sync": payload.get("sync") is True}
+        with self.lock:
+            prefs = interface_preferences(self.config)
+            if prefs.get("cloud_account") and prefs.get("cloud_status", {}).get("reason") != "expired":
+                raise ValueError("Already connected")
+            self.attempt = attempt
+        if pasted:
+            return self.finish(attempt, str(payload.get("token", "")).strip())
+        code, data = request(url, "/api/device", {"computer": socket.gethostname()[:60]})
+        if code not in (200, 201):
+            raise ValueError("Cloud sign-in failed")
+        user_code = data["user_code"]
+        if (not re.fullmatch(r"[A-Za-z0-9]{4}-[A-Za-z0-9]{4}", user_code)
+                or data["verify_url"] != f"{url}/connect?code={user_code}"):
+            raise ValueError("Invalid verification link")
+        attempt.update(device=data["device_code"], expires=time.monotonic() + int(data["expires_in"]))
+        return {"state": "pending", "user_code": user_code, "verify_url": data["verify_url"],
+                "interval": max(1, int(data["interval"]))}
+
+    def poll(self, key):
+        with self.lock:
+            attempt = self.attempt
+            if not attempt or attempt["id"] != key or time.monotonic() >= attempt.get("expires", 0):
+                self.cancel(key)
+                return {"state": "expired"}
         try:
-            with tempfile.TemporaryDirectory() as temp, archive.report_gate(mid):
+            code, data = request(attempt["url"], "/api/device/token", {"device_code": attempt["device"]})
+        except (OSError, http.client.HTTPException):
+            return {"state": "pending"}
+        if code == 428 or code >= 500:
+            return {"state": "pending"}
+        if code == 200:
+            return self.finish(attempt, data["token"])
+        self.cancel(key)
+        return {"state": {403: "denied", 410: "expired"}.get(code, "failed")}
+
+    def finish(self, attempt, token):
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{43}", token):
+            raise ValueError("Invalid app token")
+        url = attempt["url"]
+        try:
+            code, data = request(url, "/api/account", token=token)
+            if code != 200:
+                raise ValueError("Cloud sign-in failed")
+            identity, status = account_info(url, data)
+            with self.lock:
+                if self.attempt is not attempt or time.monotonic() >= attempt.get("expires", float("inf")):
+                    raise ValueError("Sign-in canceled")
+                store = credentials(self.config)
+                store.set(json.dumps([identity, token]))
+                try:
+                    save_preferences(self.config, {"cloud_account": identity, "cloud_status": status,
+                                                   "cloud_sync": attempt["sync"]})
+                except Exception:
+                    store.delete()
+                    raise
+                self.attempt = None
+                self.generation += 1
+                self.next_refresh = time.monotonic() + REFRESH_INTERVAL
+                self.wake.set()  # Recompute the wake time for the new plan's exact expiry.
+                self.usage.clear()
+                self.usage.record("signed_in")
+                if attempt["sync"]:
+                    self.usage.record("sync_on")
+                return {"state": "connected"}
+        except Exception:
+            if "device" in attempt:
+                revoke(url, token)
+            raise
+
+    def sign_out(self):
+        with self.lock:
+            account = interface_preferences(self.config).get("cloud_account")
+            self.attempt = None
+            self.generation += 1
+            self.usage.clear()
+            if not account:
+                return
+            try:
+                token = bound_token(self.config, account)
+            except Exception:
+                token = None
+            save_preferences(self.config, {"cloud_sync": False}, sign_out=True)
+            credentials(self.config).delete()
+        if token:
+            revoke(account["url"], token)
+
+    def preferences(self, change):
+        if {"cloud_account", "cloud_status", "cloud_since"}.intersection(change):
+            raise ValueError("Use Cloud sign-in")
+        with self.lock:
+            saved = save_preferences(self.config, change)
+            if saved.get("usage_analytics") is False:
+                self.usage.clear()
+            if "cloud_sync" in saved:
+                self.usage.record("sync_on" if saved["cloud_sync"] else "sync_off")
+            return saved
+
+    def request_refresh(self):
+        self.next_refresh = 0
+        self.wake.set()
+
+    def refresh(self):
+        with self.lock:
+            generation = self.generation
+            prefs = interface_preferences(self.config)
+            account = prefs.get("cloud_account")
+            if not account:
+                return
+            status = prefs.get("cloud_status", {})
+            if expire(status):
+                save_preferences(self.config, {"cloud_status": status})
+            previous = status.get("features", {}).get("sync")
+        try:
+            token = bound_token(self.config, account)
+            code, data = request(account["url"], "/api/account", token=token)
+            if code == 200:
+                identity, status = account_info(account["url"], data)
+                if identity != account:
+                    return
+            elif code == 401 or (code == 402 and status):
+                status.update(features={"sync": False, "transcription": False},
+                              reason="expired" if code == 401 else "plan_inactive")
+            else:
+                return
+        except Exception:
+            return  # Keep the last known entitlement while offline, up to plan.until.
+        with self.lock:
+            current = interface_preferences(self.config)
+            if self.generation != generation or current.get("cloud_account") != account:
+                return
+            if current.get("cloud_status") != status:
+                save_preferences(self.config, {"cloud_status": status})
+            if status["reason"] == "expired":
+                self.usage.clear()
+        if not previous and status["features"]["sync"]:
+            self.restore()
+
+    def rejected(self, account, code, feature=None):
+        with self.lock:
+            prefs = interface_preferences(self.config)
+            if not account or prefs.get("cloud_account") != account:
+                return
+            status = prefs.get("cloud_status")
+            if code == 401:
+                status = status or {}
+                status.update(features={"sync": False, "transcription": False}, reason="expired")
+                self.usage.clear()
+            elif status and feature:
+                status["features"][feature] = False
+                if feature == "transcription":
+                    status["reason"] = "plan_inactive"
+            if status:
+                save_preferences(self.config, {"cloud_status": status})
+            self.request_refresh()
+
+    def send_events(self, account, generation, batch):
+        token = bound_token(self.config, account)
+        prefs = interface_preferences(self.config)
+        if (generation != self.usage.generation or account != prefs.get("cloud_account")
+                or not cloud_usage.enabled(prefs)):
+            return
+        code, _ = request(account["url"], "/api/events", batch, token)
+        if code in (401, 402):
+            self.rejected(account, code)
+
+    def loop(self, stop):
+        self.usage.record("app_started")
+        next_flush = time.monotonic() + cloud_usage.INTERVAL
+        while not stop.is_set():
+            self.wake.clear()
+            if time.monotonic() >= self.next_refresh:
+                self.next_refresh = time.monotonic() + REFRESH_INTERVAL
+                try:
+                    self.refresh()
+                except (OSError, ValueError):
+                    pass  # A locked or unreadable local config must not kill the worker.
+            if time.monotonic() >= next_flush:
+                self.usage.flush(self.send_events)
+                next_flush = time.monotonic() + cloud_usage.INTERVAL
+            status = interface_preferences(self.config).get("cloud_status", {})
+            until = status.get("plan", {}).get("until")
+            if until is not None and any(status["features"].values()):
+                self.next_refresh = min(self.next_refresh, time.monotonic() + max(1, until - time.time()))
+            self.wake.wait(max(0, min(self.next_refresh, next_flush) - time.monotonic()))
+
+    def schedule(self, mid, delay=0):
+        with self.work:
+            due = time.monotonic() + delay
+            self.pending[mid] = min(due, self.pending.get(mid, due))
+            self.work.notify()
+
+    def restore(self):
+        prefs = interface_preferences(self.config)
+        if not prefs.get("cloud_sync") or not prefs.get("cloud_account") or not prefs.get("cloud_since"):
+            return
+        for report in self.archive.reports_root.glob("*/index.html"):
+            try:
+                if report.is_symlink() or report.parent.is_symlink() or report.stat().st_mtime < prefs["cloud_since"]:
+                    continue
+                path = report.with_name("cloud.json")
+                saved = _json(path, {})
+                if (saved.get("status") in ("uploaded", "audio_local")
+                        and saved.get("report_version") == report.stat().st_mtime_ns):
+                    continue
+                self.schedule(report.parent.name, max(0, saved.get("retry_at", 0) - time.time()))
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+
+    def uploads(self, stop):
+        self.restore()
+        while not stop.is_set():
+            with self.work:
+                if not self.pending:
+                    self.work.wait()
+                    continue
+                mid = min(self.pending, key=self.pending.get)
+                delay = self.pending[mid] - time.monotonic()
+                if delay > 0:
+                    self.work.wait(delay)
+                    continue
+                del self.pending[mid]
+            try:
+                self.sync(mid)
+            except Exception:
+                self.schedule(mid, 60)  # A local read or marker write failed.
+
+    def sync(self, mid):
+        archive = self.archive
+        prefs = interface_preferences(self.config)
+        account = prefs.get("cloud_account")
+        if not account or not prefs.get("cloud_sync") or not prefs.get("cloud_since"):
+            return
+        path = archive.reports_root / mid / "cloud.json"
+        previous = _json(path, {})
+        marker = {"workspace": account["workspace"]}
+        with tempfile.TemporaryDirectory() as temp:
+            with archive.report_gate(mid):
                 with archive.lock:
                     detail = archive.report_detail(mid)
                     ended = _date(detail.get("ended_at")) if detail else None
-                    if not ended or ended.timestamp() < prefs["cloud_since"] or not archive._ready_for_delivery(detail):
+                    if (not ended or ended.timestamp() < prefs["cloud_since"] or detail["meeting_id"] != mid
+                            or not archive._ready_for_delivery(detail) or not archive.report_matches(detail, detail["report"])):
                         return
-                    if not archive.report_matches(detail, detail["report"]):
+                    if state := blocked_upload(prefs):
+                        _atomic_json(path, dict(marker, status=state))
                         return
                     files = dict(parts(archive, detail))
-                # Sandboxed reports cannot depend on cookies to load their inline images.
+                # Snapshot generated files. A slow upload must not block local report edits.
+                marker["report_version"] = files["index.html"].stat().st_mtime_ns
                 standalone = Path(temp) / "index.html"
                 archive._write_standalone_html(files["index.html"], standalone)
                 files["index.html"] = standalone
-                identity, token = json.loads(credentials(config).get())
-                current = interface_preferences(config)
-                if (not current.get("cloud_sync") or current.get("cloud_since") != prefs["cloud_since"]
-                        or current.get("cloud_account") != account or identity != account):
-                    return
-                _atomic_json(path, {"status": "uploading"})
-                code = upload(account["url"], token, mid, files.items())
-                status = {200: "uploaded", 201: "uploaded", 401: "expired", 413: "full"}.get(code, "failed")
-        except Exception:
-            status = "failed"
-        _atomic_json(path, {"status": status, "workspace": account["workspace"]})
-
-    threading.Thread(target=sync, daemon=True, name="cloud-upload").start()
+                for name, value in files.items():
+                    if name.startswith("assets/") and value.parent.name == "assets":
+                        files[name] = Path(temp) / value.name
+                        shutil.copyfile(value, files[name])
+            fingerprint = digest(files)
+            marker["digest"] = fingerprint.decode()
+            if (previous.get("workspace") == account["workspace"] and previous.get("digest") == marker["digest"]
+                    and previous.get("status") in ("uploaded", "audio_local")):
+                return
+            try:
+                no_audio = False
+                token = bound_token(self.config, account)
+                while True:
+                    current = interface_preferences(self.config)
+                    if (not current.get("cloud_sync") or current.get("cloud_since") != prefs["cloud_since"]
+                            or current.get("cloud_account") != account):
+                        if no_audio:
+                            _atomic_json(path, dict(marker, status="full"))
+                        return
+                    if state := blocked_upload(current):
+                        _atomic_json(path, dict(marker, status=state))
+                        return
+                    _atomic_json(path, dict(marker, status="uploading"))
+                    code = upload(account["url"], token, mid, {**files, "digest": fingerprint}.items())
+                    if code != 413 or not any(k.startswith("audio-") for k in files):
+                        break
+                    files = {k: v for k, v in files.items() if not k.startswith("audio-")}
+                    no_audio = True
+                    fingerprint = digest(files)
+            except (OSError, http.client.HTTPException):
+                code = 503
+            except ValueError:
+                code = 401
+        if code in (200, 201):
+            marker["status"] = "audio_local" if no_audio else "uploaded"
+            self.usage.record("upload_done")
+        else:
+            marker["status"] = {401: "expired", 402: "waiting", 413: "full"}.get(code, "failed")
+            self.usage.record("upload_failed")
+            if code >= 500 or code in (401, 402, 408, 429):
+                delay = min(3600, previous.get("delay", 15) * 2)
+                marker.update(delay=delay, retry_at=time.time() + delay)
+                if code not in (401, 402):
+                    self.schedule(mid, delay)
+        _atomic_json(path, marker)
+        if code in (401, 402):
+            self.rejected(account, code, "sync")

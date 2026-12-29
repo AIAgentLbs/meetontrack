@@ -58,6 +58,7 @@ internal static class ProviderCache
         if (!System.IO.Directory.Exists(directory)) return;
         foreach (var file in System.IO.Directory.EnumerateFiles(directory, ".cache-*.json")) File.Delete(file);
         File.Delete(System.IO.Path.Combine(directory, ".assemblyai-job.json"));
+        File.Delete(System.IO.Path.Combine(directory, $".{CloudSpeech.Id}-job.json"));
     }
 
     public static string KeyDigest(string key) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..16];
@@ -86,7 +87,18 @@ internal static class Http
         var detail = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         var status = (int)response.StatusCode;
         response.Dispose();
-        throw ProcessingFailure.FromHttp(service, status, detail);
+        if (service == CloudSpeech.Label && status == 402)
+        {
+            using var error = JsonDocument.Parse(detail);
+            var reason = error.RootElement.GetProperty("error").GetString() switch
+            {
+                "plan_inactive" => CloudSpeech.Inactive,
+                "hours_used" => CloudSpeech.Exhausted,
+                _ => EngineResolver.CloudUnavailable,
+            };
+            throw new ProcessingFailure(FailureKind.Environmental, reason);
+        }
+        throw ProcessingFailure.FromHttp(service, status, service == CloudSpeech.Label ? null : detail);
     }
 }
 
@@ -258,11 +270,16 @@ public sealed class AssemblyAiTranscriptionEngine(
     string? speechModel,
     bool cache = true) : ITranscriptionEngine
 {
-    private const string Service = "AssemblyAI";
+    private readonly CloudSpeech? cloud;
 
-    public string Name => "assemblyai";
+    internal AssemblyAiTranscriptionEngine(CloudSpeech cloud, IReadOnlyList<string> languages, bool cache)
+        : this(CloudSpeech.Client, cloud.Authorization, languages, null, cache) => this.cloud = cloud;
 
-    private string Model => speechModel ?? "universal";
+    private string Service => cloud is null ? "AssemblyAI" : CloudSpeech.Label;
+    private string Endpoint => cloud is null ? "https://api.assemblyai.com/v2" : cloud.Origin + "/stt/v2";
+    public string Name => cloud is null ? "assemblyai" : CloudSpeech.Id;
+    private string Model => cloud is null ? speechModel ?? "universal" : CloudSpeech.Label;
+    private string JobPath(string directory) => Path.Combine(directory, $".{Name}-job.json");
 
     public async Task<TranscriptDocument> TranscribeAsync(SessionAudio audio, CancellationToken cancellationToken)
     {
@@ -288,7 +305,7 @@ public sealed class AssemblyAiTranscriptionEngine(
             var multichannel = side == "*";
             var shift = audio.BothSides ? Math.Min(audio.MicrophoneOffsetMs, audio.SystemOffsetMs) : audio.Only.OffsetMs;
             var cachePath = cache
-                ? ProviderCache.PathFor(audio.Directory, "assemblyai", "code-switching-v1", Model, string.Join('+', expectedLanguages),
+                ? ProviderCache.PathFor(audio.Directory, Name, "code-switching-v1", Model, string.Join('+', expectedLanguages),
                     multichannel ? "multichannel" : "mono", side, new FileInfo(source).Length.ToString())
                 : null;
 
@@ -306,17 +323,17 @@ public sealed class AssemblyAiTranscriptionEngine(
                 catch (ProcessingFailure failure) when (failure.Kind == FailureKind.Recording)
                 {
                     // A job that errored or is gone is not resumed: the next attempt submits afresh.
-                    File.Delete(Path.Combine(audio.Directory, ".assemblyai-job.json"));
+                    File.Delete(JobPath(audio.Directory));
                     throw;
                 }
                 if (cachePath is not null)
                     await AtomicFiles.WriteTextAsync(cachePath, result.GetRawText(), cancellationToken).ConfigureAwait(false);
-                File.Delete(Path.Combine(audio.Directory, ".assemblyai-job.json"));
+                File.Delete(JobPath(audio.Directory));
             }
             var segments = Segments(result, side);
             if (shift != 0)
                 segments = segments.Select(segment => segment with { StartMs = segment.StartMs + shift, EndMs = segment.EndMs + shift }).ToArray();
-            return new TranscriptDocument("assemblyai", Model, DateTimeOffset.UtcNow, SpeakerLabels.Assign(segments));
+            return new TranscriptDocument(Name, Model, DateTimeOffset.UtcNow, SpeakerLabels.Assign(segments));
         }
         finally
         {
@@ -331,7 +348,7 @@ public sealed class AssemblyAiTranscriptionEngine(
     /// </summary>
     private Task<string?> ResumableJobAsync(string directory, string? cachePath)
     {
-        var path = Path.Combine(directory, ".assemblyai-job.json");
+        var path = JobPath(directory);
         if (cachePath is null || !File.Exists(path)) return Task.FromResult<string?>(null);
         try
         {
@@ -350,9 +367,11 @@ public sealed class AssemblyAiTranscriptionEngine(
 
     private async Task<string> SubmitAsync(string source, bool multichannel, string directory, string? cachePath, CancellationToken cancellationToken)
     {
+        if (cloud is not null && await cloud.ReasonAsync(cancellationToken).ConfigureAwait(false) is { } reason)
+            throw new ProcessingFailure(FailureKind.Environmental, reason);
         Task<HttpResponseMessage> Upload() => Http.SendAsync(httpClient, () =>
         {
-            var request = new HttpRequestMessage(HttpMethod.Post, "https://api.assemblyai.com/v2/upload");
+            var request = new HttpRequestMessage(HttpMethod.Post, Endpoint + "/upload");
             request.Headers.TryAddWithoutValidation("authorization", apiKey);
             request.Content = new StreamContent(File.OpenRead(source));
             return request;
@@ -375,14 +394,14 @@ public sealed class AssemblyAiTranscriptionEngine(
 
         using var created = await Http.SendAsync(httpClient, () =>
         {
-            var request = new HttpRequestMessage(HttpMethod.Post, "https://api.assemblyai.com/v2/transcript");
+            var request = new HttpRequestMessage(HttpMethod.Post, Endpoint + "/transcript");
             request.Headers.TryAddWithoutValidation("authorization", apiKey);
             request.Content = JsonContent.Create(body);
             return request;
         }, Service, cancellationToken).ConfigureAwait(false);
         var id = (await created.Content.ReadFromJsonAsync<JsonElement>(cancellationToken).ConfigureAwait(false)).GetProperty("id").GetString()!;
         if (cachePath is not null)
-            await AtomicFiles.WriteJsonAsync(Path.Combine(directory, ".assemblyai-job.json"),
+            await AtomicFiles.WriteJsonAsync(JobPath(directory),
                 new { id, key = ProviderCache.KeyDigest(apiKey), cache = Path.GetFileName(cachePath) }, cancellationToken).ConfigureAwait(false);
         return id;
     }
@@ -428,7 +447,7 @@ public sealed class AssemblyAiTranscriptionEngine(
             {
                 using var response = await Http.SendAsync(httpClient, () =>
                 {
-                    var request = new HttpRequestMessage(HttpMethod.Get, $"https://api.assemblyai.com/v2/transcript/{id}");
+                    var request = new HttpRequestMessage(HttpMethod.Get, $"{Endpoint}/transcript/{Uri.EscapeDataString(id)}");
                     request.Headers.TryAddWithoutValidation("authorization", apiKey);
                     return request;
                 }, Service, cancellationToken).ConfigureAwait(false);
@@ -445,7 +464,7 @@ public sealed class AssemblyAiTranscriptionEngine(
             var status = result.GetProperty("status").GetString();
             if (status == "completed") return result;
             if (status == "error")
-                throw new ProcessingFailure(FailureKind.Recording, "AssemblyAI: " + result.GetProperty("error").GetString());
+                throw new ProcessingFailure(FailureKind.Recording, cloud is not null ? EngineResolver.CloudUnavailable : "AssemblyAI: " + result.GetProperty("error").GetString());
         }
     }
 

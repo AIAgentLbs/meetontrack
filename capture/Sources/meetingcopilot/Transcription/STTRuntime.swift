@@ -38,6 +38,10 @@ enum STTRuntime {
             if let problem = languageProblem(choice.language, for: model) {
                 return .unavailable(problem)
             }
+        case CloudSpeech.id:
+            guard choice.model == CloudSpeech.label, CloudSpeech.account != nil else {
+                return .unavailable(CloudSpeech.unavailable)
+            }
         case "openai", "assemblyai":
             guard key(for: choice.engine) != nil else {
                 return .unavailable("no \(STTCatalog.engineName(choice.engine)) API key; add one in Getting started")
@@ -94,6 +98,11 @@ enum STTRuntime {
             case nil:
                 throw Failure("\(choice.model) is not a model the FluidAudio adapter can run")
             }
+        case CloudSpeech.id:
+            guard let cloud = CloudSpeech.load() else {
+                throw TranscriptionDeferred(kind: .unavailable, reason: CloudSpeech.unavailable)
+            }
+            return try AssemblyAIEngine(model: choice.model, language: choice.language, cloud: cloud)
         case "openai":
             return try OpenAITranscriptionEngine(model: choice.model, language: choice.language)
         case "assemblyai":

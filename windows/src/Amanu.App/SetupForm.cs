@@ -47,6 +47,8 @@ internal sealed class SetupForm
     private readonly StackPanel keySaved = new() { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 10, 0, 0) };
     private readonly TextBlock keySavedText = Ui.Status();
     private string? pendingProvider;
+    private AppSettings? checkedSettings;
+    private string? cloudReason = EngineResolver.CloudUnavailable;
     private bool replacingKey;
 
     private readonly CheckBox local = Ui.Switch(T("On this computer", "На этом компьютере"));
@@ -241,7 +243,12 @@ internal sealed class SetupForm
         replace.Margin = new Thickness(10, 0, 0, 0);
         keySaved.Children.Add(replace);
         var providerOptions = new StackPanel { Margin = new Thickness(16 + Ui.Indent, 0, 16, 14) };
-        providerOptions.Children.Add(Ui.Cards([.. providerCards.Values]));
+        var keyCards = Ui.Cards([.. providerCards.Values]);
+        var planStatus = providerStatus[CloudSpeech.Id] = Ui.Status();
+        var planCard = providerCards[CloudSpeech.Id] = Ui.Card(CloudSpeech.Id, CloudSpeech.Label, "", planStatus);
+        planCard.GroupName = "provider";
+        providerOptions.Children.Add(planCard);
+        providerOptions.Children.Add(keyCards);
         providerOptions.Children.Add(keyLine);
         providerOptions.Children.Add(keySaved);
 
@@ -433,6 +440,14 @@ internal sealed class SetupForm
     /// </summary>
     private void ProviderPicked(string id)
     {
+        if (id == CloudSpeech.Id)
+        {
+            pendingProvider = null;
+            replacingKey = false;
+            cloudKey.Clear();
+            ChangeTranscription(choice => choice with { Provider = id, Cloud = true });
+            return;
+        }
         var current = runtime.Settings.Transcription.Cloud;
         if (HasKey(id) || !HasKey(current))
         {
@@ -447,7 +462,16 @@ internal sealed class SetupForm
         }
     }
 
-    private bool HasKey(string name) => !string.IsNullOrWhiteSpace(runtime.GetSecret(name));
+    private bool HasKey(string name) => name == CloudSpeech.Id
+        ? cloudReason is null : !string.IsNullOrWhiteSpace(runtime.GetSecret(name));
+
+    private async Task CheckPlanAsync(AppSettings snapshot)
+    {
+        var reason = await CloudSpeech.ReasonAsync(snapshot);
+        if (runtime.Settings != snapshot) return;
+        cloudReason = reason;
+        Refresh();
+    }
 
     private string ShownProvider => pendingProvider ?? runtime.Settings.Transcription.Cloud;
 
@@ -456,6 +480,7 @@ internal sealed class SetupForm
         var key = cloudKey.Password.Trim();
         if (key.Length == 0) return;
         var provider = ShownProvider;
+        if (provider == CloudSpeech.Id) return;
         var saved = await CheckAndSaveAsync(provider, key, cloudKeyStatus);
         if (!saved) return;
         cloudKey.Clear();
@@ -704,17 +729,30 @@ internal sealed class SetupForm
             localDetail.Text = runtime.LocalRuntimePresent
                 ? T("Nothing leaves the computer; local transcripts label speakers as me / them.", "С компьютера ничего не уходит; локальные расшифровки помечают спикеров как «я»/«они».")
                 : T("This build of MeetOnTrack has no local transcription engine.", "В этой сборке MeetOnTrack нет локального движка расшифровки.");
+            if (checkedSettings != settings)
+            {
+                checkedSettings = settings;
+                cloudReason = EngineResolver.CloudUnavailable;
+                if (!firstRun && CloudSpeech.Connected(settings)) _ = CheckPlanAsync(settings);
+            }
             var shown = ShownProvider;
             foreach (var (id, card) in providerCards)
             {
                 card.IsChecked = id == shown;
+                if (id == CloudSpeech.Id)
+                {
+                    card.Visibility = CloudSpeech.Connected(settings) ? Visibility.Visible : Visibility.Collapsed;
+                    card.IsEnabled = cloudReason is null;
+                    providerStatus[id].Text = cloudReason ?? "";
+                    continue;
+                }
                 providerStatus[id].Text = HasKey(id) ? T("key saved", "ключ сохранён") : T("no key yet", "ключа ещё нет");
                 providerStatus[id].SetResourceReference(TextBlock.ForegroundProperty,
                     !HasKey(id) && id == shown && choice.Cloud ? Ui.Caution : HasKey(id) ? Ui.Good : Ui.Secondary);
             }
             var shownHasKey = HasKey(shown);
-            keyLine.Visibility = !shownHasKey || replacingKey ? Visibility.Visible : Visibility.Collapsed;
-            keySaved.Visibility = keyLine.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+            keyLine.Visibility = shown != CloudSpeech.Id && (!shownHasKey || replacingKey) ? Visibility.Visible : Visibility.Collapsed;
+            keySaved.Visibility = shown == CloudSpeech.Id || keyLine.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
             keySavedText.Text = T($"The {EngineResolver.DisplayName(shown)} key is kept in Windows Credential Manager.",
                 $"Ключ {EngineResolver.DisplayName(shown)} хранится в диспетчере учётных данных Windows.");
             if (pendingProvider is not null && cloudKeyStatus.Text.Length == 0)

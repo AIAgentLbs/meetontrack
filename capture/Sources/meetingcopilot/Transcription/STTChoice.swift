@@ -19,7 +19,7 @@ struct STTChoice: Equatable, Sendable {
 
     static let configPath = ["stt", "choice"]
     static let keys = ["engine", "language", "model"]
-    static let engines: Set<String> = ["fluidaudio", "assemblyai", "openai"]
+    static let engines: Set<String> = ["fluidaudio", "assemblyai", "openai", CloudSpeech.id]
     static let localEngine = "fluidaudio"
     static let autoLanguage = "auto"
 
@@ -83,6 +83,17 @@ struct STTChoice: Equatable, Sendable {
         if autoDetect == true { return autoLanguage }
         if let languages, languages.count == 1 { return languages[0] }
         return nil
+    }
+
+    /// Keep a user's explicit local choice. With none, use the same download rule as first setup.
+    static func localFallback(in config: [String: Any]?, installed: @autoclosure () -> [LocalSTTModel] = LocalSTTModel.installed) -> STTChoice? {
+        if let stored = (config?["stt"] as? [String: Any])?["local_choice"] as? [String: Any] {
+            let choice = parse(stored).0
+            return choice?.isLocal == true ? choice : nil
+        }
+        var local: [String: Any] = [:]
+        migrateLegacy(&local, installed: installed(), modified: { $0.modified }, language: { $0.offlineImpliedLanguage })
+        return parse(stored(in: local)).0
     }
 
     // MARK: - the settings this replaced

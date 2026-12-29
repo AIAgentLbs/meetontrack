@@ -1,19 +1,29 @@
 """MeetOnTrack Cloud (MEETONTRACK-272). One SQLite database and a private S3 bucket."""
+import argparse
+import base64
 import hashlib
 import json
 import mimetypes
 import os
 import re
 import secrets
-import smtplib
 import sqlite3
-import ssl
+import tempfile
+import threading
 import time
-from email.message import EmailMessage
+from contextlib import closing
+from itertools import chain
+from pathlib import Path
 
 import boto3
 from flask import Flask, Response, abort, g, redirect, render_template, request
+from werkzeug.exceptions import HTTPException
 
+import billing
+import device
+import events
+import speech
+from device import digest
 from plans import entitlement
 
 SCHEMA = """
@@ -37,15 +47,129 @@ CREATE TABLE IF NOT EXISTS links(hash TEXT PRIMARY KEY, email TEXT, expires INTE
 CREATE TABLE IF NOT EXISTS sessions(
   hash TEXT PRIMARY KEY, email TEXT, workspace TEXT, kind TEXT, expires INTEGER,
   FOREIGN KEY(email,workspace) REFERENCES members ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS uploads(
+  prefix TEXT PRIMARY KEY, workspace TEXT UNIQUE, size INTEGER, expires INTEGER NOT NULL);
+CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(workspace UNINDEXED,mid UNINDEXED,title,transcript);
+CREATE TRIGGER IF NOT EXISTS unindex_meeting AFTER DELETE ON meetings BEGIN
+  DELETE FROM search WHERE workspace=old.workspace AND mid=old.id;
+END;
 """
+DATABASE = "/data/cloud.sqlite"
+TEXT_LIMIT = 100_000_000
+UPLOAD_LIMIT = 2_000_000_000  # one request
+SPOOL_LIMIT = 10_000_000_000  # temporary files of all uploads in progress
+CHUNK = 1024 * 1024
+OVERHEAD = 12 + 16  # AES-GCM nonce and tag
 FILE = re.compile(r'index\.html|transcript\.txt|assets/frame-\d+\.jpg|audio-\d+\.(wav|m4a|mp3|caf|flac|ogg)')
 
 
-def digest(value):
-    return hashlib.sha256(value.encode()).hexdigest()
+def initialize(db):
+    db.executescript(SCHEMA + device.SCHEMA + events.SCHEMA)
+    db.execute("BEGIN IMMEDIATE")
+    for table, columns in (
+        ("sessions", ("computer TEXT", "last_used INTEGER")),
+        ("meetings", ("digest TEXT", "prefix TEXT", "key_id TEXT", "started_at INTEGER", "seconds INTEGER")),
+    ):
+        existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        for column in columns:
+            if column.split()[0] not in existing:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+                if column == "last_used INTEGER":
+                    db.execute("UPDATE sessions SET last_used=expires-90*86400 WHERE kind='app'")
+                if column == "prefix TEXT":
+                    db.execute("UPDATE meetings SET prefix=workspace||'/'||id||'/'")
+                    db.execute("INSERT INTO search(workspace,mid,title) SELECT workspace,id,title FROM meetings")
+    events.purge(db)
 
 
-def create_app(database="/data/cloud.sqlite"):
+def keyring(value):
+    keys = {}
+    if value is not None:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        for encoded in value.split(","):
+            key = base64.b64decode(encoded.strip(), validate=True)
+            if len(key) != 32:
+                raise ValueError("CLOUD_ENCRYPTION_KEY needs 32 bytes per key")
+            keys[hashlib.sha256(key).hexdigest()[:16]] = AESGCM(key)
+    return keys
+
+
+def store(s3, bucket, path, stream, size, keys):
+    stream.seek(0)
+    if not keys:
+        s3.upload_fileobj(stream, bucket, path)
+        return
+    key_id = next(iter(keys))
+    metadata = {"key-id": key_id, "size": str(size)}
+    with tempfile.TemporaryFile() as output:
+        for offset in range(0, max(1, size), CHUNK):
+            nonce = secrets.token_bytes(12)
+            aad = f"{path}:{size}:{offset}".encode()
+            output.write(nonce + keys[key_id].encrypt(nonce, stream.read(CHUNK), aad))
+        output.seek(0)
+        s3.upload_fileobj(output, bucket, path, ExtraArgs={"Metadata": metadata})
+
+
+def download(s3, bucket, path, key_id, keys):
+    head = s3.head_object(Bucket=bucket, Key=path)
+    metadata = head["Metadata"]
+    size = head["ContentLength"]
+    if key_id:
+        if key_id not in keys:
+            abort(503)
+        if metadata.get("key-id") != key_id or not metadata.get("size", "").isdigit():
+            abort(502)
+        size = int(metadata["size"])
+        chunks = max(1, (size + CHUNK - 1) // CHUNK)
+        if head["ContentLength"] != size + chunks * OVERHEAD:
+            abort(502)
+    start, end = 0, size
+    partial = "Range" in request.headers
+    if partial:
+        span = request.range and request.range.range_for_length(size)
+        if not span or not size:
+            return Response(status=416, headers={"Content-Range": f"bytes */{size}"})
+        start, end = span
+    options = {}
+    if partial:
+        first, stop = start, end
+        if key_id:
+            first = (start // CHUNK) * (CHUNK + OVERHEAD)
+            stop = min(head["ContentLength"], ((end - 1) // CHUNK + 1) * (CHUNK + OVERHEAD))
+        options["Range"] = f"bytes={first}-{stop - 1}"
+    body = s3.get_object(Bucket=bucket, Key=path, **options)["Body"]
+
+    def decrypted():
+        for offset in range(start // CHUNK * CHUNK, max(1, end), CHUNK):
+            block = body.read(min(CHUNK, size - offset) + OVERHEAD)
+            aad = f"{path}:{size}:{offset}".encode()
+            plain = keys[key_id].decrypt(block[:12], block[12:], aad)
+            yield plain[max(0, start - offset):end - offset]
+
+    data = body.iter_chunks(65536)
+    if key_id:
+        from cryptography.exceptions import InvalidTag
+
+        data = decrypted()
+        try:
+            first_chunk = next(data)
+        except (InvalidTag, ValueError):
+            body.close()
+            abort(502)
+        data = chain((first_chunk,), data)
+    response = Response(data, status=206 if partial else 200, mimetype=mimetypes.guess_type(path)[0])
+    response.call_on_close(body.close)
+    response.content_length = end - start
+    response.headers["Accept-Ranges"] = "bytes"
+    if partial:
+        response.headers["Content-Range"] = f"bytes {start}-{end - 1}/{size}"
+    response.headers["Content-Security-Policy"] = ("sandbox; default-src 'none'; style-src 'unsafe-inline'; "
+                                                   "img-src data:; frame-ancestors 'self'; base-uri 'none'")
+    return response
+
+
+def create_app(database=DATABASE):
     app = Flask(__name__)
     env = os.environ
     url = env["CLOUD_URL"].rstrip("/")
@@ -53,6 +177,7 @@ def create_app(database="/data/cloud.sqlite"):
     if not url.startswith("https://") and not (dev and url.startswith("http://127.0.0.1:")):
         raise ValueError("Use HTTPS outside local development")
     quota = int(env.get("QUOTA_BYTES", 50_000_000_000))
+    keys = keyring(env.get("CLOUD_ENCRYPTION_KEY"))
     bucket = env["S3_BUCKET"]
     s3 = boto3.client("s3", endpoint_url=env.get("S3_ENDPOINT"),
                       region_name=env.get("AWS_DEFAULT_REGION", "us-east-1"))
@@ -62,15 +187,21 @@ def create_app(database="/data/cloud.sqlite"):
         s3.put_bucket_encryption(Bucket=bucket, ServerSideEncryptionConfiguration={
             "Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]})
     with sqlite3.connect(database) as db:
-        db.executescript(SCHEMA)
+        initialize(db)
+        billing.init_db(db)
     db.close()
 
     @app.before_request
     def connect():
         if request.method == "POST" and request.headers.get("Origin", url) != url:
             abort(403)
-        g.db = sqlite3.connect(database, timeout=60)
-        g.db.execute("PRAGMA foreign_keys=ON")
+        try:
+            g.db = sqlite3.connect(database, timeout=60)
+            g.db.execute("PRAGMA foreign_keys=ON")
+        except sqlite3.Error:
+            if request.endpoint == "health":
+                return dict(ok=False), 503
+            raise
         request.max_content_length = 16384
 
     @app.teardown_request
@@ -93,42 +224,45 @@ def create_app(database="/data/cloud.sqlite"):
             if not auth.startswith("Bearer "):
                 abort(401)
             token = auth[7:]
-        return g.db.execute("SELECT email,workspace FROM sessions WHERE hash=? AND kind=? AND expires>?",
-                            (digest(token), kind, time.time())).fetchone()
+        key = digest(token)
+        now = int(time.time())
+        row = g.db.execute("SELECT email,workspace,last_used FROM sessions WHERE hash=? AND kind=? AND expires>?",
+                           (key, kind, now)).fetchone()
+        if row and kind == "app" and row[2] <= now - 86400 and not g.db.in_transaction:
+            with g.db:
+                g.db.execute("""UPDATE sessions SET last_used=?,expires=?
+                                WHERE hash=? AND last_used<=? AND expires>?""",
+                             (now, now + 90 * 86400, key, now - 86400, now))
+        return row[:2] if row else None
 
     def require(kind="web"):
         return session(kind) or abort(401)
 
-    def issue(email, workspace, kind):
+    billing.register(app, url, require)
+    speech.register(app, database, require)
+
+    def issue(email, workspace, kind, computer=None):
         token = secrets.token_urlsafe(32)
-        g.db.execute("INSERT INTO sessions VALUES(?,?,?,?,?)",
-                     (digest(token), email, workspace, kind, int(time.time()) + 86400 * (90 if kind == "app" else 7)))
+        now = int(time.time())
+        g.db.execute("""INSERT INTO sessions(hash,email,workspace,kind,expires,computer,last_used)
+                        VALUES(?,?,?,?,?,?,?)""",
+                     (digest(token), email, workspace, kind, now + 86400 * (90 if kind == "app" else 7), computer, now))
         return token
 
-    @app.post("/login")
-    def login():
-        email = request.form["email"].strip().lower()
-        if len(email) > 254 or not re.fullmatch(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]+", email):
-            abort(400)
-        token = secrets.token_urlsafe(32)
-        with g.db:
-            g.db.execute("DELETE FROM links WHERE expires<=?", (time.time(),))
-            g.db.execute("DELETE FROM sessions WHERE expires<=?", (time.time(),))
-            if g.db.execute("SELECT 1 FROM links WHERE email=? AND expires>?", (email, time.time()+840)).fetchone():
-                abort(429)
-            g.db.execute("INSERT INTO links VALUES(?,?,?)", (digest(token), email, int(time.time())+900))
-        link = f"{url}/verify?token={token}"
-        if dev:
-            print(link, flush=True)
-        else:
-            msg = EmailMessage()
-            msg["To"], msg["From"], msg["Subject"] = email, env["SMTP_FROM"], "Sign in to MeetOnTrack Cloud"
-            msg.set_content(f"Sign in within 15 minutes using this link. If you did not request it, ignore this email.\n{link}")
-            with smtplib.SMTP_SSL(env["SMTP_HOST"], int(env.get("SMTP_PORT", 465)),
-                                  context=ssl.create_default_context(), timeout=20) as mail:
-                mail.login(env["SMTP_USER"], env["SMTP_PASSWORD"])
-                mail.send_message(msg)
-        return render_template("account.html", sent=True)
+    device.register(app, url, dev, session, require, issue)
+
+    @app.post("/api/events")
+    def record_events():
+        email, workspace = require("app")
+        return events.record(workspace, digest(email))
+
+    @app.get("/health")
+    def health():
+        try:
+            g.db.execute("SELECT 1 FROM workspaces LIMIT 1").fetchone()
+        except sqlite3.Error:
+            return dict(ok=False), 503
+        return dict(ok=True)
 
     @app.route("/verify", methods=["GET", "POST"])
     def verify():
@@ -149,8 +283,10 @@ def create_app(database="/data/cloud.sqlite"):
                 g.db.execute("INSERT OR IGNORE INTO users VALUES(?)", (email,))
                 g.db.execute("INSERT INTO workspaces VALUES(?,?)", (workspace, quota))
                 g.db.execute("INSERT INTO members VALUES(?,?,'owner')", (email, workspace))
+                billing.start_trial(g.db, email, workspace)
             token = issue(email, workspace, "web")
-        response = redirect("/")
+        code = request.form["token"].partition(".")[2]
+        response = redirect("/connect?code=" + code if code else "/")
         response.set_cookie("cloud", token, httponly=True, secure=url.startswith("https:"), samesite="Lax")
         return response
 
@@ -169,90 +305,214 @@ def create_app(database="/data/cloud.sqlite"):
         return [w for w, in g.db.execute("""SELECT workspace FROM members WHERE role='owner'
             GROUP BY workspace HAVING count(*)=1 AND min(email)=?""", (email,))]
 
+    @app.get("/account")
+    def settings():
+        user = session()
+        if not user:
+            return redirect("/")
+        email, workspace = user
+        return render_template("account.html", email=email, owned=last_owned(email),
+                               **billing.account(email, workspace))
+
+    @app.get("/meetings", endpoint="meeting_list")
     @app.get("/")
     def home():
         user = session()
         if not user:
             return render_template("account.html")
-        email, workspace = user
-        meetings = g.db.execute("SELECT id,title FROM meetings WHERE workspace=? ORDER BY rowid DESC", (workspace,))
-        return render_template("account.html", email=email, meetings=meetings, owned=last_owned(email))
+        workspace = user[1]
+        page = min(10**9, max(1, request.args.get("page", 1, type=int)))
+        query = request.args.get("q", "").strip()[:200]
+        params = [workspace]
+        source, excerpt = "meetings m WHERE m.workspace=?", "NULL"
+        if query:
+            # Only quoted words, matched by their beginning, reach MATCH. Operators, quotes and column names are literal.
+            terms = re.findall(r"[^\W_]+", query)
+            params.append(" AND ".join(f'"{term}"*' for term in terms) or '""')
+            source = """search JOIN meetings m ON m.workspace=search.workspace AND m.id=search.mid
+                        WHERE m.workspace=? AND search MATCH ?"""
+            excerpt = "substr(snippet(search,3,'','','…',24),1,240)"
+        rows = g.db.execute(f"""SELECT m.id,m.title,date(m.started_at,'unixepoch'),m.seconds,{excerpt}
+            FROM {source} ORDER BY m.started_at DESC,m.rowid DESC LIMIT 51 OFFSET ?""",
+            (*params, (page - 1) * 50)).fetchall()
+        return render_template("meetings.html", results=rows[:50], q=query, page=page, more=len(rows) > 50)
 
     def meeting(workspace, mid):
-        return g.db.execute("SELECT title, files FROM meetings WHERE workspace=? AND id=?", (workspace, mid)).fetchone()
+        return g.db.execute("SELECT title,files,prefix,key_id FROM meetings WHERE workspace=? AND id=?",
+                            (workspace, mid)).fetchone()
 
     @app.get("/meetings/<mid>")
     def detail(mid):
-        title, files = meeting(require()[1], mid) or abort(404)
+        title, files, _, _ = meeting(require()[1], mid) or abort(404)
         return render_template("account.html", mid=mid, title=title, files=json.loads(files))
 
     @app.get("/files/<mid>/<path:name>")
     def file(mid, name):
-        _, workspace = require()
-        _, files = meeting(workspace, mid) or abort(404)
+        _, files, prefix, key_id = meeting(require()[1], mid) or abort(404)
         if name not in json.loads(files):
             abort(404)
-        obj = s3.get_object(Bucket=bucket, Key=f"{workspace}/{mid}/{name}")
-        body = obj["Body"]
-        response = Response(body.iter_chunks(65536), mimetype=mimetypes.guess_type(name)[0])
-        response.content_length = obj["ContentLength"]
-        response.call_on_close(body.close)
-        response.headers["Content-Security-Policy"] = ("sandbox; default-src 'none'; style-src 'unsafe-inline'; "
-                                                       "img-src data:; frame-ancestors 'self'; base-uri 'none'")
-        return response
+        return download(s3, bucket, prefix + name, key_id, keys)
 
-    def remove(prefix):
-        for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
-            for obj in page.get("Contents", []):
-                s3.delete_object(Bucket=bucket, Key=obj["Key"])
+    def discard(prefix):
+        g.db.execute("INSERT OR REPLACE INTO uploads(prefix,expires) VALUES(?,0)", (prefix,))
+
+    def cleanup():
+        # A committed prefix is never in this table. Expired reservations cannot commit.
+        due = g.db.execute("SELECT prefix FROM uploads WHERE expires<=?", (time.time(),)).fetchall()
+        for prefix, in due:
+            with g.db:
+                if not g.db.execute("UPDATE uploads SET workspace=NULL WHERE prefix=? AND expires<=?",
+                                    (prefix, time.time())).rowcount:
+                    continue
+            try:
+                for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
+                    for obj in page.get("Contents", []):
+                        s3.delete_object(Bucket=bucket, Key=obj["Key"])
+            except Exception:
+                app.logger.warning("Storage cleanup failed. Will retry.")
+                continue
+            with g.db:
+                g.db.execute("DELETE FROM uploads WHERE prefix=?", (prefix,))
+
+    next_cleanup = 0
+
+    @app.before_request
+    def maintenance():
+        nonlocal next_cleanup
+        if time.time() >= next_cleanup and request.endpoint != "health":
+            next_cleanup = time.time() + 60
+            cleanup()
+
+    def allowance(workspace, mid):
+        plan = entitlement(g.db, workspace)
+        if not plan["features"]["sync"]:
+            abort(app.make_response((dict(error="plan_inactive"), 402)))
+        old = g.db.execute("SELECT prefix,digest,size FROM meetings WHERE workspace=? AND id=?",
+                           (workspace, mid)).fetchone()
+        cap = plan["limits"]["storage_bytes"]
+        if cap is not None:
+            cap += (old[2] if old else 0) - plan["usage"]["storage_bytes"]
+        return old, cap
+
+    # ponytail: counted per process. The service runs as one process because of SQLite.
+    spool, spool_lock = [0], threading.Lock()
 
     @app.post("/api/meetings/<mid>")
     def upload(mid):
+        # The body and one encrypted copy of a file lie on disk together.
+        need = min(request.content_length or 0, UPLOAD_LIMIT) * (2 if keys else 1)
+        with spool_lock:
+            if spool[0] + need > SPOOL_LIMIT:
+                return dict(error="busy"), 503
+            spool[0] += need
+        try:
+            return receive(mid)
+        finally:
+            with spool_lock:
+                spool[0] -= need
+
+    def receive(mid):
         if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}', mid):
             abort(400)
         _, workspace = require("app")
-        cap, = g.db.execute("SELECT quota FROM workspaces WHERE id=?", (workspace,)).fetchone()
-        request.max_content_length = cap + 1024 * 1024
+        old, free = allowance(workspace, mid)
+        if request.content_length is None:
+            abort(411)
+        request.max_content_length = min(UPLOAD_LIMIT, max(TEXT_LIMIT, UPLOAD_LIMIT if free is None else free) + 1024 * 1024)
+        if request.content_length > request.max_content_length:
+            abort(413)
+        checksum = request.form.get("digest")
+        if checksum is not None:
+            if not re.fullmatch("[a-fA-F0-9]{64}", checksum):
+                abort(400)
+            checksum = checksum.lower()
+        if old and (checksum is None or old[1] == checksum):
+            return dict(id=mid)
         parts = list(request.files.items(multi=True))
         names = [name for name, _ in parts]
         if not names or len(set(names)) != len(names) or not all(FILE.fullmatch(n) for n in names):
             abort(400)
         title = request.form.get("title", mid)[:200]
-        size = sum(part.stream.seek(0, 2) for _, part in parts)
-        # Serialize quota checks, object writes and deletion across workers.
+        try:
+            started = request.form.get("started_at")
+            started = int(events.timestamp(started).timestamp()) if started else None
+            seconds = request.form.get("seconds")
+            seconds = float(seconds) if seconds else None
+            if seconds is not None and not 0 <= seconds < 2**63:
+                abort(400)
+            if seconds is not None:
+                seconds = int(seconds)
+        except (ValueError, OverflowError, OSError):
+            abort(400)
+        sizes = {name: part.stream.seek(0, 2) for name, part in parts}
+        size = sum(sizes.values())
+        audio = any(name.startswith("audio-") for name in names)
+        prefix = f"{workspace}/.uploads/{secrets.token_hex(16)}/"
         with g.db:
             g.db.execute("BEGIN IMMEDIATE")
             require("app")
-            if meeting(workspace, mid):
+            old, free = allowance(workspace, mid)
+            if old and (checksum is None or old[1] == checksum):
                 return dict(id=mid)
-            free, = g.db.execute("""SELECT quota - coalesce(sum(size),0) FROM workspaces
-                LEFT JOIN meetings ON workspace=workspaces.id WHERE workspaces.id=?""", (workspace,)).fetchone()
-            if size > free:
+            if (audio and free is not None and size > free) or (not audio and size > TEXT_LIMIT):
                 abort(413)
-            prefix = f"{workspace}/{mid}/"
-            try:
-                for name, part in parts:
+            g.db.execute("UPDATE uploads SET workspace=NULL WHERE workspace=? AND expires<=?",
+                         (workspace, time.time()))
+            if not g.db.execute("INSERT OR IGNORE INTO uploads VALUES(?,?,?,?)",
+                                (prefix, workspace, size, int(time.time()) + 3600)).rowcount:
+                abort(409)
+        try:
+            transcript = ""
+            for name, part in parts:
+                if name == "transcript.txt":
                     part.stream.seek(0)
-                    s3.upload_fileobj(part.stream, bucket, prefix + name)
-                g.db.execute("INSERT INTO meetings VALUES(?,?,?,?,?)", (workspace, mid, title, json.dumps(names), size))
-            except Exception:
-                remove(prefix)
+                    transcript = part.stream.read().decode("utf-8", errors="replace")
+                store(s3, bucket, prefix + name, part.stream, sizes[name], keys)
+            with g.db:
+                g.db.execute("BEGIN IMMEDIATE")
+                require("app")
+                if not g.db.execute("DELETE FROM uploads WHERE prefix=? AND workspace=? AND expires>?",
+                                    (prefix, workspace, time.time())).rowcount:
+                    abort(409)
+                if old:
+                    if not g.db.execute("DELETE FROM meetings WHERE workspace=? AND id=? AND prefix=?",
+                                        (workspace, mid, old[0])).rowcount:
+                        abort(409)
+                    discard(old[0])
+                g.db.execute("""INSERT INTO meetings(workspace,id,title,files,size,digest,prefix,key_id,started_at,seconds)
+                    VALUES(?,?,?,?,?,?,?,?,?,?)""", (workspace, mid, title, json.dumps(names), size, checksum,
+                                                     prefix, next(iter(keys), None), started, seconds))
+                g.db.execute("INSERT INTO search VALUES(?,?,?,?)", (workspace, mid, title, transcript))
+        except Exception as error:
+            with g.db:
+                discard(prefix)
+            cleanup()
+            if isinstance(error, HTTPException):
                 raise
+            app.logger.error("Meeting upload failed (%s)", type(error).__name__)
+            return dict(error="upload_failed"), 503
+        if old:
+            cleanup()
+            return dict(id=mid, replaced=True)
         return dict(id=mid), 201
 
-    @app.errorhandler(413)
-    def full(error):
-        return dict(error="Workspace storage limit exceeded"), 413
+    @app.errorhandler(HTTPException)
+    def api_error(error):
+        if not request.path.startswith("/api/"):
+            return error if error.response else (render_template("error.html", error=error), error.code)
+        codes = {400: "invalid_request", 401: "unauthorized", 403: "forbidden",
+                 409: "upload_busy", 411: "length_required", 413: "storage_full", 429: "rate_limited"}
+        return dict(error=codes.get(error.code, "request_failed")), error.code
 
     @app.post("/meetings/<mid>/delete")
     def delete(mid):
         with g.db:
             g.db.execute("BEGIN IMMEDIATE")
             _, workspace = require()
-            if not meeting(workspace, mid):
-                abort(404)
-            remove(f"{workspace}/{mid}/")
+            row = meeting(workspace, mid) or abort(404)
+            discard(row[2])
             g.db.execute("DELETE FROM meetings WHERE workspace=? AND id=?", (workspace, mid))
+        cleanup()
         return redirect("/")
 
     @app.post("/delete-account")
@@ -263,11 +523,15 @@ def create_app(database="/data/cloud.sqlite"):
             owned = last_owned(email)
             if set(owned) != set(request.form.getlist("owned")):
                 abort(409)
+            billing.cancel_owned(owned)
             for workspace in owned:
-                remove(workspace + "/")
+                discard(workspace + "/")
                 g.db.execute("DELETE FROM workspaces WHERE id=?", (workspace,))
             g.db.execute("DELETE FROM links WHERE email=?", (email,))
+            g.db.execute("DELETE FROM events WHERE account=?", (digest(email),))
+            g.db.execute("DELETE FROM devices WHERE email=?", (email,))
             g.db.execute("DELETE FROM users WHERE email=?", (email,))
+        cleanup()
         return logout()
 
     @app.post("/logout")
@@ -279,3 +543,29 @@ def create_app(database="/data/cloud.sqlite"):
         return response
 
     return app
+
+
+def main(database=DATABASE):
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("stats")
+    commands.add_parser("backup").add_argument("file", type=Path)
+    args = parser.parse_args()
+    with closing(sqlite3.connect(Path(database).resolve().as_uri() + "?mode=rw", uri=True)) as db:
+        with db:
+            events.purge(db)
+        if args.command == "stats":
+            events.stats(db)
+            return
+        if args.file.resolve() == Path(database).resolve():
+            parser.error("Choose a separate backup file")
+        with tempfile.TemporaryDirectory(dir=args.file.parent) as temp:
+            path = Path(temp) / "backup.sqlite"
+            with closing(sqlite3.connect(path)) as target:
+                db.backup(target, pages=256)
+            path.chmod(0o600)
+            path.replace(args.file)
+
+
+if __name__ == "__main__":
+    main()

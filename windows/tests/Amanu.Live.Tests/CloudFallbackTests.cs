@@ -30,6 +30,26 @@ public sealed class CloudFallbackTests
     }
 
     [Fact]
+    public async Task Subscriber_failures_fall_back_or_defer_without_spending_an_attempt()
+    {
+        await WithCoordinatorAsync(new Engine("whisper", hang: false), async (processor, audio) =>
+        {
+            var settings = AppSettings.CreateConservative(audio.Directory);
+            var plan = new EnginePlan(CloudSpeech.Id, "whisper", null);
+            var transcript = await processor.RunPlanAsync(plan, audio,
+                _ => throw new ProcessingFailure(FailureKind.Environmental, CloudSpeech.Exhausted),
+                settings, TimeSpan.FromMinutes(1), CancellationToken.None);
+            Assert.Equal("whisper", transcript.Engine);
+            foreach (var error in new Exception[] { new TimeoutException(), new ProcessingFailure(FailureKind.Recording, "error") })
+            {
+                var deferred = await Assert.ThrowsAsync<ProcessingFailure>(() => processor.RunPlanAsync(
+                    plan with { Local = null }, audio, _ => throw error, settings, TimeSpan.FromMinutes(1), CancellationToken.None));
+                Assert.Equal(FailureKind.Environmental, deferred.Kind);
+            }
+        });
+    }
+
+    [Fact]
     public async Task Engine_past_the_watchdog_limit_is_a_failure_not_a_hang()
     {
         await WithCoordinatorAsync(new Engine("parakeet", hang: true), async (processor, audio) =>

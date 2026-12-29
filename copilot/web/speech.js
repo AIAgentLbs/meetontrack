@@ -139,7 +139,11 @@
     // An engine that only lacks its key stays selectable, so the key can be entered.
     const selectable = item => item.available || (item.needs_key && item.has_key === false);
     box.append(picker(word("Engine", "Движок"), [["", word("Choose…", "Выберите…")], ...options.engines.map(item => [item.id, item.available ? item.label : `${item.label} (${item.reason})`, !selectable(item)])],
-      selectable(engineOf(draft.engine) || {}) ? draft.engine : "", value => choose({engine: value, model: "", language: ""})));
+      selectable(engineOf(draft.engine) || {}) ? draft.engine : "", value => {
+        const picked = engineOf(value);
+        const model = picked?.managed ? picked.models[0] : null;
+        return choose({engine: value, model: model?.id || "", language: implied(model)});
+      }));
     const engine = engineOf(draft.engine);
     const pricing = pricingLink(engine); if (pricing) box.append(pricing);
     if (!engine || !selectable(engine)) return box;
@@ -165,7 +169,7 @@
         () => choose({language: draft.language || implied(facts)})));
     } else {
       const usable = (engine.models || []).find(item => item.id === draft.model && item.available);
-      box.append(picker(word("Model", "Модель"), [["", word("Choose…", "Выберите…")], ...(engine.models || []).map(item => [item.id, item.available ? `${modelName(item.name_parts, false) || item.label} · ${describe(item)}` : `${modelName(item.name_parts) || item.label} (${item.reason})`, !item.available])],
+      if (!engine.managed) box.append(picker(word("Model", "Модель"), [["", word("Choose…", "Выберите…")], ...(engine.models || []).map(item => [item.id, item.available ? `${modelName(item.name_parts, false) || item.label} · ${describe(item)}` : `${modelName(item.name_parts) || item.label} (${item.reason})`, !item.available])],
         usable ? draft.model : "", value => choose({model: value, language: implied(factsOf(engine, value))})));
       facts = usable || null;
     }
@@ -189,7 +193,7 @@
     const choice = state.choice;
     // The recorder's names for the engine and the model, never their ids.
     const engine = choice && engineOf(choice.engine);
-    const named = choice ? [engine?.label, modelName(state.name_parts), choice.language].filter(Boolean).join(", ") : "";
+    const named = choice ? [engine?.label, engine?.managed ? "" : modelName(state.name_parts), choice.language].filter(Boolean).join(", ") : "";
     if (state.state === "ready") return word("Ready: ", "Готово: ") + named;
     if (state.state === "unavailable") return word("Saved choice is unavailable: ", "Сохраненный выбор недоступен: ") + state.reason;
     if (state.state === "needs_choice") return choice ? word("Choice is not complete: ", "Выбор не закончен: ") + state.reason
@@ -274,7 +278,7 @@
   $("speech-refresh").addEventListener("click", () => load(true));
   new MutationObserver(render).observe(document.documentElement, {attributes: true, attributeFilter: ["lang"]});
   // Discovery runs only when Getting started is open.
-  new MutationObserver(() => {if (!$("getting-started").hidden && !options) void load();}).observe($("getting-started"), {attributes: true, attributeFilter: ["hidden"]});
+  new MutationObserver(() => {if (!$("getting-started").hidden && !loading) void load();}).observe($("getting-started"), {attributes: true, attributeFilter: ["hidden"]});
   render();
   if (!$("getting-started").hidden) void load();
 })();
