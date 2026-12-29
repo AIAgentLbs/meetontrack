@@ -4,6 +4,13 @@
 <p role="alert">Billing is unavailable. Please try again.</p>
 {% elif mid %}
 <h1>{{ title }}</h1>
+{% if uploader %}
+<form method="post" action="/meetings/{{ mid }}/private">
+<input type="hidden" name="workspace" value="{{ current_workspace }}">
+<label><span><input type="checkbox" role="switch" name="private" value="1"{% if private %} checked{% endif %}> Private</span></label>
+<button>Save</button>
+</form>
+{% endif %}
 {% for name in files %}
 {% set src = url_for('file', mid=mid, name=name) %}
 {% if name == 'index.html' %}<h2>Report</h2><iframe title="Report" sandbox src="{{ src }}"></iframe>
@@ -12,22 +19,27 @@
 {% else %}<img loading="lazy" src="{{ src }}" alt="Meeting screenshot {{ loop.index }}">
 {% endif %}
 {% endfor %}
+{% if deletable %}
 <form method="post" action="/meetings/{{ mid }}/delete">
+<input type="hidden" name="workspace" value="{{ current_workspace }}">
 <button class="plain">Delete meeting for everyone in this workspace</button>
 </form>
+{% endif %}
 {% elif email %}
 <h1>Account</h1>
 <p>{{ email }}</p>
 {% if plan %}{% include 'billing.html' %}{% endif %}
 <div class="row">
-<form method="post" action="/app-token"><button class="plain">Get app sign-in token</button></form>
+<form method="post" action="/app-token">
+<input type="hidden" name="workspace" value="{{ current_workspace }}">
+<button class="plain">Get app sign-in token</button></form>
 <form method="post" action="/logout"><button class="plain">Sign out</button></form>
 </div>
 <details><summary>Delete account</summary>
 <form method="post" action="/delete-account">
 {% for workspace in owned %}<input type="hidden" name="owned" value="{{ workspace }}">{% endfor %}
-<p>{% if owned %}This permanently deletes all meetings for everyone in each workspace where you are the last owner.
-{% else %}Your workspace meetings stay available to other members.{% endif %} Local recordings stay on your device.</p>
+<p>{% if owned %}This permanently deletes all meetings for everyone in each workspace where you are the last owner.{% endif %}
+In workspaces that remain, your private meetings are deleted and shared meetings stay. Local recordings stay on your device.</p>
 {% if plan and owned %}<p>Subscriptions for those workspaces end immediately. We keep a hash of your email to prevent repeat trials.</p>{% endif %}
 <button class="plain">Delete my account permanently</button>
 </form></details>

@@ -23,6 +23,7 @@ li time,li small { display: inline-block; margin-right: .75rem }
 li > a { display: block }
 :focus-visible { outline: 3px solid #1268a0; outline-offset: 3px }
 form,.row { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; margin: 1rem 0 }
+form:not(:has([type=email],[name=q],select)) { align-items: center }
 .row form,form p { margin: 0 }
 ul { padding: 0; list-style: none }
 li { padding: .65rem 0; border-bottom: 1px solid #e4ede7 }
@@ -35,7 +36,20 @@ iframe,img,audio { width: 100%; border: 0 }
 iframe { height: 65vh }
 </style>
 <nav><a href="/">MeetOnTrack Cloud</a>
-{% if request.cookies.get('cloud') %}<a href="/">Meetings</a><a href="/account">Account</a><a href="/computers">Connected computers</a>{% endif %}</nav>
+{% if current_workspace %}
+<a href="/">Meetings</a><a href="/account">Account</a>
+{% if show_members %}<a href="/members">Members</a>{% endif %}
+<a href="/computers">Connected computers</a>
+{% endif %}</nav>
+{% if workspaces|length > 1 %}
+<form method="post" action="/switch-workspace">
+{% if code %}<input type="hidden" name="code" value="{{ code }}">{% endif %}
+<p>Workspace <bdi>{{ workspaces[current_workspace] }}</bdi></p>
+{% for id,owner_email in workspaces.items() if id != current_workspace %}
+<button class="plain" name="workspace" value="{{ id }}">Switch to <bdi>{{ owner_email }}</bdi></button>
+{% endfor %}
+</form>
+{% endif %}
 <main>
 {% block main %}{% endblock %}
 </main>

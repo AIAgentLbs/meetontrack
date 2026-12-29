@@ -13,7 +13,17 @@ export MINIO_KMS_SECRET_KEY="local:$(openssl rand -base64 32)"
 docker compose up --build
 ```
 
-Open [the account](http://127.0.0.1:18727), enter an email and follow the link printed by the web container. Development logs contain active links for 15 minutes. Keep the instance and logs private. Compose binds only to loopback and stores SQLite metadata and MinIO objects in separate named volumes. For persistent use, provision the three values once through a secret manager and reuse them across restarts. Losing the MinIO key loses access to the objects.
+Open [the account](http://127.0.0.1:18727), enter an email and follow the link printed by the web container. Development logs contain sign-in links valid for 15 minutes and Team invitations valid for 7 days. Keep the instance and logs private. Compose binds only to loopback and stores SQLite metadata and MinIO objects in separate named volumes. For persistent use, provision the three values once through a secret manager and reuse them across restarts. Losing the MinIO key loses access to the objects.
+
+## Team members
+
+On an active Team plan, open **Members** to invite someone by email. Each member, including the owner, and each pending invitation takes one seat. The recipient opens the link and confirms the invited address. The link works once and expires in 7 days. **Withdraw** frees the seat immediately. If a downgrade leaves too few seats, everyone keeps access. Withdraw excess invitations, remove members or use **Manage billing** to add seats before anyone else joins.
+
+Joining keeps your existing workspaces. When you belong to several, use **Switch to** in the account or on the computer confirmation page. The owner's email identifies each workspace. Switching changes only the current web session. New app tokens stay with the workspace shown when you connect.
+
+Meetings start shared. Only the uploader can select **Private** and **Save** on a meeting. Only they can then see it, search it or open its files. Replacing the files preserves privacy. Older meetings without an uploader are shared. Private files still count toward workspace storage.
+
+Leaving or being removed ends your web sessions and app tokens for that workspace and deletes your private meetings there. Shared meetings stay. The last owner cannot leave or be removed. Deleting your account also deletes your private meetings in any workspace that remains.
 
 ## Sign in from the desktop app
 
@@ -43,13 +53,13 @@ unset token
 
 An inactive sync plan returns 402 `plan_inactive`. On 413 `storage_full`, retry once without audio. Files in an upload without audio may total up to 100,000,000 bytes even when the workspace is full. A concurrent upload to the same workspace returns 409 `upload_busy`. Retry after the first finishes.
 
-Open [Meetings](http://127.0.0.1:18727/meetings) on your server to search titles and transcripts by word. Dates use UTC. Results show the newest meetings first, 50 per page. Existing titles are indexed on upgrade. Existing transcripts enter the index when the meeting is replaced. Deleting a meeting removes its objects for every member. Deleting an account revokes its sessions and removes its memberships. It also deletes every workspace where the user was the last owner, including its meetings and integrations. Other owners' workspaces and local files remain intact.
+Open [Meetings](http://127.0.0.1:18727/meetings) on your server to search titles and transcripts by word. Dates use UTC. Results show the newest meetings first, 50 per page. Existing titles are indexed on upgrade. Existing transcripts enter the index when the meeting is replaced. Deleting a meeting removes its objects for every member. Only the person who uploaded it or an owner can delete it. Deleting an account revokes its sessions and removes its memberships. It also deletes every workspace where the user was the last owner, including its meetings and integrations. Other owners' workspaces and local files remain intact.
 
 ## Persistent deployment
 
 Use a single host with SQLite FTS5, persistent encrypted storage at `/data` and HTTPS. The database, including the transcript search index, and temporary files need disk encryption. One upload may take 2 GB. Uploads in progress may use 10 GB of temporary files together, more are answered 503 `busy`. The files disappear with the process. Set `CLOUD_URL` to the external origin, disable `DEV_LOGIN`, and supply `SMTP_HOST`, `SMTP_PORT` (implicit TLS, default 465), `SMTP_FROM`, `SMTP_USER` and `SMTP_PASSWORD`. Exclude query strings and authorization headers from logs. Allow long uploads and forward the content length.
 
-Set `TRUSTED_PROXIES` to the exact number of trusted forwarding proxies. The default 0 ignores forwarded addresses. Restrict direct access to the service when trusting proxies. Each proxy must append the actual peer to `X-Forwarded-For`. The service allows one email per recipient per minute, 10 mail attempts per client address per hour and 100 attempts per hour overall. Failed delivery releases the recipient immediately. Each client address gets 30 device codes, 30 connect requests and 30 invalid token polls per hour.
+Set `TRUSTED_PROXIES` to the exact number of trusted forwarding proxies. The default 0 ignores forwarded addresses. Restrict direct access to the service when trusting proxies. Each proxy must append the actual peer to `X-Forwarded-For`. The service allows one email per recipient per minute, 10 sign-in mail attempts per client address per hour, 100 sign-in attempts per hour overall and 50 invitations per client address per hour. Failed delivery releases the recipient immediately. Each client address gets 30 device codes, 30 connect requests and 30 invalid token polls per hour.
 
 Set `S3_ENDPOINT`, `S3_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and optionally `AWS_DEFAULT_REGION`. Use a private, dedicated, **unversioned** bucket without object locks. Set incomplete multipart uploads to expire. Grant listing, reading, writing, multipart upload and deletion. Leave `INIT_BUCKET` unset for an existing bucket. Local Compose sets it to create the bucket and enable AES256 encryption with MinIO's KMS key.
 
@@ -96,6 +106,7 @@ From the repository root in a Python 3.12 virtual environment, run the following
 ```sh
 python -m pip install -r cloud/requirements.txt 'moto[s3]==5.2.7'
 python cloud/test_service.py
+python cloud/test_team.py
 python cloud/test_billing.py
 (cd copilot/web && python -m unittest test_cloud_sync)
 ```

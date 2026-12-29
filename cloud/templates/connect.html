@@ -15,10 +15,12 @@
 {% elif user %}
 <h1>Connect the app</h1>
 <p>{{ user[0] }}</p>
+{% if workspaces|length == 1 %}<p>Workspace {{ workspaces[current_workspace] }}</p>{% endif %}
 <p><strong>Only connect a computer you have in front of you.</strong></p>
 <p>Check that <bdi>{{ computer }}</bdi> shows <code>{{ code }}</code>.</p>
 <form method="post">
 <input type="hidden" name="code" value="{{ code }}">
+<input type="hidden" name="workspace" value="{{ user[1] }}">
 <button name="decision" value="connect">Connect</button>
 <button class="plain" name="decision" value="deny">Decline</button>
 </form>

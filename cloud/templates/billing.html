@@ -14,10 +14,11 @@ Transcription used {{ '%g'|format((usage.transcription_seconds / 3600)|round(2))
 {% if owner %}
 {% if invoices is none %}<p role="alert">Billing is unavailable. Please try again.</p>{% endif %}
 {% if subscribed %}
-<form method="post" action="/billing/portal"><button>Manage billing</button></form>
+{% include 'portal.html' %}
 {% elif offers %}
 {% for name in ['personal', 'team'] if name in offers %}
 <form method="post" action="/billing/checkout">
+<input type="hidden" name="workspace" value="{{ current_workspace }}">
 <input type="hidden" name="plan" value="{{ name }}">
 <label>{{ name|title }}
 <select name="interval">

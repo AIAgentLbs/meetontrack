@@ -23,6 +23,7 @@ import billing
 import device
 import events
 import speech
+import team
 from device import digest
 from plans import entitlement
 
@@ -64,11 +65,12 @@ FILE = re.compile(r'index\.html|transcript\.txt|assets/frame-\d+\.jpg|audio-\d+\
 
 
 def initialize(db):
-    db.executescript(SCHEMA + device.SCHEMA + events.SCHEMA)
+    db.executescript(SCHEMA + device.SCHEMA + events.SCHEMA + team.SCHEMA)
     db.execute("BEGIN IMMEDIATE")
     for table, columns in (
         ("sessions", ("computer TEXT", "last_used INTEGER")),
-        ("meetings", ("digest TEXT", "prefix TEXT", "key_id TEXT", "started_at INTEGER", "seconds INTEGER")),
+        ("meetings", ("digest TEXT", "prefix TEXT", "key_id TEXT", "started_at INTEGER", "seconds INTEGER",
+                      "uploader TEXT", "private INTEGER NOT NULL DEFAULT 0")),
     ):
         existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
         for column in columns:
@@ -233,10 +235,17 @@ def create_app(database=DATABASE):
                 g.db.execute("""UPDATE sessions SET last_used=?,expires=?
                                 WHERE hash=? AND last_used<=? AND expires>?""",
                              (now, now + 90 * 86400, key, now - 86400, now))
-        return row[:2] if row else None
+        user = row[:2] if row else None
+        if kind == "web":
+            g.web_user = user
+        return user
 
     def require(kind="web"):
-        return session(kind) or abort(401)
+        user = session(kind) or abort(401)
+        # A form opened before switching workspaces must not act on the new workspace.
+        if kind == "web" and request.method == "POST" and request.form.get("workspace", user[1]) != user[1]:
+            abort(403)
+        return user
 
     billing.register(app, url, require)
     speech.register(app, database, require)
@@ -264,6 +273,12 @@ def create_app(database=DATABASE):
             return dict(ok=False), 503
         return dict(ok=True)
 
+    def sign_in(email, workspace, code=""):
+        token = issue(email, workspace, "web")
+        response = redirect("/connect?code=" + code if code else "/")
+        response.set_cookie("cloud", token, httponly=True, secure=url.startswith("https:"), samesite="Lax")
+        return response
+
     @app.route("/verify", methods=["GET", "POST"])
     def verify():
         if request.method == "GET":
@@ -284,15 +299,12 @@ def create_app(database=DATABASE):
                 g.db.execute("INSERT INTO workspaces VALUES(?,?)", (workspace, quota))
                 g.db.execute("INSERT INTO members VALUES(?,?,'owner')", (email, workspace))
                 billing.start_trial(g.db, email, workspace)
-            token = issue(email, workspace, "web")
-        code = request.form["token"].partition(".")[2]
-        response = redirect("/connect?code=" + code if code else "/")
-        response.set_cookie("cloud", token, httponly=True, secure=url.startswith("https:"), samesite="Lax")
-        return response
+            return sign_in(email, workspace, request.form["token"].partition(".")[2])
 
     @app.post("/app-token")
     def app_token():
         with g.db:
+            g.db.execute("BEGIN IMMEDIATE")
             token = issue(*require(), "app")
         return render_template("account.html", token=token)
 
@@ -320,7 +332,7 @@ def create_app(database=DATABASE):
         user = session()
         if not user:
             return render_template("account.html")
-        workspace = user[1]
+        email, workspace = user
         page = min(10**9, max(1, request.args.get("page", 1, type=int)))
         query = request.args.get("q", "").strip()[:200]
         params = [workspace]
@@ -333,22 +345,41 @@ def create_app(database=DATABASE):
                         WHERE m.workspace=? AND search MATCH ?"""
             excerpt = "substr(snippet(search,3,'','','…',24),1,240)"
         rows = g.db.execute(f"""SELECT m.id,m.title,date(m.started_at,'unixepoch'),m.seconds,{excerpt}
-            FROM {source} ORDER BY m.started_at DESC,m.rowid DESC LIMIT 51 OFFSET ?""",
-            (*params, (page - 1) * 50)).fetchall()
+            FROM {source} AND (m.private=0 OR m.uploader=?)
+            ORDER BY m.started_at DESC,m.rowid DESC LIMIT 51 OFFSET ?""",
+            (*params, email, (page - 1) * 50)).fetchall()
         return render_template("meetings.html", results=rows[:50], q=query, page=page, more=len(rows) > 50)
 
-    def meeting(workspace, mid):
-        return g.db.execute("SELECT title,files,prefix,key_id FROM meetings WHERE workspace=? AND id=?",
-                            (workspace, mid)).fetchone()
+    def meeting(user, mid):
+        email, workspace = user
+        return g.db.execute("""SELECT title,files,prefix,key_id,uploader=?,private FROM meetings
+            WHERE workspace=? AND id=? AND (private=0 OR uploader=?)""",
+            (email, workspace, mid, email)).fetchone() or abort(404)
 
     @app.get("/meetings/<mid>")
     def detail(mid):
-        title, files, _, _ = meeting(require()[1], mid) or abort(404)
-        return render_template("account.html", mid=mid, title=title, files=json.loads(files))
+        user = require()
+        title, files, _, _, uploader, private = meeting(user, mid)
+        return render_template("account.html", mid=mid, title=title, files=json.loads(files),
+                               uploader=uploader, private=private,
+                               deletable=uploader or billing.is_owner(*user))
+
+    @app.post("/meetings/<mid>/private")
+    def privacy(mid):
+        with g.db:
+            g.db.execute("BEGIN IMMEDIATE")
+            email, workspace = require()
+            value = request.form.get("private", "0")
+            if value not in ("0", "1"):
+                abort(400)
+            if not g.db.execute("UPDATE meetings SET private=? WHERE workspace=? AND id=? AND uploader=?",
+                                (value, workspace, mid, email)).rowcount:
+                abort(404)
+        return redirect("/meetings/" + mid)
 
     @app.get("/files/<mid>/<path:name>")
     def file(mid, name):
-        _, files, prefix, key_id = meeting(require()[1], mid) or abort(404)
+        _, files, prefix, key_id, _, _ = meeting(require(), mid)
         if name not in json.loads(files):
             abort(404)
         return download(s3, bucket, prefix + name, key_id, keys)
@@ -374,6 +405,7 @@ def create_app(database=DATABASE):
             with g.db:
                 g.db.execute("DELETE FROM uploads WHERE prefix=?", (prefix,))
 
+    team.register(app, url, dev, session, require, sign_in, cleanup)
     next_cleanup = 0
 
     @app.before_request
@@ -383,12 +415,14 @@ def create_app(database=DATABASE):
             next_cleanup = time.time() + 60
             cleanup()
 
-    def allowance(workspace, mid):
+    def allowance(workspace, mid, email):
         plan = entitlement(g.db, workspace)
         if not plan["features"]["sync"]:
             abort(app.make_response((dict(error="plan_inactive"), 402)))
-        old = g.db.execute("SELECT prefix,digest,size FROM meetings WHERE workspace=? AND id=?",
+        old = g.db.execute("SELECT prefix,digest,size,uploader,private FROM meetings WHERE workspace=? AND id=?",
                            (workspace, mid)).fetchone()
+        if old and old[4] and old[3] != email:
+            abort(404)
         cap = plan["limits"]["storage_bytes"]
         if cap is not None:
             cap += (old[2] if old else 0) - plan["usage"]["storage_bytes"]
@@ -414,8 +448,8 @@ def create_app(database=DATABASE):
     def receive(mid):
         if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}', mid):
             abort(400)
-        _, workspace = require("app")
-        old, free = allowance(workspace, mid)
+        email, workspace = require("app")
+        old, free = allowance(workspace, mid, email)
         if request.content_length is None:
             abort(411)
         request.max_content_length = min(UPLOAD_LIMIT, max(TEXT_LIMIT, UPLOAD_LIMIT if free is None else free) + 1024 * 1024)
@@ -451,7 +485,7 @@ def create_app(database=DATABASE):
         with g.db:
             g.db.execute("BEGIN IMMEDIATE")
             require("app")
-            old, free = allowance(workspace, mid)
+            old, free = allowance(workspace, mid, email)
             if old and (checksum is None or old[1] == checksum):
                 return dict(id=mid)
             if (audio and free is not None and size > free) or (not audio and size > TEXT_LIMIT):
@@ -474,14 +508,20 @@ def create_app(database=DATABASE):
                 if not g.db.execute("DELETE FROM uploads WHERE prefix=? AND workspace=? AND expires>?",
                                     (prefix, workspace, time.time())).rowcount:
                     abort(409)
+                uploader, private = email, False
                 if old:
-                    if not g.db.execute("DELETE FROM meetings WHERE workspace=? AND id=? AND prefix=?",
-                                        (workspace, mid, old[0])).rowcount:
+                    # The uploader may have changed privacy while the files were in transit.
+                    previous = g.db.execute("""DELETE FROM meetings WHERE workspace=? AND id=? AND prefix=?
+                        AND (private=0 OR uploader=?) RETURNING uploader,private""",
+                        (workspace, mid, old[0], email)).fetchone()
+                    if not previous:
                         abort(409)
+                    uploader, private = previous[0] or email, previous[1]
                     discard(old[0])
-                g.db.execute("""INSERT INTO meetings(workspace,id,title,files,size,digest,prefix,key_id,started_at,seconds)
-                    VALUES(?,?,?,?,?,?,?,?,?,?)""", (workspace, mid, title, json.dumps(names), size, checksum,
-                                                     prefix, next(iter(keys), None), started, seconds))
+                g.db.execute("""INSERT INTO meetings(workspace,id,title,files,size,digest,prefix,key_id,
+                    started_at,seconds,uploader,private) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (workspace, mid, title, json.dumps(names), size, checksum, prefix, next(iter(keys), None),
+                     started, seconds, uploader, private))
                 g.db.execute("INSERT INTO search VALUES(?,?,?,?)", (workspace, mid, title, transcript))
         except Exception as error:
             with g.db:
@@ -510,10 +550,12 @@ def create_app(database=DATABASE):
     def delete(mid):
         with g.db:
             g.db.execute("BEGIN IMMEDIATE")
-            _, workspace = require()
-            row = meeting(workspace, mid) or abort(404)
-            discard(row[2])
-            g.db.execute("DELETE FROM meetings WHERE workspace=? AND id=?", (workspace, mid))
+            user = require()
+            _, _, prefix, _, uploader, _ = meeting(user, mid)
+            if not (uploader or billing.is_owner(*user)):
+                abort(403)
+            discard(prefix)
+            g.db.execute("DELETE FROM meetings WHERE workspace=? AND id=?", (user[1], mid))
         cleanup()
         return redirect("/")
 
@@ -530,6 +572,7 @@ def create_app(database=DATABASE):
                 discard(workspace + "/")
                 g.db.execute("DELETE FROM workspaces WHERE id=?", (workspace,))
             g.db.execute("DELETE FROM links WHERE email=?", (email,))
+            g.db.execute("DELETE FROM invitations WHERE email=?", (email,))
             g.db.execute("DELETE FROM events WHERE account=?", (digest(email),))
             g.db.execute("DELETE FROM devices WHERE email=?", (email,))
             g.db.execute("DELETE FROM users WHERE email=?", (email,))

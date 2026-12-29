@@ -21,6 +21,7 @@ CREATE INDEX IF NOT EXISTS attempts_by_action ON attempts(action,at);
 """
 MAIL_LIMIT = 100
 MAIL_PER_IP = 10
+INVITE_PER_IP = 50  # paid seats bound invitations as well
 DEVICE_PER_IP = 30
 GUESSES = 30
 
@@ -44,15 +45,50 @@ def limit(action, maximum, recipient=None):
                         (action, address, now, recipient)).lastrowid
 
 
-def send_link(email, link):
+def email_address():
+    email = request.form["email"].strip().lower()
+    if len(email) > 254 or not re.fullmatch(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]+", email):
+        abort(400)
+    return email
+
+
+def send_link(email, link, *, invitation=False):
     env = os.environ
     msg = EmailMessage()
-    msg["To"], msg["From"], msg["Subject"] = email, env["SMTP_FROM"], "Sign in to MeetOnTrack Cloud"
-    msg.set_content(f"Sign in within 15 minutes using this link. If you did not request it, ignore this email.\n{link}")
+    msg["To"], msg["From"] = email, env["SMTP_FROM"]
+    if invitation:
+        msg["Subject"] = "Join a workspace on MeetOnTrack Cloud"
+        msg.set_content(f"Use this link within 7 days to join the workspace. If you did not expect it, ignore this email.\n{link}")
+    else:
+        msg["Subject"] = "Sign in to MeetOnTrack Cloud"
+        msg.set_content(f"Sign in within 15 minutes using this link. If you did not request it, ignore this email.\n{link}")
     with smtplib.SMTP_SSL(env["SMTP_HOST"], int(env.get("SMTP_PORT", 465)),
                           context=ssl.create_default_context(), timeout=20) as mail:
         mail.login(env["SMTP_USER"], env["SMTP_PASSWORD"])
         mail.send_message(msg)
+
+
+def deliver(url, dev, email, token, attempt, *, code="", invitation=False):
+    path = "invite" if invitation else "verify"
+    link = f"{url}/{path}?token={token}"
+    if dev:
+        print(link, flush=True)
+        return
+    try:
+        if invitation:
+            send_link(email, link, invitation=True)
+        else:
+            send_link(email, link)
+    except (OSError, KeyError, ValueError):
+        with g.db:
+            if invitation:
+                g.db.execute("DELETE FROM invitations WHERE hash=?", (digest(token),))
+            else:
+                g.db.execute("DELETE FROM links WHERE hash=?", (digest(token),))
+            g.db.execute("UPDATE attempts SET recipient=NULL WHERE rowid=?", (attempt,))
+            if code:
+                g.db.execute("UPDATE devices SET email=NULL WHERE code=? AND workspace IS NULL", (digest(code),))
+        return Response("We could not send the email. Please try again.", 503, mimetype="text/plain")
 
 
 def register(app, url, dev, session, require, issue):
@@ -64,9 +100,7 @@ def register(app, url, dev, session, require, issue):
 
     @app.post("/login")
     def login():
-        email = request.form["email"].strip().lower()
-        if len(email) > 254 or not re.fullmatch(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]+", email):
-            abort(400)
+        email = email_address()
         code = request.form.get("code", "")
         token = secrets.token_urlsafe(32)
         now = int(time.time())
@@ -84,21 +118,7 @@ def register(app, url, dev, session, require, issue):
                     (email, digest(code), now, email)).rowcount:
                 abort(410)
             g.db.execute("INSERT INTO links VALUES(?,?,?)", (digest(token), email, now + 900))
-        link = f"{url}/verify?token={token}"
-        if dev:
-            print(link, flush=True)
-        else:
-            try:
-                send_link(email, link)
-            except (OSError, KeyError, ValueError):
-                with g.db:
-                    g.db.execute("DELETE FROM links WHERE hash=?", (digest(token),))
-                    g.db.execute("UPDATE attempts SET recipient=NULL WHERE rowid=?", (attempt,))
-                    if code:
-                        g.db.execute("UPDATE devices SET email=NULL WHERE code=? AND workspace IS NULL",
-                                     (digest(code),))
-                return Response("We could not send the email. Please try again.", 503, mimetype="text/plain")
-        return render_template("account.html", sent=True)
+        return deliver(url, dev, email, token, attempt, code=code) or render_template("account.html", sent=True)
 
     @app.post("/api/device")
     def start_device():
