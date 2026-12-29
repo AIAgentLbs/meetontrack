@@ -588,8 +588,59 @@ class AfterAPITests(unittest.TestCase):
         self.assertEqual(retry.snapshot()["state"], "complete")
         self.assertIsNone(self.stored()["resent_at"])
         with patch.object(self.archive, "deliver", return_value={"mail_status": "sent", "telegram_status": "failed"}):
-            retry._run("m1", "s" * 16, {"email", "telegram"}, True, True)
+            retry._run("m1", "s" * 16, {"email", "telegram"}, True, after=True, retry=True)
         self.assertEqual(self.stored()["resent_at"], self.now)
+
+    def test_repeat_mail_requires_retry_after_interruption(self):
+        self.archive.after.edit("m1", "summary", "Updated plan.")
+        self.ready_report(mail_status="sent", gmail_message_id="first", telegram_status="not_configured",
+                          twenty_status="sent", twenty_note_id="note-1", twenty_note_workspace="w",
+                          delivery_started_at=local(self.now - 60), delivery_retry_at=local(self.now + 60))
+        with patch.object(self.archive, "deliver", side_effect=RuntimeError("interrupted")):
+            DeliveryRetry(self.archive)._run("m1", "a" * 16, {"email"}, True, after=True)
+        root = self.reports.parent
+        self.archive = MeetingArchive(root / "recordings", root / "archive", self.reports, self.config)
+        retry = DeliveryRetry(self.archive)
+        self.assertEqual(self.state(), "failed")
+        self.assertEqual(self.payload()["send"]["channels"][0]["status"], "unknown")
+        with patch.object(self.archive, "deliver", return_value={"mail_status": "failed"}) as send:
+            retry._run("m1", "b" * 16, {"email", "twenty"}, True, after=True)
+            send.assert_not_called()
+            retry._run("m1", "c" * 16, {"email", "twenty"}, True, after=True, retry=True)
+            self.assertEqual(send.call_args.kwargs["channels"], {"email"})
+        report = json.loads((self.reports / "m1/report.json").read_text())
+        self.assertEqual((report["mail_status"], report["gmail_message_id"]), ("sent", "first"))
+        row = self.payload()["send"]["channels"][0]
+        self.assertEqual((self.state(), row["status"], row["retry_at"]), ("failed", "failed", None))
+        with patch.object(self.archive, "deliver", return_value={"mail_status": "sent"}):
+            retry._run("m1", "d" * 16, {"email"}, True, after=True, retry=True)
+        self.assertEqual(self.state(), "sent")
+
+    def test_new_edit_after_partial_resend_goes_to_both_channels(self):
+        self.archive.after.edit("m1", "summary", "Second revision.")
+        self.ready_report(mail_status="sent", telegram_status="not_configured", twenty_status="sent",
+                          twenty_note_id="note-1", twenty_note_workspace="w", delivery_started_at=local(self.now - 60))
+        retry = DeliveryRetry(self.archive)
+        with patch.object(self.archive, "deliver", return_value={"mail_status": "sent", "twenty_status": "failed"}):
+            retry._run("m1", "a" * 16, {"email", "twenty"}, True, after=True)
+        self.assertEqual(self.state(), "failed")
+        with patch.object(self.archive, "_print_pdf", side_effect=lambda html, pdf: pdf.write_bytes(b"%PDF synthetic")):
+            path = self.archive.archive_root / "m1/meeting.json"
+            meeting = json.loads(path.read_text())
+            meeting["segments"][0]["text"] = "Corrected transcript."
+            path.write_text(json.dumps(meeting))
+            self.archive.generate_report("m1", deliver=False)
+            self.assertEqual(self.state(), "failed")  # Reprinting alone never clears a failed repeat.
+            self.now += 1
+            self.archive.after.edit("m1", "summary", "Third revision.")
+            self.archive.generate_report("m1", deliver=False)
+        self.assertEqual(self.state(), "edited")
+        with patch.object(self.archive, "deliver", return_value={"mail_status": "sent", "twenty_status": "sent"}) as send:
+            retry._run("m1", "b" * 16, {"twenty"}, True, after=True, retry=True)
+            send.assert_not_called()
+            retry._run("m1", "c" * 16, {"email", "twenty"}, True, after=True)
+            self.assertEqual(send.call_args.kwargs["channels"], {"email", "twenty"})
+        self.assertEqual(self.state(), "sent")
 
     def test_failed_crm_edit_stays_visible_after_mail_succeeds(self):
         self.archive.after.edit("m1", "summary", "Updated plan.")

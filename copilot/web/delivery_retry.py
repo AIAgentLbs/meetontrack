@@ -2,7 +2,7 @@
 import re
 import threading
 from datetime import datetime, timezone
-from after_state import CHANNELS, channel_status
+from after_state import CHANNELS, UPDATE_STATUS, channel_status
 from delivery_settings import read_json, write_json, enabled
 
 
@@ -74,12 +74,14 @@ class DeliveryRetry:
                     sent = {"sent", "uploaded"}
                     if after and not retry:
                         # Recheck what After displayed under the same lock as the send.
+                        if "email" in channels and report.get("mail_update_status") == "unknown":
+                            raise _Nothing
                         channels = {c for c in channels if channel_status(report, fields[c]) in sent
                                     and channel_status(acknowledged, fields[c]) in sent}
                     elif retry:
                         waiting = {None, "not_configured", "waiting_for_end", "pending", "needs_choice", "skipped"}
                         channels = {c for c in channels if channel_status(report, fields[c]) not in sent | waiting
-                                    and (c == "twenty" or acknowledged.get(fields[c]) not in sent)}
+                                    and (c == "twenty" or channel_status(acknowledged, fields[c]) not in sent)}
                     crm_status = channel_status(acknowledged, "twenty_status")
                     note_id = acknowledged.get("twenty_note_workspace") and acknowledged.get("twenty_note_id")
                     if (crm_status == "skipped" or (after and crm_status == "needs_choice")
@@ -98,33 +100,33 @@ class DeliveryRetry:
                     # trigger an unconfirmed automatic duplicate on restart.
                     report["last_delivery_request"] = request
                     report["last_delivery_result"] = {"state": "outcome_unknown"}
-                    if "email" in channels and acknowledged.get("mail_status") != "sent":
-                        report["mail_status"] = "unknown"
-                    if "telegram" in channels:
-                        report["telegram_status"] = "unknown"
-                    if "twenty" in channels:
-                        if note_id:
-                            if retry or crm_status in {"unknown", "failed"}:
-                                previous["twenty_update_status"] = channel_status(report, "twenty_status")
-                            report["twenty_note_id"] = note_id
-                            report["twenty_update_status"] = "unknown"
-                        else:
-                            report["twenty_status"] = "unknown"
+                    if "twenty" in channels and note_id:
+                        if retry or crm_status in {"unknown", "failed"}:
+                            previous["twenty_update_status"] = channel_status(report, "twenty_status")
+                        report["twenty_note_id"] = note_id
+                    repeats = {}
+                    for channel in channels - {"drive"}:
+                        field = fields[channel]
+                        if (channel == "email" and acknowledged.get(field) == "sent") or (channel == "twenty" and note_id):
+                            repeats[field] = UPDATE_STATUS[field]
+                        report[repeats.get(field, field)] = "unknown"
+                    if repeats and after:
+                        report["update_attempted_at"] = checked
                     write_json(path, report)
                     delivery = self.archive.deliver(detail, {**report, "pdf_path": str(pdf or "")},
                                                     previous=previous, channels=channels, manual=True)
                     report.update(delivery)
-                    if ("email" in channels and acknowledged.get("mail_status") == "sent"
-                            and delivery.get("mail_status") != "sent"):
-                        report.update(mail_status="sent", gmail_message_id=acknowledged.get("gmail_message_id"))
-                    if "twenty" in channels and note_id:
-                        if delivery.get("twenty_status") == "sent":
-                            report.pop("twenty_update_status", None)
-                            report.pop("twenty_error", None)
+                    for field, update in repeats.items():
+                        if delivery.get(field) == "sent":
+                            report.pop(update, None)
+                            if field == "twenty_status":
+                                report.pop("twenty_error", None)
                         else:
                             # The original delivery still stands. Only the edit needs a retry.
-                            report["twenty_update_status"] = delivery.get("twenty_status", "failed")
-                            report["twenty_status"] = "sent"
+                            report[update] = delivery.get(field, "unknown")
+                            report[field] = "sent"
+                            if field == "mail_status":
+                                report["gmail_message_id"] = acknowledged.get("gmail_message_id")
                     if ("drive" in channels and acknowledged.get("drive_status") == "uploaded"
                             and delivery.get("drive_status") != "uploaded"):
                         # The job describes this failure, the report still points to the earlier upload.

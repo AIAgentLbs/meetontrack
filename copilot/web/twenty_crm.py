@@ -144,7 +144,7 @@ class TwentyClient:
         if not key:
             raise ValueError("twenty_key_required")
         self.base = normalize_url(url) + "/rest"
-        # Cloud tenants share a URL. Require the same server and workspace-scoped key, even after rotation.
+        # shortcut: rotating the key blocks old note updates, use a stable workspace ID when we can verify one.
         self.workspace = hashlib.sha256(f"{self.base}\0{key}".encode()).hexdigest()
         self._key = key
         self.timeout = timeout

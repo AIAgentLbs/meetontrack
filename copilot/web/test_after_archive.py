@@ -97,6 +97,35 @@ class AfterArchiveTests(unittest.TestCase):
         self.assertEqual(self.archive.detail("m1")["participants"], [{"name": "Lumi Finch", "email": "lumi@example.test"}])
         self.assertIn("Lumi Finch", self.page())
 
+    def test_live_guests_replace_backfill_before_first_report(self):
+        detail = self.archive.report_detail("m1")
+        calendar = Mock()
+        calendar.for_day.return_value = [{"id": "e1", "start": detail["started_at"], "end": detail["ended_at"],
+                                         "attendees": [{"name": "Tavi Quill"}]}]
+        self.archive.backfill_participants(calendar)
+        path = self.archive.archive_root / "m1/participants.json"
+        self.assertEqual(json.loads(path.read_text())["source"], "calendar_backfill")
+        self.archive.call_events = lambda _: [{"attendees": [{"name": "Lumi Finch"}]}]
+        self.assertTrue(self.archive.create_due_report("m1"))
+        self.assertEqual(json.loads(path.read_text())["source"], "calendar")
+        self.assertIn("Lumi Finch", self.page())
+        self.assertNotIn("Tavi Quill", self.page())
+
+    def test_recorder_guests_reach_memos_offline(self):
+        from memo_writer import past_reports
+        path = self.archive.archive_root / "m1/meeting.json"
+        meeting = json.loads(path.read_text())
+        self.archive.sync_transcript({**meeting, "remote_attendees": [" Tavi Quill ", "Tavi Quill", "tavi@example.test"]})
+        self.archive.create_due_report("m1")
+        words = {"names": ["Tavi Quill"], "company": "", "title": []}
+        self.assertTrue(past_reports(self.archive, words, datetime.now(timezone.utc)))
+        listed = path.with_name("participants.json")
+        self.assertEqual(json.loads(listed.read_text())["participants"], [{"name": "Tavi Quill"}, {"email": "tavi@example.test"}])
+        listed.unlink()  # An older recording with only meeting.json.
+        self.archive.backfill_participants(None)
+        self.assertTrue(past_reports(self.archive, words, datetime.now(timezone.utc)))
+        self.assertFalse(self.archive.needs_report("m1"))
+
     def test_participant_backfill_only_one_overlap_in_90_days_no_redelivery(self):
         root = self.archive.archive_root
         path = root / "m1/meeting.json"
