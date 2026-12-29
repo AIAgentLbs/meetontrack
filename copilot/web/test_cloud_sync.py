@@ -264,10 +264,6 @@ class CloudTest(unittest.TestCase):
 
     def test_events_are_bounded_and_failures_are_discarded(self):
         self.connect()
-        self.post("cloud/transcription", status=200)
-        self.post("cloud/transcription", status=402)
-        self.assertEqual(self.cloud.next_refresh, 0)
-        self.assertFalse(self.prefs()["cloud_status"]["features"]["transcription"])
         self.http.reset_mock()
         self.http.side_effect = OSError()
         for _ in range(60):
@@ -277,8 +273,7 @@ class CloudTest(unittest.TestCase):
         self.http.assert_called_once()
         events = self.http.call_args.args[2]["events"]
         self.assertEqual(len(events), 50)
-        self.assertEqual([e["name"] for e in events[:3]],
-                         ["signed_in", "cloud_transcription_done", "cloud_transcription_failed"])
+        self.assertEqual(events[0]["name"], "signed_in")
 
 
 class UploadTest(unittest.TestCase):

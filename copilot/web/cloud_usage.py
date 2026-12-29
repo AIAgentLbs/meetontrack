@@ -7,8 +7,7 @@ from release_updates import version_key
 
 
 EVENTS = ("app_started", "signed_in", "recording_finished", "report_ready", "report_failed",
-          "sync_on", "sync_off", "upload_done", "upload_failed", "cloud_transcription_done",
-          "cloud_transcription_failed", "question_asked", "error")
+          "sync_on", "sync_off", "upload_done", "upload_failed", "question_asked", "error")
 # The plain errors in app.js. Never take a code from an exception or an error message.
 ERRORS = ("ai_limit", "ai_busy", "ai_login", "ai_update", "ai_model", "ai_missing", "ai_choice",
           "ai_network", "ai_sandbox", "ai_failed", "ai_unavailable", "generic", "unreachable")

@@ -4001,15 +4001,6 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/cloud/refresh":
                 CLOUD.request_refresh()
                 self._json({"ok": True})
-            elif path == "/api/cloud/transcription":
-                # The recorder reports only the HTTP outcome of a completed cloud speech job.
-                code = payload.get("status")
-                if type(code) is not int or not 200 <= code <= 599:
-                    raise ValueError("Invalid status")
-                CLOUD.usage.record("cloud_transcription_done" if code < 300 else "cloud_transcription_failed")
-                if code in (401, 402):
-                    CLOUD.rejected(interface_preferences(CAPTURE_CONFIG_FILE).get("cloud_account"), code, "transcription")
-                self._json({"ok": True})
             elif path == "/api/preferences":
                 saved = (CLOUD.preferences(payload) if isinstance(payload, dict) and any(
                     key.startswith("cloud_") or key == "usage_analytics" for key in payload)
