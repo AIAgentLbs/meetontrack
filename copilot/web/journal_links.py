@@ -61,7 +61,7 @@ def collapse_links(items: list[dict]) -> list[dict]:
 
     A repeated link (same host and path, or one OCR misread apart when either
     side was read from the screen) keeps its earliest card, unless a later
-    single-link card adds a label (SERVICE over a bare URL). A card with several
+    single-link card adds a label or verifies a product site. A card with several
     links stays while any of them is new. Other items pass through untouched.
     """
     kept: list[dict] = []
@@ -70,7 +70,10 @@ def collapse_links(items: list[dict]) -> list[dict]:
         if item.get("category") not in LINK_CATEGORIES:
             kept.append(item)
             continue
-        links = [parts for raw in URL_RE.findall(str(item.get("text", ""))) if (parts := _parts(raw))]
+        urls = URL_RE.findall(str(item.get("text", "")))
+        if item.get("url_source") == "web" and item.get("url"):
+            urls.append(str(item["url"]))
+        links = [parts for raw in urls if (parts := _parts(raw))]
         own = list(dict.fromkeys(parts for parts in links if not call_link(*parts)))
         if links and not own:
             continue
@@ -87,7 +90,11 @@ def collapse_links(items: list[dict]) -> list[dict]:
                 group[1].append((path, ocr))
         if all(matches):
             first = matches[0]
-            if len(own) == 1 and kept[first[2]].get("category") == "URL" and item.get("category") != "URL":
+            earlier = kept[first[2]]
+            adds_label = earlier.get("category") == "URL" and item.get("category") != "URL"
+            verifies = (item.get("url_source") == "web" and not earlier.get("url_source")
+                        and len(URL_RE.findall(str(earlier.get("text", "")))) == 1)
+            if len(own) == 1 and (adds_label or verifies):
                 kept[first[2]] = item
             continue
         for group, (host, path) in zip(matches, own):

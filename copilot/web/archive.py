@@ -3929,6 +3929,13 @@ class MeetingArchive:
 
     def _report_html(self, detail: dict, frames: list[dict]) -> str:
         esc = lambda value: html.escape(str(value or ""))
+        def note_text(item):
+            text = esc(item.get("text"))
+            url = str(item.get("url") or "")
+            if item.get("url_source") == "web" and url.startswith("https://"):
+                return f'{text} — <a href="{esc(url)}">{esc(url)}</a>'
+            return text
+
         def provenance(item):
             notes = []
             if item.get("speaker_confidence") == "zoom-main-tile":
@@ -4062,7 +4069,7 @@ class MeetingArchive:
                 continue
             rows = "".join(
                 f'<article class="note"><div class="time">{esc(item.get("timecode") or "")}</div>'
-                f'<p>{esc(item.get("text"))}</p>'
+                f'<p>{note_text(item)}</p>'
                 # Read off the screen (OCR), not necessarily said: a dashboard's service list (MEETONTRACK-238).
                 f'{"<small class=\"provenance\">Показано на экране</small>" if item.get("source") == "screen" else ""}'
                 f'</article>' for item in items

@@ -2881,6 +2881,8 @@ function renderCallBoard(plan, journal) {
     summary.append(materials);
   }
   fragment.append(summary);
+  // The summary and the journal tabs are hidden in the live Call panel.
+  (call ? fragment : summary).append(...productSites(journal));
   const columns = document.createElement("div");
   columns.className = "board-columns";
   for (const lane of ["mine", "incoming", "risks"]) {
@@ -3001,15 +3003,7 @@ function journalLinks(item) {
       urls.add(url.href);
     } catch { /* Malformed OCR is not a usable link. */ }
   }
-  let homepage = false;
-  if (!urls.size) {
-    const sites = { "miro": "https://miro.com/", "youtube": "https://www.youtube.com/", "ютуб": "https://www.youtube.com/",
-      "amocrm": "https://www.amocrm.ru/", "amo crm": "https://www.amocrm.ru/", "trendhero": "https://trendhero.io/",
-      "google sheets": "https://sheets.google.com/", "telegram": "https://telegram.org/", "instagram": "https://www.instagram.com/",
-      "tiktok": "https://www.tiktok.com/", "shopify": "https://www.shopify.com/", "amazon": "https://www.amazon.com/" };
-    const name = String(item.text || "").split(/[:—\n]/u)[0].trim().toLowerCase();
-    if (sites[name]) { urls.add(sites[name]); homepage = true; }
-  }
+  const homepage = item.url_source === "web" && urls.size;
   root.append(textNode("small", "", uiLanguage === "ru"
     ? (homepage ? "Сайт сервиса · не ссылка на конкретный материал" : urls.size ? "URL из встречи" : "URL не найден в материалах встречи")
     : (homepage ? "Service website · not a specific meeting resource" : urls.size ? "URL from meeting" : "No URL found in meeting materials")));
@@ -3021,6 +3015,19 @@ function journalLinks(item) {
     root.append(link);
   }
   return root;
+}
+
+function productSites(journal) {
+  const links = document.createElement("div");
+  links.className = "call-plan-links board-head";
+  for (const item of journal) {
+    if (item.url_source !== "web" || !item.url) continue;
+    const link = journalLinks(item).querySelector("a");
+    if (!link) continue;
+    link.textContent = item.text;
+    links.append(link);
+  }
+  return links.childElementCount ? [links] : [];
 }
 
 function renderJournal(items) {

@@ -56,7 +56,7 @@ from delivery_retry import DeliveryRetry
 from release_updates import RECORDING, ReleaseUpdates, installed_release
 from summary_rewrite import SummaryRewrites
 import library_ask
-from respell import glossary_hint, original_segments, respell_segments
+from respell import glossary_hint, meeting_names, original_segments, respell_segments
 import mcp_server
 import markdown_export
 from question_quality import register_question, useful_question
@@ -70,7 +70,8 @@ from first_run import AIReadiness
 from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, SignIns, _file_lock
 import contact_cards
 import memo_check
-from fact_check import FactChecks, extraction_rules, fetch_text, parse_claims, strip_claims, verify as verify_fact, with_speakers
+from fact_check import (FactChecks, extraction_rules, fetch_text, official_site, parse_claims, strip_claims,
+                        verify as verify_fact, with_speakers)
 from speaker_edits import base_speaker, _seconds
 from stt import STTService
 from local_context import LocalContext
@@ -641,7 +642,8 @@ def redact_sensitive_urls(text: str) -> str:
     )
 
 
-def sanitised_visual_lines(observations: list[dict]) -> list[str]:
+def sanitised_visual_lines(observations: list[dict], urls=None) -> list[str]:
+    allowed = set(extract_observed_urls(observations) if urls is None else urls)
     lines: list[str] = []
     for item in observations:
         text = redact_sensitive_urls(str(item.get("text", "")).strip())
@@ -649,29 +651,35 @@ def sanitised_visual_lines(observations: list[dict]) -> list[str]:
             continue
         # Browser meeting links may contain join passwords. Never retain their
         # query string or feed it to Codex; non-Zoom URLs are canonicalised.
-        for raw in URL_RE.findall(text):
-            explicit = bool(re.match(r"(?i)^(?:https?://|www\.)", raw))
-            confidence = float(item.get("confidence", 0))
-            replacement = safe_url(raw) if explicit or confidence >= 0.75 else ""
-            text = text.replace(raw, replacement or "[URL omitted]")
+        text = URL_RE.sub(lambda m: url if (url := safe_url(m[0])) in allowed else "[URL omitted]", text)
         clean = " ".join(text.split())
         if clean and clean not in lines:
             lines.append(clean)
     return lines[-120:]
 
 
-def extract_observed_urls(observations: list[dict]) -> list[str]:
+def extract_observed_urls(observations: list[dict], segments=()) -> list[str]:
+    """MEETONTRACK-196: OCR confidence measures the letters, not whether they form a link."""
     urls: list[str] = []
+    spoken = {word for s in segments if s.get("source") in {"microphone", "system"} and not s.get("provisional")
+              for word in re.findall(r"[\w-]+", s["text"].casefold())}
     for item in observations:
-        text = redact_sensitive_urls(str(item.get("text", "")))
-        confidence = float(item.get("confidence", 0))
-        for raw in URL_RE.findall(text):
+        text = redact_sensitive_urls(str(item.get("text", ""))).strip()
+        if float(item.get("confidence", 0)) < .75:
+            continue
+        # Match an email's whole host without keeping the mailbox. Keep the original offsets.
+        for match in URL_RE.finditer(text.replace("@", " ")):
+            raw = match[0]
+            before, after = text[:match.start()], text[match.end():]
+            if re.match(r"[\w@-]|\.[\w-]", after) or before.endswith((".", "-")):
+                continue  # e.g. index.company is not index.com
             url = safe_url(raw)
             if not url:
                 continue
-            host = (urlsplit(url).hostname or "").lower().removeprefix("www.")
-            known = any(host == domain or host.endswith("." + domain) for domain in SERVICE_NAMES)
-            if confidence >= 0.75 or known:
+            address_bar = raw == text and float(item.get("y", 0)) >= .85  # same band as call_window
+            email = re.search(r"[\w.+-]@$", before)
+            if (address_bar or email or "/" in raw or raw.lower().startswith("www.")
+                    or raw.casefold().split(".")[0] in spoken):
                 urls.append(url)
     return list(dict.fromkeys(urls))
 
@@ -840,15 +848,53 @@ class MeetingJournal:
             self._save()
         return item
 
-    def add_answer(self, answer: str, meeting_id: str, meeting: str) -> None:
+    def add_answer(self, answer: str, meeting_id: str, meeting: str, allowed_urls=None) -> None:
         for category, text in parse_journal_blocks(answer):
             if category in {"INCOMING_QUESTION", "OPEN_QUESTION"}:
                 continue  # Meeting questions require captured speech, not a model label alone.
             if category == "URL":
                 for url in extract_urls(text):
-                    self.add(category, url, meeting_id, meeting, "copilot")
+                    if allowed_urls is None or url in allowed_urls:
+                        self.add(category, url, meeting_id, meeting, "copilot")
             else:
+                if category in {"SERVICE", "PRODUCT"} and allowed_urls is not None:
+                    text = URL_RE.sub(lambda m: url if (url := safe_url(m[0])) in allowed_urls else "", text)
+                    text = text.rstrip(" —–-:")
                 self.add(category, text, meeting_id, meeting, "copilot")
+
+    def queue_sites(self, meeting_id: str, names: list[str]) -> None:
+        pending = []
+        with self.lock:
+            items = [i for i in self.items if i.get("meeting_id") == meeting_id
+                     and i.get("category") in {"PRODUCT", "SERVICE"}]
+            checked = {i["site_checked"] for i in items if i.get("site_checked")}
+            for name in names:
+                key = _normal(name).replace(" ", "")
+                if len(checked) >= 3 or key in checked:
+                    continue
+                row = next((i for i in items if i.get("text", "").casefold() == name.casefold()), None)
+                if row is None or row.get("url"):
+                    continue
+                checked.add(key)
+                row["site_checked"] = key  # Even a timeout uses this name's one attempt across restarts.
+                pending.append((row, name))
+            if pending:
+                self._save()
+        for row, name in pending:
+            FACT_CHECKS.queue_site(lambda row=row, name=name: self._lookup_site(row, name))
+
+    def _lookup_site(self, row: dict, name: str) -> None:
+        def current():
+            snap = TRANSCRIPT.snapshot()
+            return snap.get("live") and snap.get("meeting_id") == row["meeting_id"]
+
+        if not current():
+            return
+        site = official_site(name, ai=AI, fetch=lambda url: fact_source(url) if current() else ("", None))
+        if site and current():
+            with self.lock:
+                row.update(site)
+                self._save()
 
     def _save(self):
         _atomic_json(self.path, {"version": 1, "items": self.items})
@@ -1134,13 +1180,19 @@ def add_link(url: str, meeting_id: str, meeting: str, source: str) -> None:
 
 
 @lru_cache(maxsize=512)
-def _mentions(text: str):
-    return tuple(extract_urls(text)), tuple((category, name) for category, name, pattern in ENTITY_MENTIONS
-                                            if pattern.search(text))
+def _mentions(text: str, observed_urls):
+    if observed_urls is None:
+        urls = extract_urls(text)
+    else:
+        urls = [url for raw in observed_urls if (url := safe_url(str(raw)))]
+        text = URL_RE.sub("", text)  # A domain is not a second, independent mention of the brand.
+    return tuple(urls), tuple((category, name) for category, name, pattern in ENTITY_MENTIONS if pattern.search(text))
 
 
-def capture_mentions(text: str, meeting_id: str, meeting: str, source: str) -> None:
-    urls, entities = _mentions(text)
+def capture_mentions(text: str, meeting_id: str, meeting: str, source: str, observed_urls=None) -> None:
+    if source == "screen" and observed_urls is None:
+        observed_urls = extract_observed_urls([{"text": text, "confidence": 1}])
+    urls, entities = _mentions(text, None if observed_urls is None else tuple(observed_urls))
     for url in urls:
         add_link(url, meeting_id, meeting, source)
     for category, name in entities:
@@ -1589,19 +1641,14 @@ class MeetingFrames:
         return "\n".join(unique)[-max_chars:]
 
     def ingest_artifacts(self, meeting_id: str, meeting: str) -> None:
-        reported = (REPORTS_ROOT / archive_safe(meeting_id) / "report.json").is_file()
+        if (REPORTS_ROOT / archive_safe(meeting_id) / "report.json").is_file():
+            return
         for frame in self._poll_frames(meeting_id):
-            visual_text = str(frame.get("visual_text", ""))
-            if visual_text:
-                capture_mentions(visual_text, meeting_id, meeting, "screen")
-            for raw_url in frame.get("urls", []):
-                url = safe_url(str(raw_url))
-                if url:
-                    add_link(url, meeting_id, meeting, "screen")
+            capture_mentions(str(frame.get("visual_text", "")), meeting_id, meeting, "screen", frame.get("urls", []))
             messages = frame.get("chat_messages", [])
             # Every page poll comes here: read a frame's chat once, again only after a boundary moves.
             read = (id(MEETING_CHAT), BOUNDARIES.revision, meeting_id, str(frame.get("id", "")))
-            if not reported and isinstance(messages, list) and messages and read not in self._chat_read:
+            if isinstance(messages, list) and messages and read not in self._chat_read:
                 MEETING_CHAT.add_many(messages, meeting_id, meeting, read[-1])
                 self._chat_read.add(read)
 
@@ -1880,11 +1927,11 @@ class MeetingFrames:
             if confirmed is False:
                 return self._discard(meeting_id, "other-tab", captured_at)
             image_problem = image_libraries_problem()
-            visual_lines = sanitised_visual_lines(observations)
+            observed_urls = extract_observed_urls(observations, transcript.get("segments", []))
+            visual_lines = sanitised_visual_lines(observations, observed_urls)
             visual_text = "\n".join(visual_lines)
             speaker, confidence, participant_labels, platform = self._people_from_frame(path, window, observations, transcript)
             chat_messages = parse_zoom_chat(observations, captured_at)
-            observed_urls = extract_observed_urls(observations)
             item = {
                 "id": frame_id,
                 "meeting_id": meeting_id,
@@ -3158,6 +3205,11 @@ def analysis_context(snap: dict, transcript: str) -> tuple[str, list[dict]]:
         context += "\n\n[VISIBLE SCREEN OCR]\n" + visual
     if notes:
         context += "\n\n[MANUAL NOTES]\n" + notes
+    if snap.get("live"):
+        # OCR chat is also present in the screen text, where its links have passed the evidence check.
+        supplied = [transcript, visual, notes, *(m["text"] for m in chat
+                    if not m.get("boundary_unassigned") and m.get("source") != "ocr")]
+        snap["observed_urls"] = extract_urls("\n".join(supplied))
     return context, chat
 
 
@@ -3215,6 +3267,13 @@ def analysis_question(snap: dict, context: str) -> tuple[str, str]:
             "Закрывай только при явном ответе или снятии риска/возражения, не по догадке."
         )
     question += extraction_rules(FACT_CHECKS.claims(snap["meeting_id"]))
+    if snap.get("live"):
+        question += (
+            "\nДля каждого явно названного в речи публичного стороннего продукта или сервиса запиши "
+            "PRODUCT или SERVICE с одним точным названием без описания и URL. Только если уверен, что это "
+            "общедоступный сторонний продукт, добавь отдельную строку SITE_CAPTURE: {\"name\":\"точное название\"}. "
+            "Не включай людей, клиентов, компании, внутренние проекты, репозитории и названия только с экрана "
+            "или из чата. При сомнении пропусти. Не угадывай домены.")
     plan = PLANS.snapshot(snap)
     snap["analysis_plan_id"] = plan["id"] if plan else ""  # Another memo can bind while the AI is answering.
     if plan:
@@ -3237,6 +3296,46 @@ def analysis_question(snap: dict, context: str) -> tuple[str, str]:
     return question, context
 
 
+def spoken_products(snap: dict, answer: str, chat: list[dict]) -> list[str]:
+    """Only public products explicitly classified in the offline pass and grounded in final speech."""
+    names = [entry.get("name", "") for entry in updates(answer, "SITE_CAPTURE")]
+    if not names:
+        return []
+    segments = snap["segments"]
+    private = [snap["meeting"], *meeting_names(snap, segments), *ARCHIVE.meeting_owners(snap),
+               *snap.get("speaker_names", {}).values(),
+               *(s.get("speaker_label") for s in segments), *(m.get("sender") for m in chat)]
+    # Only the CRM context already read for this analysis. Never start a contact search for a product.
+    with TWENTY_CONTEXT._lock:
+        private.append(TWENTY_CONTEXT._results.get(snap["meeting_id"], (0, ""))[1])
+    for line in segments:
+        private.extend([spoken_name(line["text"]), *dialogue_address_names(line["text"])])
+    # The active selection can omit the user's own repository. Visibility is unknown, so exclude both catalogs.
+    for catalog in (REPOSITORIES.payload(), REPOSITORIES._read_payload(MANIFEST_FILE)):
+        for repo in catalog.get("repositories", []):
+            private.extend([repo.get("name"), Path(repo.get("path") or "").name])
+        for project in catalog.get("projects", []):
+            private.extend([project.get("name"), *project.get("aliases", []), *project.get("repositories", [])])
+    blocked = set()
+    for value in private:
+        tokens = _normal(str(value or "").replace("_", " ")).split()
+        blocked.update(tokens)
+        blocked.add("".join(tokens))
+    result = []
+    for name in names:
+        if not (3 <= len(name) <= 48 and re.fullmatch(r"[^\W\d_][^\W_]*(?:[ -][^\W_]+){0,2}", name)):
+            continue
+        words = _normal(name).split()
+        if (blocked.intersection(words) or "".join(words) in blocked
+                or " " in name and not all(w[0].isupper() or w[0].isdigit() for w in name.split())):
+            continue
+        pattern = re.compile(r"(?<![\w@/.-])" + re.escape(name) + r"(?![\w@/-]|\.\w)", re.I)
+        if any(s.get("source") in {"microphone", "system"} and not s.get("provisional") and pattern.search(s["text"])
+               for s in segments):
+            result.append(name)
+    return result
+
+
 def apply_analysis(snap: dict, answer: str, chat: list[dict]) -> str:
     """Send one analysis answer to Call overview: plan, journal, questions, fact checks."""
     PLANS.apply_analysis(snap, answer)
@@ -3244,7 +3343,11 @@ def apply_analysis(snap: dict, answer: str, chat: list[dict]) -> str:
     JOURNAL.capture_questions(snap, answer)
     FACT_CHECKS.add(snap, parse_claims(answer, {**snap, "meeting_chat": chat}))
     signal_answer = strip_protocol(answer)
-    JOURNAL.add_answer(signal_answer, snap["meeting_id"], snap["meeting"])
+    live = snap.get("live") and snap.get("status") == "recording"
+    JOURNAL.add_answer(signal_answer, snap["meeting_id"], snap["meeting"],
+                       snap.get("observed_urls", ()) if live else None)
+    if live and (names := spoken_products(snap, answer, chat)) and AI.web_search()[0]:
+        JOURNAL.queue_sites(snap["meeting_id"], names)
     return signal_answer or "НЕТ НОВОГО СИГНАЛА"
 
 

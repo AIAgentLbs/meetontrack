@@ -1,10 +1,13 @@
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import server
+from fact_check import FactChecks
 from journal_links import collapse_links
 
 FORM = "https://docs.google.com/forms/d/e/FAlg"
@@ -81,6 +84,29 @@ class JournalLinkCaptureTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_screen_needs_domain_evidence_even_at_high_confidence(self):
+        rows = [{"text": text, "confidence": .99} for text in
+                ("index.company", "list.community", "word.com", "see label.com here", "label.com.other",
+                 "dots . com", "www.quivox.com", "https://quivox.dev/?key=secret", "quivox.app/help",
+                 "team@inbox.quivox.io", "early.com", "SpindleFox.com")]
+        rows += [{"text": "address.dev", "y": .9, "confidence": .98},
+                 {"text": "weak.dev/help", "confidence": .3}]
+        speech = [{"source": "system", "text": "We use SpindleFox and earlybird."},
+                  {"source": "microphone", "text": "word", "provisional": True}]
+        urls = server.extract_observed_urls(rows, speech)
+        self.assertCountEqual(urls, ["https://www.quivox.com", "https://quivox.dev", "https://quivox.app/help",
+                                     "https://inbox.quivox.io", "https://address.dev", "https://SpindleFox.com"])
+        visual = "\n".join(server.sanitised_visual_lines(rows, urls))
+        self.assertNotIn("https://word.com", visual)
+        self.assertNotIn("secret", visual)
+        with patch.object(server, "JOURNAL", self.journal):
+            server.capture_mentions("label.com index.company", "m", "Talk", "screen")
+            frames = server.MeetingFrames(self.path.parent / "frames.json")
+            frames.items = [{"id": "frame", "meeting_id": "m", "urls": urls,
+                             "visual_text": visual + "\nhttps://unverified.com"}]
+            frames.ingest_artifacts("m", "Talk")
+        self.assertCountEqual([row["text"].split(" — ")[-1] for row in self.journal.snapshot("m")], urls)
+
     def test_capture_adds_one_card_per_link_and_no_call_links(self):
         with patch.object(server, "JOURNAL", self.journal):
             server.capture_mentions(f"Анкета {FORM} звонок https://meet.google.com/abc-defg-hij "
@@ -109,6 +135,188 @@ class JournalLinkCaptureTests(unittest.TestCase):
         journal = server.MeetingJournal(self.path)
         self.assertEqual([i["id"] for i in journal.snapshot("m")], ["NOTE-5", "SERVICE-2"])
         self.assertEqual(self.path.read_text(encoding="utf-8"), before)
+
+
+class SpokenSiteTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.journal = server.MeetingJournal(self.root / "journal.json")
+        self.now = 0
+        self.checks = FactChecks(self.root / "fact-checks.json", clock=lambda: self.now)
+        self.ai = Mock()
+        self.ai.resolve.return_value.state = "ready"
+        self.ai.web_search.return_value = (True, [])
+        self.ai.run.return_value.model = "fixture"
+        self.url = "https://spindlefox.example"
+        self.quote = "SpindleFox builds paper kites"
+        self.ai.run.return_value.text = json.dumps({"confidence": "high", "url": self.url, "quote": self.quote})
+        self.snap = {"meeting_id": "m", "meeting": "Quivox planning", "live": True, "status": "recording",
+                     "segments": [{"source": "system", "speaker": "Vexa Elmkin", "text": "Private notes on spindle faux."}]}
+        self.transcript = Mock()
+        self.transcript.snapshot.return_value = self.snap
+        self.fetch = Mock(return_value=self.quote)
+        self.archive = server.MeetingArchive(self.root / "recordings", self.root / "archive", self.root / "reports", self.root)
+        self.enterContext(patch.multiple(server, JOURNAL=self.journal, FACT_CHECKS=self.checks, AI=self.ai,
+            TRANSCRIPT=self.transcript, ARCHIVE=self.archive, PLANS=Mock(snapshot=Mock(return_value=None)), fetch_text=self.fetch,
+            MANIFEST_FILE=self.root / "repos.json", REPOSITORIES=server.RepositoryScope(self.root / "active.json")))
+
+    def analyse(self, name="SpindleFox", category="SERVICE"):
+        answer = f"{category} — {name}\nSITE_CAPTURE: " + json.dumps({"name": name})
+        return server.apply_analysis(self.snap, answer, [])
+
+    def test_corrected_spoken_name_lookup_is_private_and_reaches_the_saved_report(self):
+        from test_state_poll import response
+        server.save_preferences(self.root / "config.json", {"glossary": [{"name": "SpindleFox", "mishearings": ["spindle faux"]}]})
+        with patch.object(server, "COPILOT") as copilot, patch.object(server.REBUILDS, "analysed"):
+            copilot.ask.return_value = 'PRODUCT — SpindleFox\nSITE_CAPTURE: {"name":"SpindleFox"}'
+            raw = response("POST", "/api/analyze", body={"force": True})
+            self.assertEqual(json.loads(raw.split(b"\r\n\r\n")[1])["answer"], "PRODUCT — SpindleFox")
+            self.assertIn("SITE_CAPTURE", copilot.ask.call_args.args[0])
+            self.assertIn("SpindleFox", copilot.ask.call_args.args[1])
+        self.ai.run.assert_not_called()
+        self.assertTrue(self.checks.check_one())
+        self.fetch.assert_called_once_with(self.url)
+        (purpose, prompt), options = self.ai.run.call_args
+        self.assertEqual((purpose, options["web"]), ("fact_check", True))
+        self.assertIn("SpindleFox", prompt)
+        for private in ("Quivox", "Vexa", "Private notes", "spindle faux"):
+            self.assertNotIn(private, prompt)
+        self.assertEqual(self.checks.snapshot("m"), [])
+        row, = server.MeetingJournal(self.journal.path).snapshot("m")
+        self.assertEqual((row["text"], row["url"], row["url_source"], row["url_model"]),
+                         ("SpindleFox", self.url, "web", "fixture"))
+        detail = self.archive.detail("m")
+        self.assertEqual(detail["journal"], [row])
+        self.assertIn(f'href="{self.url}"', self.archive._report_html(detail, []))
+        self.analyse(category="PRODUCT")
+        self.assertFalse(self.checks.check_one())
+        self.assertEqual(len(self.journal.snapshot("m")), 1)
+
+    def test_no_lookup_for_people_clients_repositories_or_non_speech(self):
+        (self.root / "repos.json").write_text(json.dumps({"repositories": [{"name": "seed-flake", "path": "/test"}]}))
+        (self.root / "active.json").write_text(json.dumps({"projects": [{"name": "Secret", "aliases": ["SapFly"]}]}))
+        self.snap["remote_attendees"] = ["Rovyn Wisp"]
+        self.enterContext(patch.object(server.TWENTY_CONTEXT, "_results", {"m": (0, "CinderBud")}))
+        self.snap["segments"] += [{"source": "microphone", "text": "My name is Kelva."},
+            {"source": "system", "text": "Vexa Elmkin Rovyn Quivox SeedFlake SapFly PaperTwig CinderBud."},
+            {"source": "microphone", "text": "IceGlint", "provisional": True},
+            {"source": "meeting_chat", "text": "DriftKey"}]
+        for name in ("Rovyn", "Vexa Elmkin", "Kelva", "Quivox", "SeedFlake", "SapFly", "IceGlint", "DriftKey",
+                     "OnlyOnScreen", "CinderBud", "Paper", "Private notes", "PaperTwig / Vexa", "https://word.com"):
+            self.analyse(name)
+        server.apply_analysis(self.snap, "SERVICE — PaperTwig", [])
+        self.assertFalse(self.checks.check_one())
+        self.ai.run.assert_not_called()
+        self.fetch.assert_not_called()
+
+    def test_analysis_cannot_invent_a_link_or_replace_a_screen_resource(self):
+        self.snap["segments"][0]["text"] = "We use SpindleFox."
+        with patch.object(server.FRAMES, "visual_context", return_value=self.url + "/demo"):
+            server.analysis_context(self.snap, self.snap["segments"][0]["text"])
+        server.apply_analysis(self.snap, f"URL — {self.url}/demo\nURL — word.com\nSERVICE — SpindleFox — https://word.com", [])
+        self.assertEqual({i["text"] for i in self.journal.snapshot("m")}, {"SpindleFox", self.url + "/demo"})
+        server.add_link(self.url, "m", "Talk", "screen")
+        self.analyse()
+        self.assertTrue(self.checks.check_one())
+        rows = self.journal.snapshot("m")
+        self.assertEqual([(i["category"], i.get("url")) for i in rows], [("SERVICE", self.url), ("URL", None)])
+        self.assertEqual(len(self.archive.detail("m")["journal"]), 2)
+
+    def test_web_access_is_checked_before_queueing_and_again_on_the_worker(self):
+        self.snap["segments"][0]["text"] = "SpindleFox"
+        self.ai.web_search.return_value = (False, [])
+        self.analyse()
+        self.assertFalse(self.checks.check_one())
+        self.ai.web_search.return_value = (True, [])
+        self.analyse()
+        self.ai.web_search.return_value = (False, [])
+        self.assertTrue(self.checks.check_one())
+        self.ai.run.assert_not_called()
+        self.fetch.assert_not_called()
+
+    def test_sites_and_claims_share_one_worker_and_start_budget(self):
+        self.snap["segments"][0]["text"] = "SpindleFox and LoomStar"
+        self.checks.verify_row = Mock(return_value={"status": "unclear"})
+        self.checks.add(self.snap, [{"claim": "Kites have tails"}])
+        self.analyse()
+        self.analyse("LoomStar")
+        self.checks.idle = lambda: False
+        self.assertFalse(self.checks.check_one())
+        self.checks.idle = lambda: True
+        self.assertTrue(self.checks.check_one())
+        self.assertTrue(self.checks.check_one())
+        self.assertFalse(self.checks.check_one())
+        self.assertEqual(self.ai.run.call_count, 1)
+        self.assertEqual(self.checks.claims("m"), ["Kites have tails"])
+
+    def test_unclear_and_failed_lookups_count_once_across_passes_and_restart(self):
+        self.snap["segments"][0]["text"] = "SpindleFox, WindSpire, LoomStar, SkyStitch."
+        self.ai.run.return_value.text = '{"confidence":"low"}'
+        self.analyse()
+        self.analyse("spindlefox", "PRODUCT")
+        self.assertTrue(self.checks.check_one())
+        with patch.object(server, "JOURNAL", server.MeetingJournal(self.journal.path)):
+            self.analyse()
+            for name in ("WindSpire", "LoomStar", "SkyStitch"):
+                self.analyse(name)
+        self.ai.run.side_effect = TimeoutError()
+        self.assertTrue(self.checks.check_one())
+        self.assertFalse(self.checks.check_one(), "two starts per minute")
+        self.now = 61
+        self.assertTrue(self.checks.check_one())
+        self.assertFalse(self.checks.check_one(), "three per call")
+        self.assertEqual(self.ai.run.call_count, 3)
+        self.assertEqual(self.ai.run.call_args_list[1].args[1].count("WindSpire"), 1)
+        self.fetch.assert_not_called()
+        self.assertFalse(any(row.get("url") for row in self.journal.snapshot("m")))
+
+    def test_stale_queue_and_finished_analysis_never_search_or_change_an_old_report(self):
+        self.snap["segments"][0]["text"] = "SpindleFox"
+        self.analyse()
+        self.assertFalse(FactChecks(self.checks.path).check_one())
+        self.snap.update(live=False, status="finished")
+        self.checks.check_one()
+        self.ai.run.assert_not_called()
+        old = dict(item("SERVICE", "SpindleFox"), source="copilot")
+        server._atomic_json(self.journal.path, {"version": 1, "items": [old]})
+        self.archive.sync_transcript(self.snap)
+        before = self.archive.detail("m")
+        with patch.object(server, "JOURNAL", server.MeetingJournal(self.journal.path)), \
+                patch.object(server.CodexSession, "ask", return_value='SERVICE — SpindleFox\nSITE_CAPTURE: {"name":"SpindleFox"}') as ask:
+            server.rebuild_analysis("m")
+            self.assertNotIn("SITE_CAPTURE", ask.call_args.args[0])
+            self.assertFalse(self.checks.check_one())
+        after = self.archive.detail("m")
+        self.assertEqual(self.archive.source_signature(after), self.archive.source_signature(before))
+        self.assertEqual(after["raw_signature"], before["raw_signature"])
+        self.assertIn("SpindleFox", self.archive._report_html(after, []))
+        self.fetch.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_journal_and_boards_use_only_the_verified_site(self):
+        probe = """
+        const assert = require("node:assert/strict"), read = name => require("fs").readFileSync(name,"utf8");
+        const app = read("app.js"), after = read("after.js"), uiLanguage = "en", callStartIso = () => "";
+        const document = { createElement: tag => ({ tag, children: [], append(...nodes) {this.children.push(...nodes)},
+          querySelector(tag) {return this.children.find(node => node.tag === tag)},
+          get childElementCount() {return this.children.length} }) };
+        const textNode = (tag, cls, textContent) => ({tag, textContent});
+        eval(app.slice(app.indexOf("function journalLinks"), app.indexOf("function renderJournal")));
+        eval(after.slice(after.indexOf("function afterBoard"), after.indexOf("const AFTER_WAITS")));
+        const row = {category:"PRODUCT", text:"SpindleFox", id:"p"};
+        assert.equal(journalLinks(row).querySelector("a"), undefined);
+        const site = {...row, url:"https://spindlefox.example", url_source:"web"};
+        assert.match(journalLinks(site).children[0].textContent, /Service website/);
+        const journal = [site, row];
+        for (const items of [journal, afterBoard({journal}, {}).sites]) {
+          const [group] = productSites(items);
+          assert.equal(group.childElementCount, 1);
+          assert.equal(group.children[0].href, site.url + "/");
+          assert.equal(group.children[0].textContent, site.text);
+        }
+        assert.deepEqual(productSites(afterBoard({journal}, {removed:["journal:p"]}).sites), []);
+        """
+        subprocess.run(["node", "-e", probe], cwd=Path(__file__).parent, check=True, timeout=10)
 
 
 if __name__ == "__main__":
