@@ -3565,10 +3565,8 @@ def after_action(path: str, identity: str, payload: dict, ticket: int | None = N
     else:  # Send again updates a saved CRM note. Retry names only the failed channels (C9).
         from delivery_settings import enabled
         settings = ARCHIVE.delivery_settings.read()
-        channels = [name for name in ("email", "telegram", "drive") if enabled(settings, name)]
+        channels = [name for name in ("email", "telegram", "drive", "twenty") if enabled(settings, name)]
         retry = "channels" in payload
-        if not retry and enabled(settings, "twenty"):
-            channels.append("twenty")
         if retry:
             asked = payload["channels"]
             if not isinstance(asked, list) or any(name not in channels for name in asked):

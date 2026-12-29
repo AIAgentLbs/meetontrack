@@ -145,7 +145,7 @@ class AfterAPITests(unittest.TestCase):
         self.assertEqual(payload["send"]["state"], "sent")
         self.assertEqual({c["at"] for c in payload["send"]["channels"]}, {started})
         self.assertFalse(next(c for c in payload["send"]["channels"] if c["channel"] == "twenty")["can_update"])
-        self.write_report(**sent, twenty_note_id="note-1")
+        self.write_report(**sent, twenty_note_id="note-1", twenty_note_workspace="w")
         self.assertTrue(next(c for c in self.payload()["send"]["channels"] if c["channel"] == "twenty")["can_update"])
 
         # A CRM record the person must choose is never sent on its own: it does not hold "sent".
@@ -324,10 +324,12 @@ class AfterAPITests(unittest.TestCase):
             # Retry sends only what failed (C9).
             self.request("POST", "/api/after/send-again", {"meeting_id": "m1", "channels": ["telegram"]})
             self.assertEqual(calls[1]["channels"], ["telegram"])
-            for wrong in (["twenty"], ["drive"], "telegram"):
+            self.request("POST", "/api/after/send-again", {"meeting_id": "m1", "channels": ["twenty"]})
+            self.assertEqual(calls[2]["channels"], ["twenty"])
+            for wrong in (["drive"], "telegram"):
                 self.assertEqual(self.request("POST", "/api/after/send-again",
                                               {"meeting_id": "m1", "channels": wrong})[0], 400)
-            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls), 3)
 
         with patch.object(server.DELIVERY_RETRY, "submit", side_effect=ValueError("delivery_busy")):
             self.assertEqual(self.request("POST", "/api/after/send-again", {"meeting_id": "m1"}),
@@ -588,6 +590,21 @@ class AfterAPITests(unittest.TestCase):
         with patch.object(self.archive, "deliver", return_value={"mail_status": "sent", "telegram_status": "failed"}):
             retry._run("m1", "s" * 16, {"email", "telegram"}, True, True)
         self.assertEqual(self.stored()["resent_at"], self.now)
+
+    def test_failed_crm_edit_stays_visible_after_mail_succeeds(self):
+        self.archive.after.edit("m1", "summary", "Updated plan.")
+        self.ready_report(mail_status="sent", telegram_status="not_configured", twenty_status="sent",
+                          twenty_note_id="note-1", twenty_note_workspace="w", delivery_started_at=local(self.now - 60))
+        retry = DeliveryRetry(self.archive)
+        with patch.object(self.archive, "deliver", return_value={"mail_status": "sent", "twenty_status": "failed"}):
+            retry._run("m1", "r" * 16, {"email", "twenty"}, True, after=True)
+        self.assertEqual(self.state(), "failed")
+        self.assertEqual([row["status"] for row in self.payload()["send"]["channels"]], ["sent", "failed"])
+        with patch.object(self.archive, "deliver", return_value={"twenty_status": "sent"}) as send:
+            retry._run("m1", "s" * 16, {"email", "twenty"}, True, after=True, retry=True)
+        self.assertEqual(send.call_args.kwargs["channels"], {"twenty"})
+        self.assertEqual(send.call_args.kwargs["previous"]["twenty_note_id"], "note-1")
+        self.assertEqual(self.state(), "sent")
 
     def test_retry_skips_a_channel_that_went_since_the_page_showed_it(self):
         """Retry names the failed channels the page saw; one that an automatic retry sent since is not sent twice (G)."""

@@ -111,9 +111,12 @@ async function functions(browser) {
     return [afterSend({ send: { state: 'edited', channels: [crm('sent', true)] } }).actions,
       afterSend({ send: { state: 'edited', channels: [crm('sent')] } }).actions,
       afterSend({ send: { state: 'failed', channels: [crm('failed')] } }).actions,
+      afterSend({ send: { state: 'failed', channels: [crm('failed', true)] } }).actions,
+      afterSend({ send: { state: 'failed', channels: [crm('unknown', true)] } }).actions,
       afterSend(null).headline];
   });
-  assert.deepEqual(crmOnly, [['send_again'], [], [], 'The report goes by itself once the final transcript is ready, usually in 2-3 minutes.']);
+  assert.deepEqual(crmOnly, [['send_again'], [], [], ['retry'], ['retry'],
+    'The report goes by itself once the final transcript is ready, usually in 2-3 minutes.']);
 
   // An e-mail channel with no address reads plainly, never "e-mail " with nothing after it.
   const noAddress = await page.evaluate(() => {

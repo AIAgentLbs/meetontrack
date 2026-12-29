@@ -74,6 +74,31 @@ def _date(value: str | None) -> datetime | None:
         return None
 
 
+def recording_event(calendar, started_at, ended_at) -> dict | None:
+    """Backfill only: a unique longest overlap covering at least half the recording identifies its guests."""
+    start, end = _date(started_at), _date(ended_at)
+    if not start or not end or not start.tzinfo or not end.tzinfo or end <= start:
+        return None
+    day, last = start.astimezone().date(), end.astimezone().date()
+    seen = set()
+    best, winner = timedelta(), None
+    while day <= last:
+        for event in calendar.for_day(day):
+            if event.get("id") in seen or not _guests(event):
+                continue
+            if event.get("id"):
+                seen.add(event["id"])
+            a, b = _date(event.get("start")), _date(event.get("end"))
+            if not a or not b or not a.tzinfo or not b.tzinfo:
+                continue
+            overlap = min(b, end) - max(a, start)
+            if overlap >= max((end - start) / 2, timedelta(seconds=2), best):
+                winner = event if overlap > best else None
+                best = overlap
+        day += timedelta(days=1)
+    return winner
+
+
 def auto_send_allowed(settings: dict, channel: str, started_at: str | None) -> bool:
     """A channel turned on after the meeting began never sends it on its own (only on request)."""
     boundary = _date(settings.get(channel + "_enabled_at"))
@@ -527,34 +552,27 @@ class MeetingArchive:
                     clean[field] = previous[field]
             if previous != clean:
                 _atomic_json(target, clean)
-                if clean["status"] == "finished" and clean.get("remote_attendees"):
-                    self._save_participants(target, clean["remote_attendees"])
 
-    def _save_participants(self, meeting: Path, guests: list) -> None:
+    def _save_participants(self, meeting: Path, guests: list, source="calendar") -> None:
         """MEETONTRACK-180: past_reports reads calendar guests independently of speaker attribution."""
         path = meeting.with_name("participants.json")
         people = {}
         for guest in guests:
-            if isinstance(guest, str):  # The recorder and attendees_at keep a name or an e-mail.
-                guest = {"email" if "@" in guest else "name": guest}
-            if not isinstance(guest, dict):
-                continue
             person = {key: guest[key].strip() for key in ("name", "email")
                       if isinstance(guest.get(key), str) and guest[key].strip()}
             if person:
                 people.setdefault((person.get("email") or person["name"]).casefold(), person)
         with self.speaker_edits.lock:
             if people and meeting.is_file() and not path.exists():
-                _atomic_json(path, {"source": "calendar", "participants": list(people.values())})
+                _atomic_json(path, {"source": source, "participants": list(people.values())})
 
     def backfill_participants(self, calendar) -> None:
         """One pass over recent calls, off the report and delivery threads."""
         done = self.archive_root / ".participants-backfilled"
-        if done.exists():
+        if done.exists() or not calendar or not calendar.available():
             return
         now = datetime.now().astimezone()
-        available = calendar and calendar.available()
-        complete = available
+        complete = True
         for path in self._meeting_paths():
             if path.with_name("participants.json").exists():
                 continue
@@ -563,20 +581,14 @@ class MeetingArchive:
             if (header.get("status") != "finished" or not start or not start.tzinfo
                     or not now - timedelta(days=90) <= start <= now):
                 continue
-            guests = _json(path, {}).get("remote_attendees") if header["attendee_version"] else []
-            end = _date(header["ended_at"] or header["latest_at"] or header["updated_at"])
-            if not guests and available and end and end.tzinfo and end > start:
-                try:
-                    calls = [e for e in calendar.for_day(start.astimezone().date())
-                             if (a := _date(e.get("start"))) and (b := _date(e.get("end")))
-                             and a.tzinfo and b.tzinfo and a < end and b > start]
-                except CalendarUnavailable:
-                    complete = False
-                    continue
-                if len(calls) == 1:
-                    guests = _guests(calls[0])
-            if isinstance(guests, list) and guests:
-                self._save_participants(path, guests)
+            end = header["ended_at"] or header["latest_at"] or header["updated_at"]
+            try:
+                event = recording_event(calendar, header["started_at"], end)
+            except CalendarUnavailable:
+                complete = False
+                continue
+            if event:
+                self._save_participants(path, _guests(event), "calendar_backfill")
         if complete:
             done.touch()
 
@@ -767,7 +779,7 @@ class MeetingArchive:
             calls = [event for event in self._call_context(detail)[0] if not event.get("note")]
             if len(calls) == 1:
                 self._save_participants(self.archive_root / _safe(meeting_id) / "meeting.json", _guests(calls[0]))
-        self.generate_report(meeting_id, on_request=not recent)
+        self.generate_report(meeting_id, on_request=not recent, automatic=True)
         return True
 
     @_shared_indexes
@@ -792,12 +804,15 @@ class MeetingArchive:
         """The call is recent enough to be sent on its own (and memo-checked)."""
         ended = _date(str(detail.get("ended_at") or ""))
         report = detail.get("report") or {}
+        if report.get("delivery_on_request"):
+            return False
+        if started := _date(report.get("delivery_started_at")):
+            return datetime.now().astimezone() - started.astimezone() <= timedelta(days=self.delivery_retry_days)
         # A final transcript arriving after the window still sends a report that never went out,
         # as the waiting warning promised (MEETONTRACK-118); older history waits for the button.
         return bool(ended and ((datetime.now().astimezone() - ended).total_seconds()
                                <= self.delivery_retry_days * 86400 or (
-            ended >= self._final_wait_from() and not report.get("delivery_started_at")
-            and not report.get("delivery_on_request"))))
+            ended >= self._final_wait_from() and not report.get("delivery_started_at"))))
 
     def report_identity(self, meeting_id: str) -> str:
         """The folder a meeting's report lives in: the last chunk of a continuous call."""
@@ -1229,6 +1244,9 @@ class MeetingArchive:
             if isinstance(participant_context, dict)
             else []
         )
+        backfill = []
+        if participants and participant_context.get("source") == "calendar_backfill":
+            backfill, participants = participants, []
         journal = self._meeting_items("journal", meeting_id)
         frames = self._meeting_items("frames", meeting_id)
         chat = self._meeting_items("meeting_chat", meeting_id)
@@ -1294,10 +1312,8 @@ class MeetingArchive:
                                                     "capture_warnings", "remote_attendees", "logical_interval")}
         if me := recorder_names(result["recording_dir"])[0]:
             saved["me"] = me
-        # A calendar backfill must not make an already delivered report stale.
-        calendar_list = participants and participant_context.get("source") == "calendar"
         result["raw_signature"] = _digest([
-            saved, frames, journal, chat, [] if calendar_list else participants,
+            saved, frames, journal, chat, participants,
             [item for item in result["fact_checks"] if item.get("status") != "checking"],
         ])
         result["final_wait"] = self._final_wait(
@@ -1307,7 +1323,10 @@ class MeetingArchive:
         annotated["fact_checks"] = with_speakers(annotated["fact_checks"], annotated["segments"])  # corrections reach rows
         # Names spelled as the meeting knows them (MEETONTRACK-218); each line keeps original_text.
         annotated["transcript"] = respell_segments(annotated, annotated.pop("segments"), self.glossary)
-        return self._library_detail(annotated)
+        detail = self._library_detail(annotated)
+        if backfill:
+            detail["display_participants"] = backfill
+        return detail
 
     def _final_wait_from(self) -> datetime:
         """Meetings that ended before this are history the final-transcript warning stays quiet
@@ -1494,7 +1513,7 @@ class MeetingArchive:
             return True
         values = [detail.get("title", ""), detail.get("started_at", "")]
         for item in [*detail.get("transcript", []), *detail.get("journal", []),
-                     *detail.get("meeting_chat", []), *detail.get("participants", [])]:
+                     *detail.get("meeting_chat", []), *detail.get("participants", []), *detail.get("display_participants", [])]:
             values.extend(str(item.get(key) or "") for key in ("text", "speaker", "sender", "name"))
         return any(query in str(value).casefold() for value in values)
 
@@ -1613,6 +1632,7 @@ class MeetingArchive:
         if not all(chain):
             return None
         canonical = dict(chain[-1])
+        canonical.pop("display_participants", None)
         canonical["started_at"] = chain[0].get("started_at", "")
         canonical["ended_at"] = chain[-1].get("ended_at", "")
         start = _date(str(canonical["started_at"] or ""))
@@ -1910,7 +1930,8 @@ class MeetingArchive:
         with self.lock:
             return self._report_gates.setdefault(_safe(str(meeting_id)), threading.Lock())
 
-    def generate_report(self, meeting_id: str, *, deliver: bool = True, on_request: bool = False) -> dict:
+    def generate_report(self, meeting_id: str, *, deliver: bool = True, on_request: bool = False,
+                        automatic: bool = False) -> dict:
         """Create (and send) a report; Chrome printing never holds the archive lock.
 
         One job per report folder: chunks of one call share the last chunk's folder.
@@ -1918,7 +1939,7 @@ class MeetingArchive:
         identity = self.report_identity(meeting_id)
         with self.report_gate(identity):
             try:
-                meta = self._generate_report(meeting_id, deliver=deliver, on_request=on_request)
+                meta = self._generate_report(meeting_id, deliver=deliver, on_request=on_request, automatic=automatic)
             except ValueError:
                 raise
             except Exception as exc:
@@ -1997,7 +2018,7 @@ class MeetingArchive:
                 _atomic_json(path, stored)
         return result
 
-    def _generate_report(self, meeting_id: str, *, deliver: bool, on_request: bool) -> dict:
+    def _generate_report(self, meeting_id: str, *, deliver: bool, on_request: bool, automatic: bool) -> dict:
         memo_check = self._memo_check(meeting_id, on_request)
         for attempt in range(3):
             with self.lock:
@@ -2085,9 +2106,16 @@ class MeetingArchive:
                 ready_at = _date(str(meta.get("ready_at") or ""))
                 ready_epoch = ready_at.timestamp() if ready_at else None
                 # Reprinting while a channel is backing off must not send early or reset its counter.
+                drive_only = False
                 if deliver and not previous_report.get("delivery_on_request") and previous_report:
-                    if _delivery_pending(previous_report, _json(self.config_root / "delivery.json", {})):
-                        deliver = _retry_due(meta, datetime.now().astimezone())
+                    settings = _json(self.config_root / "delivery.json", {})
+                    if _delivery_pending(previous_report, settings):
+                        revised = not automatic and previous_report.get("source_signature") not in {None, source_signature}
+                        if not revised and not _retry_due(meta, datetime.now().astimezone()):
+                            # Drive could not attempt an upload until the first PDF became available.
+                            drive_only = bool(previous_report.get("pdf_error") and not pdf_error
+                                              and delivery_enabled(settings, "drive"))
+                            deliver = drive_only
                     elif previous_report.get("drive_status") == "uploaded" and previous_delivery.get("drive_status") == "pending":
                         # A revised Drive copy starts its own retries after a completed delivery.
                         for key in DELIVERY_TIMING:
@@ -2105,7 +2133,8 @@ class MeetingArchive:
                     if sending:
                         self.after.cancel(identity)
                         try:
-                            delivery = self.deliver(detail, meta, previous=previous_delivery)
+                            delivery = self.deliver(detail, meta, previous=previous_delivery,
+                                                    **({"channels": {"drive"}} if drive_only else {}))
                         except Exception as exc:
                             self._record_retry_error(report_dir / "report.json", datetime.now().astimezone(), exc)
                             raise
@@ -2155,7 +2184,7 @@ class MeetingArchive:
                         started = None
                         for key in DELIVERY_TIMING:
                             meta.pop(key, None)
-                    if sending:
+                    if sending and not drive_only:
                         _schedule_retry(meta, checked_at)
                     if started or sending:
                         meta["delivery_started_at"] = started or checked_at.isoformat(timespec="seconds")
@@ -2171,7 +2200,7 @@ class MeetingArchive:
     def _report_meta(self, detail: dict, report_dir: Path, html_path: Path, pdf_path: Path | None, frames: list[dict],
                      source_signature: str, *, deliver: bool, on_request: bool,
                      pdf_error: str = "") -> tuple[dict, dict, dict]:
-        receipts = _json(report_dir / "delivery-receipts.json", {})
+        receipts = self.delivery_receipts(report_dir)
         previous_report = {**(detail.get("report") or {}), **_json(report_dir / "report.json", {}), **receipts}
         previous_delivery = dict(previous_report)
         if (previous_report.get("source_signature") != source_signature
@@ -2183,6 +2212,7 @@ class MeetingArchive:
                 _atomic_json(report_dir / "delivery-receipts.json", receipts)
         meta = {
             **{key: previous_report[key] for key in (*DELIVERY_TIMING, *TWENTY_RECEIPT, "twenty_choice",
+                                                     "twenty_rematch", "twenty_update_status",
                                                      "last_delivery_request", "last_delivery_result", "mail_error",
                                                      "drive_error", "ready_at", "memo_check", "mail_to", "telegram_to")
                if key in previous_report},
@@ -2977,6 +3007,15 @@ class MeetingArchive:
         diagnostics.clear()
         return "uploaded", links
 
+    @staticmethod
+    def delivery_receipts(folder: Path) -> dict:
+        path = folder / "delivery-receipts.json"
+        receipts = _json(path, None)
+        if isinstance(receipts, dict):
+            return receipts
+        # Unreadable receipts may hide a send, including a background CRM match.
+        return {"mail_status": "unknown", "telegram_status": "unknown", "twenty_status": "unknown"} if path.exists() else {}
+
     def deliver(self, detail: dict, report: dict, *, previous: dict | None = None, channels: set[str] | None = None, manual: bool = False) -> dict:
         settings = _json(self.config_root / "delivery.json", {})
         previous = previous or {}
@@ -3001,11 +3040,7 @@ class MeetingArchive:
         has_pdf = attachment.suffix == ".pdf" and attachment.is_file()
         if not has_pdf:
             attachment = source / STANDALONE_REPORT
-        receipts = _json(source / "delivery-receipts.json", None)
-        if receipts is None and (source / "delivery-receipts.json").exists():
-            # Unreadable receipts may hide a send: never repeat it on our own (MEETONTRACK-122).
-            receipts = {"mail_status": "unknown", "telegram_status": "unknown", "twenty_status": "unknown"}
-        receipts = receipts if isinstance(receipts, dict) else {}
+        receipts = self.delivery_receipts(source)
         if not manual:
             previous = {**previous, **receipts}
         held: dict[str, dict] = {}
@@ -3017,6 +3052,8 @@ class MeetingArchive:
             if not source.is_dir():
                 return
             field = next(iter(values))
+            if manual and field == "mail_status" and report.get(field) == "sent" and values[field] != "sent":
+                return  # The job records the resend attempt separately from the original acknowledgement.
             if before:
                 held[field] = {key: receipts.get(key) for key in values}
                 receipts[field] = "unknown"
@@ -3352,10 +3389,12 @@ class MeetingArchive:
         twenty = {key: previous[key] for key in TWENTY_OUTCOME if key in previous}
         if (allowed("twenty") and twenty.get("twenty_status") not in {"sent", "unknown", "skipped"}
                 and (manual or not twenty.get("twenty_note_id") and twenty.get("twenty_status") != "needs_choice")):
+            updating = bool(twenty.get("twenty_note_id"))
             twenty = {key: twenty[key] for key in (*TWENTY_RECEIPT, "twenty_choice") if key in twenty}
-            twenty.update(self._deliver_twenty(detail, settings, twenty,
-                                               lambda: receipt(dict.fromkeys(TWENTY_RECEIPT), before=True)))
-            if "twenty_status" in held:
+            result = self._deliver_twenty(detail, settings, previous,
+                                          lambda: None if updating else receipt(dict.fromkeys(TWENTY_RECEIPT), before=True))
+            twenty.update(result)
+            if "twenty_status" in held or (updating and result["twenty_status"] == "sent"):
                 receipt({key: twenty.get(key) for key in TWENTY_RECEIPT})
         outcome = {
             **twenty,
@@ -3462,6 +3501,7 @@ class MeetingArchive:
                 break
             meta = _json(path, {})
             rematch = (meta.get("twenty_status") == "needs_choice" and not meta.get("twenty_choice")
+                       and not meta.get("twenty_note_id")
                        and meta.get("twenty_rematch") != TWENTY_REMATCH and delivery_enabled(settings, "twenty"))
             # "no_hub" is checked again hourly: the calendar may not have been ready (right after an update), or
             # the hub link is added to the event later; past the window it becomes too_old.
@@ -3479,6 +3519,12 @@ class MeetingArchive:
             if not gate.acquire(blocking=False):
                 continue
             try:
+                if rematch:
+                    receipts = self.delivery_receipts(path.parent)
+                    rematch = (meta == _json(path, {}) and not receipts.get("twenty_note_id")
+                               and receipts.get("twenty_status") not in {"sent", "unknown"})
+                    if not rematch and not outcome:
+                        continue
                 detail = self.report_detail(identity) or {}
                 started = _date(detail.get("started_at"))
                 old = not started or (now - started).days > days

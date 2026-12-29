@@ -103,7 +103,7 @@ const AFTER_WAITS = ["draft", "preparing", "showing", "changes"]; // states in w
 // Once it is being sent nothing can stop it: no Send now, no Do not send.
 const AFTER_ACTIONS = Object.fromEntries(AFTER_WAITS.map(state => [state, ["send_now", "hold"]]));
 Object.assign(AFTER_ACTIONS, { held: ["send_now"], edited: ["send_again"], failed: ["retry"] });
-const AFTER_RESEND = new Set(["email", "telegram", "drive"]);
+const afterCanResend = row => ["email", "telegram", "drive"].includes(row.channel) || (row.channel === "twenty" && row.can_update);
 const AFTER_RETRY = new Set(["failed", "unknown"]); // Retry resends these; "unknown" says it may already have arrived
 
 // The send block: the headline from the server's send state (the gate), the rules, who gets it, what can be done.
@@ -111,7 +111,7 @@ function afterSend(after) {
   const send = after?.send || { state: "draft" };
   const { state } = send;
   const channels = send.channels || [];
-  const resend = channels.filter(row => AFTER_RESEND.has(row.channel) || (row.channel === "twenty" && row.can_update));
+  const resend = channels.filter(afterCanResend);
   // Send again needs a channel it can resend (ruling C11); Retry resends only the failed ones (ruling C9).
   const stuck = state === "edited" ? !resend.length : state === "failed" && !resend.some(row => AFTER_RETRY.has(row.status));
   // The pause is over: the report goes within seconds and a Hold can no longer stop it (final review I1).
@@ -392,7 +392,7 @@ function afterSendBlock(after, send) {
     }
     if (action === "retry") {
       // Retry resends only what failed (ruling C9).
-      const channels = after.send.channels.filter(item => AFTER_RETRY.has(item.status) && AFTER_RESEND.has(item.channel)).map(item => item.channel);
+      const channels = after.send.channels.filter(item => AFTER_RETRY.has(item.status) && afterCanResend(item)).map(item => item.channel);
       row.append(afterButton(t("after.retry"), "", "retry", () => void afterPost("retry", "/api/after/send-again", { channels }, true)),
         afterButton(t("after.channel_settings"), "ql", "settings", openDeliverySettings));
     }

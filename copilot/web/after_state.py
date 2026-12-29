@@ -200,6 +200,12 @@ CHANNELS = (("email", "mail_status"), ("telegram", "telegram_status"),
             ("twenty", "twenty_status"), ("drive", "drive_status"))
 
 
+def channel_status(report, field):
+    if field == "twenty_status" and report.get("twenty_update_status"):
+        return report["twenty_update_status"]
+    return report.get(field)
+
+
 def _iso(epoch: float | None) -> str | None:
     return None if epoch is None else datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="seconds")
 
@@ -230,13 +236,14 @@ def after_payload(archive, meeting_id: str, settings: dict, now: float) -> dict 
         <= archive.delivery_retry_days * 86400
     channels = []
     for name, field in CHANNELS:
-        status = report.get(field)
+        status = channel_status(report, field)
+        saved_note = name == "twenty" and bool(report.get("twenty_note_id"))
         went = status in {"sent", "uploaded"}
         if status == "skipped":
             continue  # MEETONTRACK-291: the person's "No CRM": this call needs no CRM record.
         # The sender's own rule: a channel turned on after the call began does not send it by itself.
         if not enabled(settings, name) or status == "not_configured" or not (
-                went or auto_send_allowed(settings, name, detail.get("started_at"))):
+                went or saved_note or auto_send_allowed(settings, name, detail.get("started_at"))):
             continue
         row = {"channel": name, "to": "", "status": "failed", "at": None, "retry_at": None}
         if went:
@@ -247,7 +254,7 @@ def after_payload(archive, meeting_id: str, settings: dict, now: float) -> dict 
             row["status"] = "needs_choice"
         elif status == "unknown":
             row["status"] = "unknown"  # may already have arrived; never retried on its own (MEETONTRACK-122)
-        elif status != "auth_required" and retrying:
+        elif status != "auth_required" and retrying and not saved_note:
             row["retry_at"] = report.get("delivery_retry_at") or None
         # A delivered row names where it went (recorded then); older deliveries recorded none.
         if name == "email":
@@ -256,7 +263,8 @@ def after_payload(archive, meeting_id: str, settings: dict, now: float) -> dict 
             target = str((report.get("telegram_to") if went else settings.get("telegram_target")) or "")
             row["to"] = "" if target == "me" else target
         elif name == "twenty":
-            row["can_update"] = went and bool(report.get("twenty_note_id"))
+            # Notes from before MEETONTRACK-180 do not say which workspace they are in: never written again.
+            row["can_update"] = saved_note and bool(report.get("twenty_note_workspace"))
             target = report.get("twenty_target")
             row["to"] = str(target.get("name") or "") if isinstance(target, dict) else ""
         channels.append(row)
@@ -279,6 +287,8 @@ def after_payload(archive, meeting_id: str, settings: dict, now: float) -> dict 
         state = "edited" if edited and matches else "sent"
     elif not ready:
         state = "draft"
+    elif matches and any(row.get("can_update") and row["status"] in {"failed", "unknown"} for row in channels):
+        state = "failed"  # A manual edit was already attempted, even inside the automatic send pause.
     elif gate["reason"] == "changes":
         state = "changes"
     elif not matches:

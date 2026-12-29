@@ -10,6 +10,7 @@ the soft delete the `test-note` command uses to clean up after itself.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -31,6 +32,7 @@ PERSON_EMAIL = "emails.primaryEmail"
 PERSON_FIRST = "name.firstName"
 PERSON_LAST = "name.lastName"
 NOTE_BODY = "bodyV2"
+UNCERTAIN_WRITE = {"timeout", "invalid_response", "unreachable", "server_error"}
 TARGET_FIELD = {"opportunity": "targetOpportunityId", "company": "targetCompanyId", "person": "targetPersonId"}
 # Never read or written, whatever the workspace exposes.
 IGNORED_FIELDS = {"salesRepoUrl"}
@@ -142,6 +144,8 @@ class TwentyClient:
         if not key:
             raise ValueError("twenty_key_required")
         self.base = normalize_url(url) + "/rest"
+        # Cloud tenants share a URL. Require the same server and workspace-scoped key, even after rotation.
+        self.workspace = hashlib.sha256(f"{self.base}\0{key}".encode()).hexdigest()
         self._key = key
         self.timeout = timeout
 
@@ -224,32 +228,40 @@ class TwentyClient:
             raise TwentyError("invalid_response")
         return found[0]
 
-    def update_note(self, identity: str, version: str | None, title: str, markdown: str, before_write) -> dict | None:
-        """Only a confirmed deletion permits a replacement (MEETONTRACK-180)."""
+    def update_note(self, identity: str, version: str | None, title: str, markdown: str, before_write,
+                    reconcile: bool) -> dict:
+        """A missing or inaccessible note never authorizes a new one (MEETONTRACK-180)."""
         if not isinstance(identity, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", identity):
             raise TwentyError("invalid_response")
-        try:
-            current = self.get("note", identity)
-        except TwentyError as error:
-            if str(error) == "not_found":
-                return None
-            raise
+        current = self.get("note", identity)
         if current.get("id") != identity:
             raise TwentyError("invalid_response")
         if current.get("deletedAt"):
-            return None
-        # Older receipts have only the id. Only an untouched original is safe then.
-        version = version or current.get("createdAt")
-        if not version or current.get("updatedAt") != version:
+            raise TwentyError("not_found")
+        body = current.get(NOTE_BODY)
+        if (reconcile and current.get("title") == title[:200] and isinstance(body, dict)
+                and body.get("markdown") == markdown):
+            return {"twenty_status": "sent", "twenty_note_updated_at": current.get("updatedAt")}
+        updated = current.get("updatedAt")
+        try:
+            saved, actual = (datetime.fromisoformat(str(value).replace("Z", "+00:00")) for value in (version, updated))
+        except ValueError:
+            raise TwentyError("already_sent") from None
+        if not saved.tzinfo or not actual.tzinfo or actual != saved:
             raise TwentyError("already_sent")
         # Check the version on the write too, in case someone edits after our GET.
-        condition = f"and(id[eq]:{_quote(identity)},updatedAt[eq]:{_quote(version)})"
+        condition = f"and(id[eq]:{_quote(identity)},updatedAt[eq]:{_quote(updated)})"
         before_write()
-        found = records(self._request("PATCH", "/notes", {"filter": condition},
-                                      body={"title": title[:200], NOTE_BODY: {"markdown": markdown}}))
+        try:
+            found = records(self._request("PATCH", "/notes", {"filter": condition},
+                                          body={"title": title[:200], NOTE_BODY: {"markdown": markdown}}))
+        except TwentyError as error:
+            if str(error) in UNCERTAIN_WRITE:
+                return {"twenty_status": "unknown", "twenty_error": str(error)}
+            raise
         if len(found) != 1 or found[0].get("id") != identity:
             raise TwentyError("already_sent")
-        return found[0]
+        return {"twenty_status": "sent", "twenty_note_updated_at": found[0].get("updatedAt")}
 
     def link_note(self, note_id: str, kind: str, identity: str) -> None:
         self._request("POST", "/noteTargets", body={"noteId": note_id, TARGET_FIELD[kind]: identity})
@@ -631,13 +643,11 @@ def deliver(client: TwentyClient, *, meeting_id: str, title: str, started: datet
             outcome["twenty_withheld"] += 1
         note_title = f"{started.strftime('%Y-%m-%d')} {note_title}"
         if note_id := previous.get("twenty_note_id"):
-            if previous.get("twenty_note_workspace", client.base) != client.base:
-                raise TwentyError("already_sent")
-            updated = client.update_note(note_id, previous.get("twenty_note_updated_at"), note_title, markdown, before_write)
-            if updated:
-                return {**outcome, "twenty_status": "sent", "twenty_note_updated_at": updated.get("updatedAt"),
-                        "twenty_note_workspace": client.base}
-            choice = previous.get("twenty_target") or choice
+            if previous.get("twenty_note_workspace") != client.workspace:
+                raise TwentyError("forbidden")
+            updated = client.update_note(note_id, previous.get("twenty_note_updated_at"), note_title, markdown,
+                                         before_write, reconcile=bool(previous.get("twenty_update_status")))
+            return {**outcome, **updated}
         if choice:
             found = {"people": [p["id"] for p in _people(client, attendees)] if choice["object"] != "person" else []}
             target = {"object": choice["object"], "id": choice["id"], "name": str(choice.get("name") or "")[:200]}
@@ -658,12 +668,12 @@ def deliver(client: TwentyClient, *, meeting_id: str, title: str, started: datet
         try:
             created = client.create_note(note_title, markdown)
         except TwentyError as error:
-            if str(error) in {"timeout", "invalid_response", "unreachable", "server_error"}:  # the note may exist
+            if str(error) in UNCERTAIN_WRITE:  # the note may exist
                 return {**outcome, "twenty_status": "unknown", "twenty_error": str(error)}
             raise
         note = created["id"]
         outcome.update(twenty_status="sent", twenty_note_id=note, twenty_note_updated_at=created.get("updatedAt"),
-                       twenty_note_workspace=client.base)
+                       twenty_note_workspace=client.workspace)
         links = [(target["object"], target["id"])]
         if matched.get("company") and target["object"] != "company":
             links.append(("company", matched["company"]))
@@ -676,7 +686,7 @@ def deliver(client: TwentyClient, *, meeting_id: str, title: str, started: datet
                 failed += 1  # The note exists: never create a second one for a missing link.
         if failed:
             outcome["twenty_error"] = "link_partial"
-        if not note_id and target["object"] == "opportunity" and commitments:
+        if target["object"] == "opportunity" and commitments:
             try:
                 fields = client.opportunity_fields()
                 if fields and (fields.get("nextStep") or {}).get("type") == "TEXT":
@@ -687,7 +697,7 @@ def deliver(client: TwentyClient, *, meeting_id: str, title: str, started: datet
         return outcome
     except TwentyError as error:
         status = "auth_required" if str(error) == "auth_expired" else "failed"
-        return {**outcome, "twenty_status": status, "twenty_error": str(error)}
+        return {**outcome, "twenty_status": status, "twenty_error": "forbidden" if str(error) == "not_found" else str(error)}
 
 
 def propose_stage(client: TwentyClient, current: str, transcript: str, planner) -> dict:

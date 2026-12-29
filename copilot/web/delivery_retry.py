@@ -2,6 +2,7 @@
 import re
 import threading
 from datetime import datetime, timezone
+from after_state import CHANNELS, channel_status
 from delivery_settings import read_json, write_json, enabled
 
 
@@ -63,23 +64,27 @@ class DeliveryRetry:
                     if not (pdf or standalone) or not self.archive.report_matches(detail, report):
                         raise ValueError("report_not_ready")
                     settings = self.archive.delivery_settings.read()
-                    if any(not enabled(settings, c) for c in channels):
+                    if after:
+                        channels = {c for c in channels if enabled(settings, c)}
+                    elif any(not enabled(settings, c) for c in channels):
                         raise ValueError("channel_disabled")
-                    fields = {"email": "mail_status", "drive": "drive_status", "telegram": "telegram_status",
-                              "twenty": "twenty_status"}
-                    receipts_path = path.parent / "delivery-receipts.json"
-                    receipts = read_json(receipts_path)
-                    if not receipts and receipts_path.exists() and receipts_path.read_bytes().strip() not in {b"", b"{}"}:
-                        # Unreadable receipts may hide a send: ask before resending (MEETONTRACK-122).
-                        receipts = {"mail_status": "unknown", "telegram_status": "unknown", "twenty_status": "unknown"}
+                    fields = dict(CHANNELS)
+                    receipts = self.archive.delivery_receipts(path.parent)
                     acknowledged = {**report, **receipts}
-                    # Send again updates our note only. A missing id is never permission to create a duplicate.
-                    crm_status = acknowledged.get("twenty_status")
-                    if (crm_status in {"skipped", "unknown"} or (after and crm_status == "needs_choice")
-                            or ((after or crm_status == "sent") and not acknowledged.get("twenty_note_id"))):
+                    sent = {"sent", "uploaded"}
+                    if after and not retry:
+                        # Recheck what After displayed under the same lock as the send.
+                        channels = {c for c in channels if channel_status(report, fields[c]) in sent
+                                    and channel_status(acknowledged, fields[c]) in sent}
+                    elif retry:
+                        waiting = {None, "not_configured", "waiting_for_end", "pending", "needs_choice", "skipped"}
+                        channels = {c for c in channels if channel_status(report, fields[c]) not in sent | waiting
+                                    and (c == "twenty" or acknowledged.get(fields[c]) not in sent)}
+                    crm_status = channel_status(acknowledged, "twenty_status")
+                    note_id = acknowledged.get("twenty_note_workspace") and acknowledged.get("twenty_note_id")
+                    if (crm_status == "skipped" or (after and crm_status == "needs_choice")
+                            or ((after or crm_status in {"sent", "unknown"}) and not note_id)):
                         channels.discard("twenty")
-                    if retry:  # After's Retry: a channel sent since the page showed it is not sent twice (C9)
-                        channels = {c for c in channels if acknowledged.get(fields[c]) not in {"sent", "uploaded"}}
                     if not channels:
                         raise _Nothing
                     if not confirm and any(acknowledged.get(fields[c]) in {"sent", "uploaded", "unknown"} for c in channels):
@@ -93,20 +98,33 @@ class DeliveryRetry:
                     # trigger an unconfirmed automatic duplicate on restart.
                     report["last_delivery_request"] = request
                     report["last_delivery_result"] = {"state": "outcome_unknown"}
-                    if "email" in channels:
+                    if "email" in channels and acknowledged.get("mail_status") != "sent":
                         report["mail_status"] = "unknown"
                     if "telegram" in channels:
                         report["telegram_status"] = "unknown"
                     if "twenty" in channels:
-                        report["twenty_status"] = "unknown"
+                        if note_id:
+                            if retry or crm_status in {"unknown", "failed"}:
+                                previous["twenty_update_status"] = channel_status(report, "twenty_status")
+                            report["twenty_note_id"] = note_id
+                            report["twenty_update_status"] = "unknown"
+                        else:
+                            report["twenty_status"] = "unknown"
                     write_json(path, report)
                     delivery = self.archive.deliver(detail, {**report, "pdf_path": str(pdf or "")},
                                                     previous=previous, channels=channels, manual=True)
                     report.update(delivery)
-                    if ("twenty" in channels and crm_status == "sent"
-                            and delivery.get("twenty_status") == "failed"):
-                        # Like Drive, the previous copy still exists. Keep the failed update in the job.
-                        report.update({key: value for key, value in acknowledged.items() if key.startswith("twenty_")})
+                    if ("email" in channels and acknowledged.get("mail_status") == "sent"
+                            and delivery.get("mail_status") != "sent"):
+                        report.update(mail_status="sent", gmail_message_id=acknowledged.get("gmail_message_id"))
+                    if "twenty" in channels and note_id:
+                        if delivery.get("twenty_status") == "sent":
+                            report.pop("twenty_update_status", None)
+                            report.pop("twenty_error", None)
+                        else:
+                            # The original delivery still stands. Only the edit needs a retry.
+                            report["twenty_update_status"] = delivery.get("twenty_status", "failed")
+                            report["twenty_status"] = "sent"
                     if ("drive" in channels and acknowledged.get("drive_status") == "uploaded"
                             and delivery.get("drive_status") != "uploaded"):
                         # The job describes this failure, the report still points to the earlier upload.

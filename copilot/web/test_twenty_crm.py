@@ -281,7 +281,7 @@ class TwentyClientTests(unittest.TestCase):
         self.assertEqual(fake.methods("PATCH"), [])
         self.assertEqual(len(fake.methods("POST", "/notes")), 1)
 
-    def test_resend_recreates_only_a_missing_note_at_the_saved_target(self):
+    def test_resend_refuses_missing_or_unverified_note(self):
         fake = FakeCRM()
         sent, _ = self.deliver(fake, choice={"object": "company", "id": "c1"})
         fake.calls.clear()
@@ -294,16 +294,24 @@ class TwentyClientTests(unittest.TestCase):
         self.assertEqual(fake.methods("POST"), [])
         fake.fail = {}
         fake.note = None
+        self.assertEqual(self.deliver(fake, previous={"twenty_note_id": "note-1"})[0]["twenty_status"], "failed")
         result, before = self.deliver(fake, previous={**sent, "twenty_note_id": "deleted"})
-        self.assertEqual((result["twenty_note_id"], before), ("note-1", [1]))
-        self.assertEqual(len(fake.methods("POST", "/notes")), 1)
-        self.assertEqual(fake.methods("POST", "/noteTargets")[0][3]["targetCompanyId"], "c1")
+        self.assertEqual((result["twenty_status"], result["twenty_note_id"], before), ("failed", "deleted", []))
+        fake.calls.clear()
+        for workspace in (None, "https://crm.example.com/rest"):
+            result, _ = self.deliver(fake, previous=dict(sent, twenty_note_workspace=workspace))
+            self.assertEqual(result["twenty_status"], "failed")
+        other = TwentyClient("https://crm.example.com", KEY + "-other")
+        other._request = fake
+        with patch.object(self, "client", return_value=other):
+            self.assertEqual(self.deliver(fake, previous=sent)[0]["twenty_status"], "failed")
+        self.assertEqual(fake.calls, [])
 
-    def test_legacy_unedited_note_and_an_edit_racing_the_patch(self):
+    def test_equivalent_timestamp_and_an_edit_racing_the_patch(self):
         fake = FakeCRM()
-        self.deliver(fake, choice={"object": "company", "id": "c1"})
-        legacy = {"twenty_note_id": "note-1"}
-        result, _ = self.deliver(fake, previous=legacy)
+        original, _ = self.deliver(fake, choice={"object": "company", "id": "c1"})
+        fake.note.update(updatedAt="2026-11-11T12:00:00.000+00:00")
+        result, _ = self.deliver(fake, previous=original)
         self.assertEqual(result["twenty_status"], "sent")
         self.assertEqual(result["twenty_note_updated_at"], fake.note["updatedAt"])
         def edit():
