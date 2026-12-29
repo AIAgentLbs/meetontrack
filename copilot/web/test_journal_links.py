@@ -115,6 +115,13 @@ class JournalLinkCaptureTests(unittest.TestCase):
         rows.append({"text": "label.com", "confidence": .99, "y": .88})
         self.assertEqual(server.extract_observed_urls(rows), [*explicit, "https://docs.google.com"])
 
+    def test_punctuated_email_hosts_and_at_paths(self):
+        path = "https://kite.example/people/team@flock.io"
+        rows = [{"confidence": .97, "text": text} for text in
+                ("<info@flock.io>", "(help@wing.dev)", "mail:note@leaf.app", path)]
+        self.assertEqual(server.extract_observed_urls(rows),
+                         ["https://flock.io", "https://wing.dev", "https://leaf.app", path])
+
     def test_capture_adds_one_card_per_link_and_no_call_links(self):
         with patch.object(server, "JOURNAL", self.journal):
             server.capture_mentions(f"Анкета {FORM} звонок https://meet.google.com/abc-defg-hij "
@@ -233,6 +240,56 @@ class SpokenSiteTests(unittest.TestCase):
         answer = 'SITE_CAPTURE: {"name": "Noticeboard"}'
         self.assertEqual(server.spoken_products(self.snap, answer, []), ["Noticeboard"])
 
+    def test_structured_stems_and_whole_names_in_running_text(self):
+        self.snap.update(started_at="2026-10-22T10:00:00+02:00", remote_attendees=["Тавел Флюмов", "x@birch.example"])
+        server.PLANS.calendar = Mock()
+        server.PLANS.calendar.cached_calls.return_value = [{"title": "Glimmer Bud", "description": "Review Moon Reed"}]
+        server.PLANS.snapshot.return_value = {"memo_markdown": "Meet on Tuesday with ChalkLeaf."}
+        server.PLANS.source_context.return_value = "Use Wind and Paper. Keep Frost Seed local."
+        crm = '[CRM]\n[{"type":"person","name":"Лавел"},{"type":"company","name":"Cloud Fern"},' \
+              '{"type":"note","excerpt":"Pitch to DriftBell"}]'
+        self.enterContext(patch.object(server.TWENTY_CONTEXT, "_results", {"m": (0, crm)}))
+        server._atomic_json(server.MANIFEST_FILE, {"repositories": [{"name": "my-ai-dev-kit"}]})
+        blocked = ["Тавлу", "Лавлу", "Cloud Tools", "Glimpse", "Birchwood", "MyAIDevKit", "MoonReed",
+                   "Chalk Leaf", "FrostSeed", "Drift Bell"]
+        allowed = ["Kite Meet", "Wind Chime", "Pitch Box", "Moon Beam", "Glisten", "BirdSeed", "Chalk"]
+        self.snap["segments"][0]["text"] = ", ".join(blocked + allowed)
+        self.assertEqual(server.public_products(self.snap, blocked + allowed, []), allowed)
+
+    def test_speech_cues_target_the_named_entity_across_segments(self):
+        for lines, allowed in [
+                (["Our internal code name is", "SpindleFox."], False),
+                (["Our client is", "SpindleFox."], False),
+                (["SpindleFox is a client."], False),
+                (["Codename SpindleFox."], False),
+                (["SpindleFox — внутренний сервис."], False),
+                (["The client uses SpindleFox."], True),
+                (["We use SpindleFox for internal chat."], True),
+                (["Наш клиент — Ледовей, он использует SpindleFox."], True)]:
+            with self.subTest(lines=lines):
+                self.snap["segments"] = [{"source": "system", "text": text} for text in lines]
+                self.assertEqual(server.public_products(self.snap, ["SpindleFox"], []),
+                                 ["SpindleFox"] if allowed else [])
+
+    def test_final_report_blocks_the_entire_late_live_answer(self):
+        from test_state_poll import response
+        risk = self.journal.add("RISK", "Missing materials", "m", "Talk", "copilot")
+        before = self.journal.path.read_bytes()
+
+        def finish(*args, **kwargs):
+            server._atomic_json(server.REPORTS_ROOT / "m/report.json", {"mail_status": "sent", "drive_status": "pending"})
+            return ('SERVICE — SpindleFox\nPRODUCT — MistWing\nFACT — The kite is blue\n'
+                    'SITE_CAPTURE: {"name":"SpindleFox"}\nSIGNAL_UPDATE: ' +
+                    json.dumps({"id": risk["id"], "status": "resolved", "evidence": "Private notes on SpindleFox."}))
+
+        with patch.object(server, "COPILOT") as copilot, patch.object(server.REBUILDS, "analysed"):
+            copilot.ask.side_effect = finish
+            raw = response("POST", "/api/analyze", body={"force": True})
+        self.assertIn(b" 200 ", raw.splitlines()[0])
+        copilot.ask.assert_called_once()
+        self.assertEqual(self.journal.path.read_bytes(), before)
+        self.assertFalse(self.checks.check_one())
+
     def test_late_queue_and_bookkeeping_leave_report_signatures_unchanged(self):
         self.journal.add("SERVICE", "SpindleFox", "m", "Talk", "copilot")
         before = self.journal.path.read_bytes()
@@ -337,16 +394,26 @@ class SpokenSiteTests(unittest.TestCase):
         self.ai.run.assert_not_called()
 
     def test_one_verified_card_across_categories(self):
+        from test_state_poll import request
         self.journal.add("SERVICE", "SpindleFox", "m", "Talk", "transcript")
         self.analyse("spindlefox", "PRODUCT")
         self.assertTrue(self.checks.check_one())
         self.analyse("SPINDLEFOX")
-        for rows in (self.journal.snapshot("m"), self.archive.detail("m")["journal"]):
+        self.assertEqual(len(self.archive.detail("m")["journal"]), 3)
+        for rows in (self.journal.snapshot("m"), request("GET", "/api/archive/m")["meeting"]["journal"]):
             row, = rows
             self.assertEqual(row["url"], self.url)
         verified = dict(item("PRODUCT", "Spindle-Fox"), url=self.url, url_source="web")
         self.assertEqual(collapse_links([item("SERVICE", "Spindle Fox"), verified,
                                          item("SERVICE", "SpindleFox")]), [verified])
+
+    def test_plus_and_hash_keep_verified_site_on_the_right_card(self):
+        for name in ("SpindleFox+", "SpindleFox#"):
+            self.journal.add("PRODUCT", name, "m", "Talk", "transcript")
+        self.analyse()
+        self.assertTrue(self.checks.check_one())
+        self.assertEqual({row["text"]: row.get("url") for row in self.journal.snapshot("m")},
+                         {"SpindleFox+": None, "SpindleFox#": None, "SpindleFox": self.url})
 
     def test_chat_strips_site_protocol_before_journalling(self):
         from test_state_poll import response

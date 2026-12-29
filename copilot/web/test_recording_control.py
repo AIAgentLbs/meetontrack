@@ -670,8 +670,10 @@ class RecordingRoutesTests(unittest.TestCase):
         stubs = {name: mock.MagicMock() for name in (
             "FRAMES", "ARCHIVE", "COPILOT", "REPOSITORIES", "PLANS", "JOURNAL", "MEETING_CHAT", "UPDATES",
             "RECOGNITION_GUARD", "interface_preferences", "fact_check_state", "repository_count")}
-        for name in ("FRAMES", "COPILOT", "PLANS", "JOURNAL", "MEETING_CHAT", "UPDATES"):
+        for name in ("FRAMES", "COPILOT", "PLANS", "MEETING_CHAT", "UPDATES"):
             stubs[name].snapshot.return_value = None
+        stubs["JOURNAL"].snapshot.return_value = []
+        stubs["FRAMES"].ingest_artifacts.return_value = []
         for name in ("interface_preferences", "fact_check_state", "repository_count"):
             stubs[name].return_value = None
         stubs["ARCHIVE"].display_title.return_value = ""

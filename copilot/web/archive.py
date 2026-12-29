@@ -1187,7 +1187,7 @@ class MeetingArchive:
             "transcript": segments,
             "speaker_names": snapshot.get("speaker_names", {}),
             "capture_warnings": list(snapshot.get("capture_warnings") or []),
-            "journal": collapse_links(sorted(journal, key=lambda i: str(i.get("created_at") or ""))),
+            "journal": collapse_links(sorted(journal, key=lambda i: str(i.get("created_at") or "")), merge_names=False),
             "frames": sorted(frames, key=lambda i: str(i.get("captured_at") or "")),
             "meeting_chat": sorted(chat, key=lambda i: str(i.get("captured_at") or "")),
             "fact_checks": sorted((i for i in self.fact_checks if str(i.get("meeting_id")) == meeting_id),
@@ -1536,7 +1536,7 @@ class MeetingArchive:
         canonical["journal"] = collapse_links(self._dedupe_items(
             [entry for item in chain for entry in item.get("journal", [])],
             "created_at",
-        ))
+        ), merge_names=False)
         canonical["frames"] = self._dedupe_items(
             [entry for item in chain for entry in item.get("frames", [])],
             "captured_at",
@@ -3956,7 +3956,7 @@ class MeetingArchive:
         started = _date(detail["started_at"])
         date_label = started.astimezone().strftime("%d.%m.%Y %H:%M") if started else "—"
         duration = _fmt_seconds(detail["duration_seconds"])
-        groups = self._journal_groups(detail)
+        groups = self._journal_groups({**detail, "journal": collapse_links(detail.get("journal", []))})
 
         labels = {
             "FACT": "Факты", "CONTRADICTION": "Противоречия", "HISTORY": "История",

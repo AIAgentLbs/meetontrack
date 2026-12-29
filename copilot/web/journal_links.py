@@ -36,7 +36,7 @@ def call_link(host: str, path: str = "") -> bool:
 
 
 def site_key(name: str) -> str:
-    return re.sub(r"[\W_]", "", name.casefold().replace("ё", "е"))
+    return re.sub(r"[^\w+#]|_", "", name.casefold().replace("ё", "е"))
 
 
 def _parts(raw: str, *, structured=False) -> tuple[str, str] | None:
@@ -60,13 +60,14 @@ def _ocr_variant(a: str, b: str) -> bool:
     )
 
 
-def collapse_links(items: list[dict]) -> list[dict]:
+def collapse_links(items: list[dict], *, merge_names=True) -> list[dict]:
     """Chronological items in, same order out, without call links and repeated links.
 
     A repeated link (same host and path, or one OCR misread apart when either
     side was read from the screen) keeps its earliest card, unless a later
     single-link card adds a label or verifies a product site. A card with several
-    links stays while any of them is new. Other items pass through untouched.
+    links stays while any of them is new. Merge named cards only for display,
+    since released reports signed both the SERVICE and PRODUCT rows.
     """
     kept: list[dict] = []
     mentions = {}
@@ -82,7 +83,7 @@ def collapse_links(items: list[dict]) -> list[dict]:
         own = list(dict.fromkeys(parts for parts in links if not call_link(*parts)))
         if links and not own:
             continue
-        if item.get("category") in {"PRODUCT", "SERVICE"} and (verified or not own):
+        if merge_names and item.get("category") in {"PRODUCT", "SERVICE"} and (verified or not own):
             key = site_key(text)
             if key in mentions:
                 if not verified or mentions[key].get("url_source") == "web":
@@ -112,5 +113,7 @@ def collapse_links(items: list[dict]) -> list[dict]:
             if not group:
                 groups.append((host, [(path, ocr)], len(kept)))
         kept.append(item)
+    if not mentions:
+        return kept
     return [item for item in kept if item.get("category") not in {"PRODUCT", "SERVICE"}
             or mentions.get(site_key(str(item.get("text", ""))), item) is item]

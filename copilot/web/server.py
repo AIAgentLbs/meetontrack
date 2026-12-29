@@ -56,7 +56,7 @@ from delivery_retry import DeliveryRetry
 from release_updates import RECORDING, ReleaseUpdates, installed_release
 from summary_rewrite import SummaryRewrites
 import library_ask
-from respell import glossary_hint, meeting_names, original_segments, respell_segments
+from respell import glossary_hint, original_segments, respell_segments
 import mcp_server
 import markdown_export
 from question_quality import register_question, useful_question
@@ -666,7 +666,7 @@ def extract_observed_urls(observations: list[dict], segments=(), window=None) ->
     for item in observations:
         text = redact_sensitive_urls(str(item.get("text", ""))).strip()
         # Match an email's whole host without keeping the mailbox. Keep the original offsets.
-        for match in URL_RE.finditer(re.sub(r"(?<!\S)([\w.+-]+)@", r"\1 ", text)):
+        for match in URL_RE.finditer(re.sub(r"(?<!\S)([^\s/@]*[\w.+-])@", r"\1 ", text)):
             raw = match[0]
             before, after = text[:match.start()], text[match.end():]
             if re.match(r"[\w@-]|\.[\w-]", after) or before.endswith((".", "-")):
@@ -855,7 +855,7 @@ class MeetingJournal:
             ):
                 return None
             if category in LINK_CATEGORIES and item not in collapse_links(
-                [existing for existing in self.items if existing.get("meeting_id") == meeting_id] + [item]
+                [existing for existing in self.items if existing.get("meeting_id") == meeting_id] + [item], merge_names=False
             ):
                 return None  # A call link, or a link this meeting already shows.
             self.items.append(item)
@@ -3369,27 +3369,31 @@ def public_products(snap: dict, names: list[str], chat: list[dict]) -> list[str]
     if not names:
         return []
     segments = snap["segments"]
-    private = [snap["meeting"], *meeting_names(snap, segments), *ARCHIVE.meeting_owners(snap),
-               *snap.get("speaker_names", {}).values(),
-               *(s.get("speaker_label") for s in segments), *(m.get("sender") for m in chat)]
+    private = [snap["meeting"]]
+    texts = []
+    people = [*ARCHIVE.meeting_owners(snap), *snap.get("speaker_names", {}).values(),
+              *(s.get("speaker") for s in segments), *(s.get("speaker_label") for s in segments),
+              *(m.get("sender") for m in chat)]
     participants = archive_json(ARCHIVE.archive_root / archive_safe(snap["meeting_id"]) / "participants.json", {})
-    people = list(snap.get("remote_attendees") or [])
+    people.extend(snap.get("remote_attendees") or [])
     people.extend(snap.get("participants") or [])
     people.extend(participants.get("participants") or [])
     for frame in FRAMES._poll_frames(snap["meeting_id"]):
-        private.extend(frame.get("participant_labels") or [])
-        private.append(frame.get("speaker"))
+        people.extend(frame.get("participant_labels") or [])
+        people.append(frame.get("speaker"))
     if PLANS.calendar and (started := parse_timestamp(snap.get("started_at"))):
         for event in PLANS.calendar.cached_calls(started.astimezone().date()):
             private.append(event.get("title"))
+            texts.append(event.get("description"))
             people.extend(event.get("attendees", []))
             people.append(event.get("organizer", {}))
+    person_names = []
     for person in people:
         if isinstance(person, dict):
-            private.extend([person.get("name"), person.get("email")])
-        else:
-            private.append(person)
-    texts = []  # running text: a whole-name match only, or common words would block most products
+            private.append(person.get("email"))
+            person = person.get("name")
+        if person:
+            (private if "@" in person else person_names).append(person)
     if plan := PLANS.snapshot(snap):
         private.append(plan.get("title"))
         texts.extend(plan.get(field) for field in ("intro", "memo_markdown", "talk_track_markdown", "links"))
@@ -3400,13 +3404,20 @@ def public_products(snap: dict, names: list[str], chat: list[dict]) -> list[str]
     # Only the CRM context already read for this analysis. Never start a contact search for a product.
     with TWENTY_CONTEXT._lock:
         crm = TWENTY_CONTEXT._results.get(snap["meeting_id"], (0, ""))[1]
+    try:
+        records = json.loads(crm.rsplit("\n", 1)[-1]) if crm else []
+    except ValueError:
+        records = []
     texts.append(crm)
-    private.extend(re.findall(r'"name"\s*:\s*"([^"]+)"', crm))
+    for record in records:
+        if record.get("type") == "person":
+            person_names.append(record.get("name"))
+        elif record.get("type") == "company":
+            private.extend([record.get("name"), record.get("domain")])
+        elif isinstance(record.get("company"), dict):
+            private.append(record["company"].get("name"))
     for line in segments:
-        private.extend([spoken_name(line["text"]), *dialogue_address_names(line["text"])])
-        if re.search(r"(?i)\b(?:internal|code[- ]?name|внутренн\w*|кодово\w*)\b", line["text"]):
-            texts.append(line["text"])
-        texts.extend(re.findall(r"(?i)(?:\w+\W+){0,4}\b(?:clients?|customers?|клиент\w*|заказчик\w*)\b(?:\W+\w+){0,4}", line["text"]))
+        person_names.extend([spoken_name(line["text"]), *dialogue_address_names(line["text"])])
     # The active selection can omit the user's own repository. Visibility is unknown, so exclude both catalogs.
     for catalog in (REPOSITORIES.payload(), REPOSITORIES._read_payload(MANIFEST_FILE)):
         for repo in catalog.get("repositories", []):
@@ -3423,11 +3434,19 @@ def public_products(snap: dict, names: list[str], chat: list[dict]) -> list[str]
         return re.findall(r"[^\W_]+", str(value or "").casefold().replace("ё", "е").translate(latin))
 
     blocked = set()
-    for value in [*private, *texts]:
-        words = tokens(value)
-        blocked.update("".join(words[i:i + size]) for size in (1, 2, 3) for i in range(len(words)))
-    stems = {word for value in private for word in tokens(value) if len(word) >= 4}
-    prefixes = {word[:4] for word in stems}
+    stems = set()
+    for values, size in ((person_names, 3), (private, 4)):
+        for value in values:
+            words = tokens(value)
+            blocked.update(words)
+            blocked.add("".join(words))
+            stems.update(word[:size] for word in words if len(word) >= size)
+    # In prose only a complete name counts, with or without spaces between its letters.
+    context = "\n".join(" ".join(tokens(text)) for text in texts)
+    speech = " ".join(s["text"] for s in segments if s.get("source") in {"microphone", "system"}
+                      and not s.get("provisional"))
+    cue = (r"\b(?:client|customer|code[- ]?name|internal(?: (?:project|service|tool|product))?"
+           r"|клиент\w*|заказчик\w*|кодово\w* (?:имя|название)|внутренн\w*(?: (?:проект|сервис|продукт))?)\b")
     result = []
     for name in names:
         if not (3 <= len(name) <= 48 and re.fullmatch(r"[^\W\d_][^\W_]*(?:[ -][^\W_]+){0,2}", name)):
@@ -3435,24 +3454,29 @@ def public_products(snap: dict, names: list[str], chat: list[dict]) -> list[str]
         words = tokens(name)
         key = "".join(words)
         if (not key or blocked.intersection([key, *words])
-                or prefixes.intersection(word[:4] for word in [key, *words]) or any(word in key for word in stems)
+                or any(word[:3] in stems or word[:4] in stems for word in [key, *words])
+                or any(word in key for word in blocked if len(word) >= 4)
+                or re.search(r"\b" + " *".join(key) + r"\b", context)
                 or " " in name and not all(w[0].isupper() or w[0].isdigit() for w in name.split())):
             continue
-        pattern = re.compile(r"(?<![\w@/.-])" + re.escape(name) + r"(?![\w@/-]|\.\w)", re.I)
-        if any(s.get("source") in {"microphone", "system"} and not s.get("provisional") and pattern.search(s["text"])
-               for s in segments):
+        pattern = r"(?<![\w@/.-])" + re.escape(name) + r"(?![\w@/+#-]|\.\w)"
+        if re.search(pattern, speech, re.I) and not re.search(
+                rf'{cue}(?:\s+(?:is|called|named|это))?[\s:—–"«-]+{pattern}'
+                rf'|{pattern}["»\s]*(?:is|это|[—–-])\s*(?:(?:a|an|our|наш)\s+)?{cue}', speech, re.I):
             result.append(name)
     return result
 
 
 def apply_analysis(snap: dict, answer: str, chat: list[dict]) -> str:
     """Send one analysis answer to Call overview: plan, journal, questions, fact checks."""
+    signal_answer = strip_protocol(answer)
+    live = snap.get("live") and snap.get("status") == "recording"
+    if live and final_report(snap["meeting_id"]):
+        return signal_answer or "НЕТ НОВОГО СИГНАЛА"
     PLANS.apply_analysis(snap, answer)
     JOURNAL.apply_analysis(snap, answer, chat)
     JOURNAL.capture_questions(snap, answer)
     FACT_CHECKS.add(snap, parse_claims(answer, {**snap, "meeting_chat": chat}))
-    signal_answer = strip_protocol(answer)
-    live = snap.get("live") and snap.get("status") == "recording"
     JOURNAL.add_answer(signal_answer, snap["meeting_id"], snap["meeting"],
                        snap.get("observed_urls", ()) if live else None)
     if live and (names := spoken_products(snap, answer, chat)) and AI.web_search()[0]:
@@ -4177,8 +4201,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 detail["call_plan"] = _archive_plan(detail)
                 detail["analysis_rebuild"] = rebuild_state(str(detail.get("meeting_id") or ""), detail)
-                if detail.get("report"):
-                    detail["journal"] = collapse_links(detail["journal"] + frame_links(detail["frames"]))
+                recovered = frame_links(detail["frames"]) if detail.get("report") else []
+                detail["journal"] = collapse_links(detail["journal"] + recovered)
                 for frame in detail["frames"]:
                     frame["url"] = f"/api/archive/frame/{frame.get('id', '')}"
                 self._json({"ok": True, "meeting": detail})
