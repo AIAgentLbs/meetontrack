@@ -3191,10 +3191,13 @@ def analysis_question(snap: dict, context: str) -> tuple[str, str]:
         "вопрос пользователя к Copilot, риторический вопрос или подготовку за вопрос собеседника. "
         "OBJECTION — выраженное возражение, RISK — риск."
     ) + SPEAKABLE_RULE
-    if MeetingArchive.is_talk(snap.get("segments", [])):
+    if "is_talk" not in snap:
+        snap["is_talk"] = MeetingArchive.is_talk(snap.get("segments", []))
+    if snap["is_talk"]:
         question += (
-            "\nВ этом докладе выдели как FACT основные тезисы из текущего фрагмента и темы вопросов и ответов. "
-            "Передай суть ответов только там, где они прозвучали. Пропусти приветствия и прощания."
+            "\nДля сводки всего доклада выдели сначала тезисы из этого фрагмента (каждый отдельным FACT), "
+            "затем темы вопросов и ответов. Вопросы к гостю — general. Передай только прозвучавшие ответы. "
+            "Пропусти приветствия, организационные реплики, переход к вопросам и прощания."
         )
     live_items = [item for item in JOURNAL.snapshot(snap["meeting_id"])
                   if item.get("category") in JOURNAL.ACTIONABLE

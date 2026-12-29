@@ -66,10 +66,25 @@ class RecorderNoteTests(unittest.TestCase):
                                        "answer": "Only in winter.", "reply": "Invented suggestion."})
         summary = self.archive.report_summary(self.detail)
         self.assertEqual(summary[:2], ["Early thesis.", "Middle thesis."])
-        self.assertIn("Only in winter.", summary[2])
-        self.assertNotIn("Invented suggestion.", summary[2])
+        self.assertEqual(summary[-1], "Any limits? Only in winter.")
+        self.assertNotIn("Invented suggestion.", " ".join(summary))
+        self.assertNotIn("Goodbye.", summary)
         self.detail["after_edits"] = {"summary": "Reviewed."}
         self.assertEqual(self.archive.report_summary(self.detail), ["Reviewed."])
+
+    def test_questions_do_not_displace_a_thesis_or_truncate_each_other(self):
+        points = ["El suelo retiene agua.", "La arena drena rápido.", "La sombra reduce la evaporación."]
+        questions = [{"category": "OPEN_QUESTION", "question": "¿Cuándo regar?", "answer_quote": "Al amanecer."},
+                     {"category": "INCOMING_QUESTION", "text": "¿Dónde plantar?", "answer": "En la sombra."}]
+        self.detail.update(transcript=[{"source": "system", "voice_id": "remote-1", "text": " ".join(points) * 100}],
+                           journal=[{"category": "FACT", "text": p} for p in points] + questions +
+                                   [{"category": "DECISION", "text": "Pasemos a las preguntas."}])
+        expected = points + ["¿Cuándo regar? Al amanecer.", "¿Dónde plantar? En la sombra."]
+        self.assertEqual(self.archive.report_summary(self.detail), expected)
+        (self.recording / "summary.md").write_text(
+            "## Tema\nAgua\n## Ideas\n- " + "\n- ".join(points) + "\n## Decisiones\n- Cerrar la sala.\n")
+        self.detail["journal"] = questions
+        self.assertEqual(self.archive.report_summary(self.detail), expected)
 
     def test_named_and_unnamed_lines_of_one_voice_count_towards_the_same_talk(self):
         voice = {"source": "system", "voice_id": "remote-1", "text": "a" * 4000}
@@ -92,13 +107,15 @@ class RecorderNoteTests(unittest.TestCase):
                                       "recording_dir": str(directory),
                                       "transcript": [{"source": "microphone", "text": point * 200}]}
         pieces["call"].update(remote_attendees=["Tavi Quill"], capture_warnings=[{"reason": "system-audio-lost"}])
-        with patch.object(self.archive, "detail", side_effect=pieces.get), \
+        with patch.object(MeetingArchive, "_speech", wraps=MeetingArchive._speech) as measure, \
+                patch.object(self.archive, "detail", side_effect=pieces.get), \
                 patch.object(self.archive, "_continuous_chain", return_value=list(pieces.values())):
             detail = self.archive.report_detail("later")
-        people, main = self.archive._front_participants(detail)
+            people, main = self.archive._front_participants(detail)
+            self.assertEqual(self.archive.report_summary(detail), ["Opening thesis.", "Second thesis."])
+            measure.assert_called_once_with(detail["transcript"])
         self.assertEqual([p["name"] for p in people], ["Tavi Quill"])
         self.assertEqual(main, "Не определен по записи")
-        self.assertEqual(self.archive.report_summary(detail), ["Opening thesis.", "Second thesis."])
 
     def test_report_waits_briefly_for_the_note(self):
         self.assertFalse(self.archive._summary_wait(self.detail), "no summarizer, no wait")

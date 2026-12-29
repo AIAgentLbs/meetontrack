@@ -5,6 +5,7 @@ import json
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,28 @@ SEGMENTS = [{"id": f"s{n}", "timestamp": f"2026-10-28T13:{n // 60:02d}:{n % 60:0
              "text": f"Реплика номер {n}: обсуждаем пилот, сроки и бюджет проекта по поставкам"} for n in range(2684)]
 DETAIL = {"meeting_id": "m-archived", "title": "Встреча 28.10.2026 13:00", "status": "finished",
           "transcript": SEGMENTS, "journal": [], "fact_checks": []}
+
+THESES = ["Clay stores water between showers.", "Sand drains before roots can absorb the water.",
+          "Mulch reduces evaporation on both soils."]
+QA = [("Which plot needs shade?", "Shade the sandy plot."), ("多久浇一次水？", "每周两次。")]
+CLOSING = "Let us move on to questions."
+
+
+def webinar(local):
+    start = datetime(2026, 10, 28, 12, tzinfo=timezone.utc)
+    presenter = {"source": "microphone"} if local else {"source": "system", "voice_id": "remote-1"}
+    audience = {"source": "system", "voice_id": "remote-2", "speaker": "Tavi Quill"}
+    remarks = {5: THESES[0], 47: THESES[1], 88: THESES[2], 96: CLOSING,
+               100: QA[0][0], 101: QA[0][1], 115: QA[1][0], 116: QA[1][1]}
+    presenter["speaker"] = "Lina Mossvale"
+    lines = []
+    for minute in range(120):
+        guest = minute in (30, 60, 90) or (minute >= 97 and minute not in (101, 116))
+        text = remarks.get(minute, "The log lists each measurement. " * 22)
+        lines.append(dict(audience if guest else presenter,
+                          text=text.strip(), timestamp=(start + timedelta(minutes=minute)).isoformat()))
+    return dict(DETAIL, title="Garden trials", transcript=lines, meeting_chat=[],
+                duration_seconds=7200, started_at=start.isoformat())
 
 
 class ScriptedAdapter(FakeAdapter):
@@ -219,17 +242,65 @@ class RebuildTests(unittest.TestCase):
         return [item["text"] for item in self.journal.snapshot("m-archived") if item["category"] == "RISK"]
 
     def test_talk_prompt_applies_to_every_window_including_the_audience_questions(self):
-        lines = [{"source": "system", "voice_id": "remote-1" if i < 80 else "remote-2",
-                  "text": f"Part {i} " + "words " * 120} for i in range(100)]
-        with patch.object(server.ARCHIVE, "detail", return_value=dict(DETAIL, transcript=lines)):
+        for local in (False, True):
+            detail = webinar(local)
+            lines = detail["transcript"]
+            self.adapter.calls.clear()
+            with self.subTest(local=local), patch.object(server.ARCHIVE, "detail", return_value=detail):
+                self.assertAlmostEqual(server.MeetingArchive.speech_leader(lines)[1], .8, delta=.01)
+                with patch.object(server.MeetingArchive, "is_talk", wraps=server.MeetingArchive.is_talk) as detect:
+                    server.rebuild_analysis("m-archived")
+                    detect.assert_called_once_with(lines)
+                prompts = [prompt for _, prompt, _ in self.adapter.calls]
+                windows = transcript_chunks(lines, server.transcript_line)
+                self.assertEqual(len(prompts), len(windows))
+                for prompt, window in zip(prompts, windows):
+                    self.assertIn("тезис", prompt)
+                    self.assertIn("вопросов и ответов", prompt)
+                    self.assertIn("отдельным FACT", prompt)
+                    self.assertIn("переход к вопросам", prompt)
+                    body = prompt.split("<transcript>\n")[1].split("\n</transcript>")[0]
+                    self.assertLessEqual(len(body), WINDOW)
+                    self.assertEqual(body, "\n".join(map(server.transcript_line, window)))
+                for text in [*THESES, *QA[0], *QA[1], CLOSING]:
+                    self.assertIn(text, "".join(prompts))
+
+    def test_ordinary_call_gets_no_talk_instructions(self):
+        lines = [{"source": "microphone", "text": "Which plots were shaded? " * 100},
+                 {"source": "system", "voice_id": "remote-1", "text": "Only the west plot. " * 100}]
+        with patch.object(server.ARCHIVE, "detail", return_value=dict(DETAIL, title="Plot review", transcript=lines)), \
+                patch.object(server, "session_rules", return_value="- нет"):
             server.rebuild_analysis("m-archived")
-        prompts = [prompt for _, prompt, _ in self.adapter.calls]
-        self.assertIn("Part 0 ", prompts[0])
-        self.assertIn("Part 50 ", "".join(prompts))
-        self.assertIn("Part 99 ", prompts[-1])
-        self.assertTrue(all("тезис" in prompt and "вопросов и ответов" in prompt for prompt in prompts))
-        normal, _ = server.analysis_question({"meeting_id": "m-archived", "segments": SEGMENTS}, "")
-        self.assertNotIn("тезис", normal)
+        (_, prompt, _), = self.adapter.calls
+        self.assertNotIn("доклад", prompt)
+
+    def test_without_ai_a_talk_has_no_summary_instead_of_its_closing_remark(self):
+        root = Path(self.temp.name)
+        archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
+        for local in (False, True):
+            detail = webinar(local)
+            with self.subTest(local=local), patch.object(server.ARCHIVE, "detail", return_value=detail), \
+                    patch.object(archive, "after_detail", return_value=(detail, True)):
+                if local:
+                    self.adapter.failing = True
+                    self.assertFalse(self.rebuilds.run("m-archived"))
+                    detail["journal"] = [{"category": "DECISION", "text": CLOSING}]
+                summary = server.after_payload(archive, "m-archived", {}, 0)["summary"]["lines"]
+                self.assertEqual(summary, [])
+                page = archive._report_html(detail, []).split('id="summary"')[1].split("</div>")[0]
+                self.assertIn("Проверенное краткое резюме пока не сформировано", page)
+                self.assertNotIn(CLOSING, page)
+
+    def test_a_partial_journal_shows_the_questions_and_no_closing_remark(self):
+        root = Path(self.temp.name)
+        archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
+        detail = webinar(False)
+        captures = ["QUESTION_CAPTURE: " + json.dumps(dict(kind="substantive", direction="general",
+                    question=q, evidence=q, answer_quote=a)) for q, a in QA]
+        server.apply_analysis(dict(detail, meeting=detail["title"], segments=detail["transcript"]),
+                              "\n".join([*captures, "FACT — " + CLOSING]), [])
+        detail["journal"] = archive.journal
+        self.assertEqual(archive.report_summary(detail), [question for question, _ in QA])
 
     def test_the_whole_meeting_is_analysed_once_and_a_rerun_adds_nothing(self):
         self.assertTrue(self.rebuilds.run("m-archived"))

@@ -1589,6 +1589,7 @@ class MeetingArchive:
                     report["raw_signature"] = canonical["raw_signature"]
                     _atomic_json(path, report)
         self._name_zoom_host(canonical)
+        canonical["_speech"] = self._speech(canonical["transcript"])
         if len(chain) > 1 and (app := default_app(canonical["source_title"])):
             # Use all chunks for the generated title, preserving an explicit rename.
             for chunk in reversed(chain):
@@ -3540,7 +3541,11 @@ class MeetingArchive:
 
     @classmethod
     def speech_leader(cls, segments: list[dict]) -> tuple[str, float]:
-        """MEETONTRACK-247: an unnamed voice can dominate a talk without identifying a person."""
+        return cls._speech(segments)[:2]
+
+    @classmethod
+    def _speech(cls, segments: list[dict]) -> tuple[str, float, bool]:
+        """MEETONTRACK-247: leader name, share of speech and whether it is a talk. An unnamed voice can lead one."""
         speech = Counter()
         names = {}
         for item in segments:
@@ -3563,17 +3568,18 @@ class MeetingArchive:
                     names[key] = ""  # Conflicting names on one channel cannot identify a speaker.
             speech[key] += size
         if not speech:
-            return "", 0
+            return "", 0, False
         leader, size = speech.most_common(1)[0]
         if not leader or list(speech.values()).count(size) > 1 or names.get(leader) == "":
-            return "", 0
-        return names.get(leader, ""), size / sum(speech.values())
+            return "", 0, False
+        total = sum(speech.values())
+        share = size / total
+        # A long answer at the start of a conversation is not yet a talk.
+        return names.get(leader, ""), share, total >= 3000 and share >= .7
 
     @classmethod
     def is_talk(cls, segments: list[dict]) -> bool:
-        # A long answer at the start of a conversation is not yet a talk.
-        return (sum(len(str(s.get("text") or "")) for s in segments) >= 3000
-                and cls.speech_leader(segments)[1] >= .7)
+        return cls._speech(segments)[2]
 
     @classmethod
     def _front_participants(cls, detail: dict, owners=()) -> tuple[list[dict], str]:
@@ -3660,7 +3666,7 @@ class MeetingArchive:
                 entry["seen"].add("имя звучит в разговоре")
 
         ranked = sorted(people.values(), key=lambda item: (-item["speech"], item["name"].casefold()))
-        main, _ = cls.speech_leader(segments)
+        main = (detail.get("_speech") or cls.speech_leader(segments))[0]
         if main == "Я":
             main = (detail.get("speaker_names") or {}).get("self") or main
         return ranked, main if main and not detail.get("capture_warnings") else "Не определен по записи"
@@ -3744,8 +3750,7 @@ class MeetingArchive:
         """The recorder's summary.md as its sections in order: about, key points, decisions, action items,
         open questions (capture Summarizer.swift; headings are translated, so only the order is known).
 
-        Used when the live journal holds nothing for the report's opening (MEETONTRACK-238). A call in
-        several chunks gets the last chunk's note: ponytail, merge the chunks' notes if that matters."""
+        Used for talks and when the live journal holds nothing for the report's opening (MEETONTRACK-238)."""
         path = Path(str(detail.get("recording_dir") or "")) / "summary.md"
         try:
             text = path.read_text(encoding="utf-8") if detail.get("recording_dir") else ""
@@ -3778,9 +3783,9 @@ class MeetingArchive:
         if edited is not None:
             return edited
         groups = self._journal_groups(detail)
-        if self.is_talk(detail.get("transcript", [])):
-            # MEETONTRACK-247: the recorder merges the whole talk. The journal's tail is often just housekeeping.
-            points, questions = [], []
+        if (detail.get("_speech") or self._speech(detail.get("transcript", [])))[2]:
+            # MEETONTRACK-247: a closing DECISION is never the fallback for a talk, an empty summary says so.
+            points = []
             if not detail.get("explicit_boundary"):
                 for directory in detail.get("recording_dirs") or [detail.get("recording_dir")]:
                     note = self._recorder_note({"recording_dir": directory})
@@ -3789,20 +3794,21 @@ class MeetingArchive:
             if not points:
                 points = [item.get("text") for item in groups.get("FACT", []) if item.get("source") != "screen"
                           and not re.search(r"(?:На экране|Источник:\s*OCR)", str(item.get("text") or ""), re.I)]
-            for item in detail.get("journal", []):
-                if item.get("category") in {"OPEN_QUESTION", "INCOMING_QUESTION"}:
-                    question = item.get("question") or item.get("text") or ""
-                    answer = item.get("answer") or item.get("answer_quote") or ""
-                    if question:
-                        questions.append(f"{question} {answer}".strip())
+                if len(points) == 1:  # One live note, often the handover to questions, is no summary of a talk.
+                    points = []
             points = list(dict.fromkeys(filter(None, (self._brief_line(p, 240) for p in points))))
-            if points or questions:
-                # Spread the existing three lines across the talk, reserving room for audience questions.
-                count = min(len(points), 2 if questions else 3)
-                brief = [points[i * len(points) // count] for i in range(count)]
-                if questions:
-                    brief.append(self._brief_line(" ".join(dict.fromkeys(questions)), 240))
-                return brief
+            if len(points) > 3:
+                points = [points[0], points[(len(points) - 1) // 2], points[2 * len(points) // 3]]
+            questions = {}
+            for item in detail.get("journal", []):
+                if item.get("category") in {"OPEN_QUESTION", "INCOMING_QUESTION"} and (
+                        question := item.get("question") or item.get("text")):
+                    questions[question] = item.get("answer") or item.get("answer_quote") or questions.get(question, "")
+            brief = points
+            for question, answer in list(questions.items())[:2]:
+                question = self._brief_line(question, 120)
+                brief.append(f"{question} {self._brief_line(answer, 239 - len(question))}".strip())
+            return brief
         brief = []
         for category in ("DECISION", "FACT", "COMMITMENT"):
             for item in groups.get(category, [])[-2:]:
