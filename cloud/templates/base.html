@@ -34,6 +34,7 @@ nav a:first-child { font-weight: 600; text-decoration: none }
 code { font-size: 1.05em }
 iframe,img,audio { width: 100%; border: 0 }
 iframe { height: 65vh }
+footer { margin-top: 3rem; font-size: .9rem }
 </style>
 <nav><a href="/">MeetOnTrack Cloud</a>
 {% if current_workspace %}
@@ -53,4 +54,8 @@ iframe { height: 65vh }
 <main>
 {% block main %}{% endblock %}
 </main>
+{% if hosted %}
+<footer>{% if current_workspace %}<a href="https://meetontrack.com/terms.html">Terms</a>{% else %}By signing in you accept the <a href="https://meetontrack.com/terms.html">Terms</a>.{% endif %}
+<a href="https://meetontrack.com/privacy.html">Privacy</a></footer>
+{% endif %}
 </html>

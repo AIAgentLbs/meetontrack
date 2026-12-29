@@ -64,6 +64,7 @@ class CloudTest(unittest.TestCase):
         self.assertIn(b"Wait a minute", reply.data)
         reply = self.app.test_client().get("/computers")
         self.assertEqual((reply.status_code, reply.location), (303, "/"))
+        self.assertNotIn(b"terms.html", self.app.test_client().get("/").data)  # self-hosted: another operator
 
     def count(self):
         return self.s3.list_objects_v2(Bucket="meetings")["KeyCount"]
@@ -193,7 +194,7 @@ class CloudTest(unittest.TestCase):
         app = self.application(CLOUD_URL="https://cloud.example.invalid", DEV_LOGIN="0", TRUSTED_PROXIES="2")
         client = app.test_client()
 
-        def fail(email, link):
+        def fail(email, link, **_):
             with sqlite3.connect(self.path, timeout=0) as db:
                 db.execute("BEGIN IMMEDIATE")
             raise OSError("private failure")

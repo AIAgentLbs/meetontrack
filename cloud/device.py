@@ -52,13 +52,13 @@ def email_address():
     return email
 
 
-def send_link(email, link, *, invitation=False):
+def send_link(email, link, *, inviter=None):
     env = os.environ
     msg = EmailMessage()
     msg["To"], msg["From"] = email, env["SMTP_FROM"]
-    if invitation:
-        msg["Subject"] = "Join a workspace on MeetOnTrack Cloud"
-        msg.set_content(f"Use this link within 7 days to join the workspace. If you did not expect it, ignore this email.\n{link}")
+    if inviter:
+        msg["Subject"] = f"{inviter} invited you to MeetOnTrack Cloud"
+        msg.set_content(f"{inviter} invited you to a workspace with shared meetings. Use this link within 7 days to join the workspace. If you did not expect it, ignore this email.\n{link}")
     else:
         msg["Subject"] = "Sign in to MeetOnTrack Cloud"
         msg.set_content(f"Sign in within 15 minutes using this link. If you did not request it, ignore this email.\n{link}")
@@ -68,20 +68,17 @@ def send_link(email, link, *, invitation=False):
         mail.send_message(msg)
 
 
-def deliver(url, dev, email, token, attempt, *, code="", invitation=False):
-    path = "invite" if invitation else "verify"
+def deliver(url, dev, email, token, attempt, *, code="", inviter=None):
+    path = "invite" if inviter else "verify"
     link = f"{url}/{path}?token={token}"
     if dev:
         print(link, flush=True)
         return
     try:
-        if invitation:
-            send_link(email, link, invitation=True)
-        else:
-            send_link(email, link)
+        send_link(email, link, inviter=inviter)
     except (OSError, KeyError, ValueError):
         with g.db:
-            if invitation:
+            if inviter:
                 g.db.execute("DELETE FROM invitations WHERE hash=?", (digest(token),))
             else:
                 g.db.execute("DELETE FROM links WHERE hash=?", (digest(token),))

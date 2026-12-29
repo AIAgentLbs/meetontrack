@@ -45,11 +45,12 @@ def check_seat(workspace, email):
 def register(app, url, dev, session, require, sign_in, cleanup):
     @app.context_processor
     def navigation():
+        hosted = dict(hosted=billing_enabled())
         if "db" not in g or not request.cookies.get("cloud"):
-            return {}
+            return hosted
         user = g.web_user if "web_user" in g else session()
         if not user:
-            return {}
+            return hosted
         email, workspace = user
         choices = dict(g.db.execute("""SELECT m.workspace,min(o.email) FROM members m JOIN members o
             ON o.workspace=m.workspace AND o.role='owner' WHERE m.email=? GROUP BY m.workspace
@@ -57,7 +58,7 @@ def register(app, url, dev, session, require, sign_in, cleanup):
         multiple = g.db.execute("SELECT 1 FROM members WHERE workspace=? AND email<>?",
                                 (workspace, email)).fetchone()
         show = multiple or (billing_enabled() and entitlement(g.db, workspace)["plan"]["name"] == "team")
-        return dict(current_workspace=workspace, workspaces=choices, show_members=show)
+        return dict(hosted, current_workspace=workspace, workspaces=choices, show_members=show)
 
     @app.post("/switch-workspace")
     def switch_workspace():
@@ -92,6 +93,7 @@ def register(app, url, dev, session, require, sign_in, cleanup):
         with g.db:
             g.db.execute("BEGIN IMMEDIATE")
             workspace = owner_workspace()
+            owner, _ = session()
             email = device.email_address()
             check_seat(workspace, email)
             attempt = device.limit("invite", device.INVITE_PER_IP, device.digest(email))
@@ -100,7 +102,7 @@ def register(app, url, dev, session, require, sign_in, cleanup):
             g.db.execute("DELETE FROM invitations WHERE workspace=? AND expires<=?", (workspace, now))
             g.db.execute("INSERT INTO invitations VALUES(?,?,?,?)",
                          (workspace, email, device.digest(token), now + 7 * 86400))
-        return device.deliver(url, dev, email, token, attempt, invitation=True) or redirect("/members")
+        return device.deliver(url, dev, email, token, attempt, inviter=owner) or redirect("/members")
 
     @app.post("/members/withdraw")
     def withdraw():

@@ -99,6 +99,12 @@ class TeamTest(unittest.TestCase):
         client = app.test_client()
         client.set_cookie("cloud", self.owner.get_cookie("cloud").value)
         form = dict(email=self.address)
+        with patch("device.smtplib.SMTP_SSL") as smtp, patch.dict(os.environ, SMTP_HOST="h", SMTP_FROM="c@example.invalid",
+                                                                  SMTP_USER="u", SMTP_PASSWORD="p"), self.app.app_context():
+            service.device.send_link(self.address, "https://c.example.invalid/invite?token=x", inviter="owner@example.invalid")
+            mail = smtp.return_value.__enter__.return_value.send_message.call_args.args[0]
+            self.assertIn("owner@example.invalid invited you", mail["Subject"])
+            self.assertIn("/invite?token=x", mail.get_content())
         with patch("device.send_link", side_effect=OSError):
             self.assertEqual(client.post("/members/invite", data=form).status_code, 503)
         self.assertIn(b"Seats used 1 of 2", client.get("/members").data)

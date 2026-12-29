@@ -116,6 +116,7 @@ class BillingTest(unittest.TestCase):
         self.http.assert_not_called()
 
     def test_checkout_return_and_invoices(self):
+        self.assertIn(b"meetontrack.com/terms.html", self.app.test_client().get("/").data)
         self.purchase()
         params = self.requests[-1][2]
         for field, value in {"mode": "subscription", "customer": "cus_one",
