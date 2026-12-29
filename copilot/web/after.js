@@ -96,7 +96,8 @@ function afterBoard(state, after) {
 
   const memoLine = !memo ? "" : memo.state === "done" ? t("after.memo_checked") : memo.state === "waiting" ? t("after.memo_waiting")
     : t("after.memo_failed", { reason: afterReason(memo.reason) });
-  return { lanes: Object.values(lanes), memoLine };
+  const sites = journal.filter(item => item.url_source === "web" && !removed.has(`journal:${item.id}`));
+  return { lanes: Object.values(lanes), memoLine, sites };
 }
 
 const AFTER_WAITS = ["draft", "preparing", "showing", "changes"]; // states in which a change still holds the report
@@ -483,7 +484,7 @@ function renderAfter(state) {
   const head = textNode("h3", "", t("after.board"));
   head.id = "after-board-title";
   afterReplace($("after-board"), [head, textNode("p", "board-head", [t(note), board.memoLine].filter(Boolean).join(" ")),
-    ...board.lanes.map(afterLane)]);
+    ...productSites(board.sites), ...board.lanes.map(afterLane)]);
 }
 
 addEventListener("DOMContentLoaded", () => {

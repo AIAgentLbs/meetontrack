@@ -35,8 +35,12 @@ def call_link(host: str, path: str = "") -> bool:
             or bool(CALL_ROUTE_RE.match(host + path)))
 
 
-def _parts(raw: str) -> tuple[str, str] | None:
-    value = raw.strip().rstrip(".,;:!?)]}>")
+def site_key(name: str) -> str:
+    return re.sub(r"[^\w+#]|_", "", name.casefold().replace("ё", "е"))
+
+
+def _parts(raw: str, *, structured=False) -> tuple[str, str] | None:
+    value = raw if structured else raw.strip().rstrip(".,;:!?)]}>")
     if not re.match(r"(?i)^https?://", value):
         value = "https://" + value
     try:
@@ -56,24 +60,35 @@ def _ocr_variant(a: str, b: str) -> bool:
     )
 
 
-def collapse_links(items: list[dict]) -> list[dict]:
+def collapse_links(items: list[dict], *, merge_names=True) -> list[dict]:
     """Chronological items in, same order out, without call links and repeated links.
 
     A repeated link (same host and path, or one OCR misread apart when either
     side was read from the screen) keeps its earliest card, unless a later
-    single-link card adds a label (SERVICE over a bare URL). A card with several
-    links stays while any of them is new. Other items pass through untouched.
+    single-link card adds a label or verifies a product site. A card with several
+    links stays while any of them is new. Merge named cards only for display,
+    since released reports signed both the SERVICE and PRODUCT rows.
     """
     kept: list[dict] = []
+    mentions = {}
     groups: list[tuple[str, list[tuple[str, bool]], int]] = []  # host, (path, from OCR), index in kept
     for item in items:
         if item.get("category") not in LINK_CATEGORIES:
             kept.append(item)
             continue
-        links = [parts for raw in URL_RE.findall(str(item.get("text", ""))) if (parts := _parts(raw))]
+        text = str(item.get("text", ""))
+        verified = item.get("url_source") == "web" and bool(item.get("url"))
+        urls = [item["url"]] if verified else URL_RE.findall(text)
+        links = [parts for raw in urls if (parts := _parts(raw, structured=verified))]
         own = list(dict.fromkeys(parts for parts in links if not call_link(*parts)))
         if links and not own:
             continue
+        if merge_names and item.get("category") in {"PRODUCT", "SERVICE"} and (verified or not own):
+            key = site_key(text)
+            if key in mentions:
+                if not verified or mentions[key].get("url_source") == "web":
+                    continue
+            mentions[key] = item
         if not own:
             kept.append(item)  # A named mention without a URL.
             continue
@@ -87,11 +102,18 @@ def collapse_links(items: list[dict]) -> list[dict]:
                 group[1].append((path, ocr))
         if all(matches):
             first = matches[0]
-            if len(own) == 1 and kept[first[2]].get("category") == "URL" and item.get("category") != "URL":
+            earlier = kept[first[2]]
+            adds_label = earlier.get("category") == "URL" and item.get("category") != "URL"
+            verifies = (item.get("url_source") == "web" and not earlier.get("url_source")
+                        and len(URL_RE.findall(str(earlier.get("text", "")))) == 1)
+            if len(own) == 1 and (adds_label or verifies):
                 kept[first[2]] = item
             continue
         for group, (host, path) in zip(matches, own):
             if not group:
                 groups.append((host, [(path, ocr)], len(kept)))
         kept.append(item)
-    return kept
+    if not mentions:
+        return kept
+    return [item for item in kept if item.get("category") not in {"PRODUCT", "SERVICE"}
+            or mentions.get(site_key(str(item.get("text", ""))), item) is item]

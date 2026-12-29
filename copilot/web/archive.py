@@ -57,6 +57,11 @@ def _digest(material) -> str:
     return hashlib.sha256(json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _report_journal(items):
+    return [{k: v for k, v in row.items() if k != "site_checked"} if "site_checked" in row else row
+            for row in items]
+
+
 def _json(path: Path, fallback: Any) -> Any:
     try:  # utf-8-sig: recorder files written on Windows may start with a byte order mark.
         return json.loads(path.read_text(encoding="utf-8-sig"))
@@ -1182,7 +1187,7 @@ class MeetingArchive:
             "transcript": segments,
             "speaker_names": snapshot.get("speaker_names", {}),
             "capture_warnings": list(snapshot.get("capture_warnings") or []),
-            "journal": collapse_links(sorted(journal, key=lambda i: str(i.get("created_at") or ""))),
+            "journal": collapse_links(sorted(journal, key=lambda i: str(i.get("created_at") or "")), merge_names=False),
             "frames": sorted(frames, key=lambda i: str(i.get("captured_at") or "")),
             "meeting_chat": sorted(chat, key=lambda i: str(i.get("captured_at") or "")),
             "fact_checks": sorted((i for i in self.fact_checks if str(i.get("meeting_id")) == meeting_id),
@@ -1200,7 +1205,7 @@ class MeetingArchive:
         if me := recorder_names(result["recording_dir"])[0]:
             saved["me"] = me
         result["raw_signature"] = _digest([
-            saved, frames, journal, chat, participants,
+            saved, frames, _report_journal(journal), chat, participants,
             [item for item in result["fact_checks"] if item.get("status") != "checking"],
         ])
         result["final_wait"] = self._final_wait(
@@ -1531,7 +1536,7 @@ class MeetingArchive:
         canonical["journal"] = collapse_links(self._dedupe_items(
             [entry for item in chain for entry in item.get("journal", [])],
             "created_at",
-        ))
+        ), merge_names=False)
         canonical["frames"] = self._dedupe_items(
             [entry for item in chain for entry in item.get("frames", [])],
             "captured_at",
@@ -2551,7 +2556,7 @@ class MeetingArchive:
             "segments": original_segments(detail.get("transcript", [])),
             "speaker_revision": detail.get("speaker_revision", 0),
             "capture_warnings": detail.get("capture_warnings", []),
-            "journal": detail.get("journal", []),
+            "journal": _report_journal(detail.get("journal", [])),
             "frames": [
                 {key: item.get(key) for key in ("id", "captured_at", "speaker", "participant_labels", "path")}
                 | ({"kind": item["kind"], "visual_text": item.get("visual_text")} if item.get("kind") else {})
@@ -3929,6 +3934,13 @@ class MeetingArchive:
 
     def _report_html(self, detail: dict, frames: list[dict]) -> str:
         esc = lambda value: html.escape(str(value or ""))
+        def note_text(item):
+            text = esc(item.get("text"))
+            url = str(item.get("url") or "")
+            if item.get("url_source") == "web" and url.startswith("https://"):
+                return f'{text} — <a href="{esc(url)}">{esc(url)}</a>'
+            return text
+
         def provenance(item):
             notes = []
             if item.get("speaker_confidence") == "zoom-main-tile":
@@ -3944,7 +3956,7 @@ class MeetingArchive:
         started = _date(detail["started_at"])
         date_label = started.astimezone().strftime("%d.%m.%Y %H:%M") if started else "—"
         duration = _fmt_seconds(detail["duration_seconds"])
-        groups = self._journal_groups(detail)
+        groups = self._journal_groups({**detail, "journal": collapse_links(detail.get("journal", []))})
 
         labels = {
             "FACT": "Факты", "CONTRADICTION": "Противоречия", "HISTORY": "История",
@@ -4062,7 +4074,7 @@ class MeetingArchive:
                 continue
             rows = "".join(
                 f'<article class="note"><div class="time">{esc(item.get("timecode") or "")}</div>'
-                f'<p>{esc(item.get("text"))}</p>'
+                f'<p>{note_text(item)}</p>'
                 # Read off the screen (OCR), not necessarily said: a dashboard's service list (MEETONTRACK-238).
                 f'{"<small class=\"provenance\">Показано на экране</small>" if item.get("source") == "screen" else ""}'
                 f'</article>' for item in items
