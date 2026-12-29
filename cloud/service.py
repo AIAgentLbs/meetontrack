@@ -388,6 +388,9 @@ def create_app(database=DATABASE):
         g.db.execute("INSERT OR REPLACE INTO uploads(prefix,expires) VALUES(?,0)", (prefix,))
 
     def cleanup():
+        with g.db:  # Expired rows still hold email addresses.
+            for table in ("links", "devices", "invitations"):
+                g.db.execute(f"DELETE FROM {table} WHERE expires<=?", (time.time(),))
         # A committed prefix is never in this table. Expired reservations cannot commit.
         due = g.db.execute("SELECT prefix FROM uploads WHERE expires<=?", (time.time(),)).fetchall()
         for prefix, in due:

@@ -127,6 +127,9 @@ class TeamTest(unittest.TestCase):
             self.db.execute("UPDATE invitations SET expires=0")
         self.assertEqual(guest.post("/invite", data=dict(token=token)).status_code, 410)
         self.assertNotIn(b"expired@example.invalid", self.owner.get("/members").data)
+        with patch("time.time", return_value=time.time() + 61):
+            guest.get("/")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM invitations").fetchone(), (0,))
 
         def reserve(i):
             client = self.app.test_client()
