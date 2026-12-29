@@ -176,6 +176,16 @@ class MemoryLifecycleTests(unittest.TestCase):
                 self.assertEqual(server.state_payload()["frames"][0]["id"], "new")
                 self.assertEqual(snap.call_count, 2)
 
+    def test_idle_snapshot_only_snaps_calls_in_view_with_their_earlier_frames(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        frames = server.MeetingFrames(root / "frames.json")
+        frames.items = [{"meeting_id": "old"}, {"meeting_id": "recent", "visual_text": "Lina Mossvale"}]
+        frames.items.extend({"meeting_id": "recent", "speaker": "Lin Mossval",
+                             "speaker_confidence": "visual-active-speaker"} for _ in range(120))
+        with patch.object(server, "snap_zoom_speakers", wraps=server.snap_zoom_speakers) as snap:
+            self.assertEqual(frames.snapshot()[0]["speaker"], "Lina Mossvale")
+        self.assertEqual(len(snap.call_args.args[0]), 121)
+
     def test_idle_history_still_detects_recorder_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

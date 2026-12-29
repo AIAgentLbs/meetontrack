@@ -65,7 +65,7 @@ from recording_health import default_guard
 from meet_participants import meet_active_speaker, meet_one_to_one_name, meet_participant_labels
 from teams_participants import teams_one_to_one_name, teams_participant_labels
 from zoom_participants import (SHARING, ZOOM_OCR_SPEAKERS, is_zoom_meeting, label_frames, shared_frame, shared_screen_speaker,
-                               tile_names, zoom_name, zoom_segments, zoom_tiles)
+                               legacy_zoom_names, zoom_name, zoom_segments, zoom_tiles)
 from first_run import AIReadiness
 from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, SignIns, _file_lock
 import contact_cards
@@ -1411,12 +1411,10 @@ def snap_zoom_speakers(frames: list[dict]) -> list[dict]:
     for frame in frames:
         groups.setdefault(frame.get("meeting_id"), []).append(frame)
     for group in groups.values():
-        legacy = [f for f in group if f.get("participant_labels") is None and f.get("speaker")
-                  and f.get("speaker_confidence") in ZOOM_OCR_SPEAKERS]
-        if legacy:
-            names = tile_names(group)
-            for frame in legacy:
-                frame["speaker"] = names.get(frame["speaker"], "")
+        names = legacy_zoom_names(group)
+        for frame in group:
+            if frame.get("participant_labels") is None and frame.get("speaker_confidence") in ZOOM_OCR_SPEAKERS:
+                frame["speaker"] = names.get(frame.get("speaker"), "")
     return frames
 
 
@@ -1523,7 +1521,9 @@ class MeetingFrames:
                 self._idle_frames = None
             if idle:
                 if self._idle_frames is None:
-                    self._idle_frames = snap_zoom_speakers([dict(f) for f in self._archive_cache[1]])[-120:]
+                    frames = self._archive_cache[1]
+                    recent = {f.get("meeting_id") for f in frames[-120:]}
+                    self._idle_frames = snap_zoom_speakers([dict(f) for f in frames if f.get("meeting_id") in recent])[-120:]
                 return self._idle_frames
             return list(self._archive_cache[1])
 
@@ -1698,7 +1698,7 @@ class MeetingFrames:
         is_meet = window_key(window)[2].casefold().startswith("meet -") or any(
             float(row.get("y", 0)) >= .85 and "meet.google.com" in row["text"].casefold() for row in observations)
         known = lambda name: shared_screen_speaker(name, transcript,
-                                                   self._poll_frames(transcript.get("meeting_id", ""))) if transcript else ""
+                                                   self._poll_frames(transcript.get("meeting_id", "")), observations) if transcript else ""
         if any(SHARING.search(row["text"]) for row in observations):
             name, evidence = ((meet_active_speaker(path, observations), "meet-active-tile") if is_meet
                               else self._speaker_from_frame(path, observations))
@@ -1923,7 +1923,7 @@ class MeetingFrames:
             if shared_frame(item):
                 item["participant_labels"] = []
                 if speaker:
-                    item["speaker"] = (shared_screen_speaker(speaker, transcript, self._poll_frames(meeting_id))
+                    item["speaker"] = (shared_screen_speaker(speaker, transcript, self._poll_frames(meeting_id), observations)
                                        if confidence in {"visual-active-speaker", "meet-active-tile"} else "")
                     if not item["speaker"]:
                         item["speaker_confidence"] = ""

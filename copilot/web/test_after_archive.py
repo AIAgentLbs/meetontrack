@@ -4,6 +4,7 @@ All names, texts and addresses are invented.
 """
 
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -75,6 +76,59 @@ class AfterArchiveTests(unittest.TestCase):
 
     def due_retry(self) -> None:
         self.archive.retry_pending_deliveries(meeting_ids=self.archive.after.due())
+
+    def test_retry_cannot_send_a_removed_fact_on_upgrade(self):
+        self.archive.generate_report("m1", deliver=False)
+        meta = self.report()
+        meta.pop("raw_signature")
+        meta.update(mail_status="sent", drive_status="uploaded", telegram_status="failed")
+        path = self.reports / "m1/report.json"
+        archive._atomic_json(path, meta)
+        self.archive.after.remove("m1", "journal:j3", True)
+        self.now += 120
+        settings = {"telegram_enabled": True, "telegram_chat_id": "123"}
+        for _ in range(2):
+            self.archive._retry_report(path, settings, datetime.now(timezone.utc))
+        self.assertEqual(self.sent, 0)
+        self.assertTrue(self.archive.needs_report("m1"))
+        self.archive.generate_report("m1", deliver=False)
+        self.assertNotIn("Budget approved for one quarter.", self.page())
+
+    def test_next_call_journal_does_not_rebuild_an_older_delivery(self):
+        self.archive.generate_report("m1", deliver=False)
+        meta = self.report()
+        meta.pop("raw_signature")
+        meta.update(source_signature="older spelling", mail_status="sent")
+        archive._atomic_json(self.reports / "m1/report.json", meta)
+        journal = self.archive.config_root / "journal.json"
+        later = (self.reports / "m1/index.html").stat().st_mtime + 600
+        os.utime(journal, (later, later))
+        self.assertFalse(self.archive.needs_report("m1"))
+
+    def test_drive_receipt_before_report_write_counts_as_delivery(self):
+        self.archive.generate_report("m1", deliver=False)
+        meta = self.report()
+        meta.pop("raw_signature")
+        meta.update(source_signature="older spelling", drive_status="pending")
+        archive._atomic_json(self.reports / "m1/report.json", meta)
+        archive._atomic_json(self.reports / "m1/delivery-receipts.json", {"drive_status": "uploaded"})
+        self.assertFalse(self.archive.needs_report("m1"))
+        self.assertEqual(self.report()["drive_status"], "uploaded")
+
+    def test_recorder_identity_changes_a_delivered_report(self):
+        directory = self.reports.parent / "recordings/call"
+        directory.mkdir(parents=True)
+        path = self.archive.archive_root / "m1/meeting.json"
+        archive._atomic_json(path, dict(json.loads(path.read_text()), recording_dir=str(directory)))
+        self.archive.frames_provider = lambda: [{"meeting_id": "m1", "window_title": "Tavi Quill's Personal Meeting Room"}]
+        self.archive.generate_report("m1", deliver=False)
+        archive._atomic_json(self.reports / "m1/report.json", dict(self.report(), mail_status="sent"))
+        with patch.object(self.archive, "generate_report") as generate:
+            self.archive.finalize_history()
+            generate.assert_not_called()
+            archive._atomic_json(directory / "speakers.json", {"speakers": {"me": {"name": "Tavi Quill"}}})
+            self.archive.finalize_history()
+            generate.assert_called_once()
 
     def test_first_ready_report_waits_while_shown(self):
         start = self.now

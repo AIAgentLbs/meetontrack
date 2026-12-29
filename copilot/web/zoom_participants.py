@@ -88,7 +88,7 @@ def snap_zoom_label(label: str, rows: tuple[frozenset[str], ...]) -> str:
     return matches.pop() if len(matches) == 1 else ""
 
 
-def shared_screen_speaker(label, transcript, frames):
+def shared_screen_speaker(label, transcript, frames, observations=()):
     """A highlighted strip can overlap slide text. Require independent evidence from this call."""
     label = zoom_name(label)
     if not label:
@@ -96,16 +96,21 @@ def shared_screen_speaker(label, transcript, frames):
     known = set(transcript.get("remote_attendees") or [])
     known.update((transcript.get("speaker_names") or {}).values())
     known.update(s.get("speaker") for s in transcript.get("segments", []) if s.get("speaker_identity") == "manual")
+    beside = {zoom_name(row["text"]) for row in observations}
     for frame in frames:
+        names = frame.get("participant_labels") or []
         if not shared_frame(frame):
-            known.update(frame.get("participant_labels") or [])
+            known.update(names)
+        if label in names or frame.get("speaker") == label:
+            beside.update(zoom_name(n) for n in names if isinstance(n, str))
     known = {zoom_name(person) for person in known if isinstance(person, str)} - {""}
     if label in known:
         return label
     matches = {person for person in known if same_person_name(label, person)}
     if matches:
         return matches.pop() if len(matches) == 1 else ""
-    return snap_zoom_label(label, (frozenset(known),))
+    match = snap_zoom_label(label, (frozenset(known),))
+    return "" if match in beside else match
 
 
 def _end_variant(a: str, b: str) -> bool:
@@ -162,12 +167,32 @@ def shared_frame(frame: dict) -> bool:
                              str(frame.get("relevance") or ""), re.I))
 
 
+def legacy_zoom_names(frames):
+    """Old Zoom OCR can complete a cropped highlight, but cannot vote on spelling."""
+    speakers = {f["speaker"] for f in frames if f.get("participant_labels") is None and f.get("speaker")
+                and f.get("speaker_confidence") in ZOOM_OCR_SPEAKERS}
+    if not speakers:
+        return {}
+    rows = []
+    for frame in frames:
+        if shared_frame(frame):
+            continue
+        lines = frame.get("participant_labels")
+        if lines is None:
+            lines = str(frame.get("visual_text") or "").splitlines()
+        row = {n.strip() for n in lines if isinstance(n, str) and 2 <= len(n.strip()) <= 42}
+        if frame.get("speaker"):
+            row.add(frame["speaker"])
+        rows.append(frozenset(row))
+    seen = set().union(*rows)
+    return {n: zoom_name(snap_zoom_label(n, rows) or n) if n in seen else "" for n in speakers}
+
+
 def tile_names(frames, trusted=(), segments=()):
     """Map original OCR strings to observed spellings, including old transcript attributions."""
     spoken = [s["speaker"] for s in segments if s.get("speaker") and s.get("speaker_confidence") in TILE_SPEAKERS]
     rows, raw, blocked, zoom = [], set(), set(), set()
-    legacy = any(f.get("participant_labels") is None and f.get("speaker")
-                 and f.get("speaker_confidence") in ZOOM_OCR_SPEAKERS for f in frames)
+    legacy = legacy_zoom_names(frames)
     for frame in frames:
         names = {n for n in frame.get("participant_labels") or [] if isinstance(n, str)}
         speaker = frame.get("speaker")
@@ -186,10 +211,6 @@ def tile_names(frames, trusted=(), segments=()):
                 and zoom_name(speaker).casefold() == zoom_name(str(frame.get("window_title") or "")).casefold()):
             blocked.add(speaker)
             names.remove(speaker)
-        if legacy and frame.get("participant_labels") is None:
-            # Old Zoom frames can complete an existing chip, never introduce a new one.
-            names.update(n.strip() for n in str(frame.get("visual_text") or "").splitlines()
-                         if 2 <= len(n.strip()) <= 42)
         rows.append(names)
     trusted = [*trusted, *(s.get("speaker") for s in segments
                             if s.get("speaker_identity") == "manual" and s.get("source") != "microphone")]
@@ -208,8 +229,9 @@ def tile_names(frames, trusted=(), segments=()):
     blocked = {cleaned[n] for n in blocked} - set().union(*rows) - known
     if not any(rows):
         rows = [frozenset([name]) for text in spoken if (name := cleaned[text]) and name not in blocked]
-    aliases = dict(snapped_labels(frozenset(cleaned[n] for n in raw) - blocked - {""}, tuple(rows), known,
+    aliases = dict(snapped_labels(frozenset(cleaned[n] for n in raw - legacy.keys()) - blocked - {""}, tuple(rows), known,
                                   frozenset((cleaned[n], voice) for n, voice in voices if n)))
+    aliases.update({cleaned[n]: cleaned[n] if multiple else name for n, name in legacy.items() if cleaned[n] not in blocked})
     for n in unmapped:
         if cleaned[n] in aliases:
             aliases[cleaned[n]] = cleaned[n]
@@ -288,27 +310,26 @@ def zoom_tiles(observations: list[dict]) -> tuple[list[str], str]:
     return list(dict.fromkeys(cleaned[n] for n in labels)), cleaned[main[0]] if len(main) == 1 else ""
 
 
-def owner_tiles(labels, owners):
-    """Only treat a near match as a misread self tile when it is the only candidate."""
-    names = {name.casefold() for name in labels if name}
-    mine = {owner.casefold() for owner in owners}
-    for owner in mine - names:
-        matches = {n for n in names if SequenceMatcher(None, n, owner).ratio() >= .75}
-        if len(matches) == 1:
-            mine.update(matches)
+def owner_tiles(rows, owners):
+    """A spelling seen beside the owner belongs to someone else."""
+    rows = [{name.casefold() for name in row if name} for row in rows]
+    names = set().union(*rows)
+    mine = set()
+    for owner in owners:
+        owner = owner.casefold()
+        mine.add(owner)
+        beside = set().union(*(row for row in rows if owner in row))
+        mine.update(n for n in names - beside if SequenceMatcher(None, n, owner).ratio() >= .75)
     return mine
 
 
 def zoom_label_counts(frames: list[dict], owner_names=(), aliases=None) -> Counter:
     if aliases is None:
         aliases = tile_names(frames)
-    mine = owner_tiles(aliases.values(), owner_names)
-    counts = Counter()
-    for frame in frames:
-        if frame.get("participant_platform") == "zoom" and not shared_frame(frame):
-            counts.update({clean for name in frame.get("participant_labels") or []
-                           if isinstance(name, str) and (clean := aliases.get(name)) and clean.casefold() not in mine})
-    return counts
+    rows = [{aliases.get(name) for name in frame.get("participant_labels") or [] if isinstance(name, str)}
+            for frame in frames if frame.get("participant_platform") == "zoom" and not shared_frame(frame)]
+    mine = owner_tiles(rows, owner_names)
+    return Counter(n for row in rows for n in row if n and n.casefold() not in mine)
 
 
 def _single_account(counts: Counter) -> str:

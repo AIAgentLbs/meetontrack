@@ -127,12 +127,11 @@ def meet_active_speaker(path: Path, observations: list[dict]) -> str:
 def meet_one_to_one_name(frames: list[dict], owner_names: list[str]) -> str:
     """The one Meet account on screen that is not the owner's own tile, seen in at least two frames
     (MEETONTRACK-262). The owner's tile reads like a send-as name ("Michael S" read as "Michaers")."""
-    mine = owner_tiles((name for frame in frames for name in frame.get("participant_labels") or []), owner_names)
+    rows = [f.get("participant_labels") or [] for f in frames if f.get("participant_platform") == "meet"]
+    mine = owner_tiles(rows, owner_names)
     counts = Counter()
-    for frame in frames:
-        if frame.get("participant_platform") != "meet":
-            continue
-        guests = {label for label in frame.get("participant_labels") or [] if label.casefold() not in mine}
+    for row in rows:
+        guests = {label for label in row if label.casefold() not in mine}
         if len(guests) > 1:
             return ""
         counts.update(guests)

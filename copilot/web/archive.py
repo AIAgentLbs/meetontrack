@@ -437,6 +437,8 @@ class MeetingArchive:
                 # Replaying the last live export on startup must not republish a finished call.
                 if (previous.get("status") == clean["status"] == "finished"
                         and previous.get("updated_at") == clean["updated_at"]
+                        and previous.get("remote_attendees") == clean.get("remote_attendees")
+                        and not any(s.get("translation_en") for s in clean["segments"])
                         and (self.reports_root / _safe(meeting_id) / "report.json").is_file()):
                     return
                 # The recorder's final transcript wins: a later live export may
@@ -543,9 +545,9 @@ class MeetingArchive:
             final = canonical_segments(snapshot)
         if final is None or (not final and not snapshot.get("explicit_boundary")):
             return False
-        # A late final transcript is a real change. Adopt any old delivery before replacing live text.
+        # Establish the old delivery's baseline before replacing live or previously imported text.
         meeting_id = _safe(str(snapshot.get("meeting_id") or ""))
-        if not snapshot.get("final_transcript") and (self.reports_root / meeting_id / "report.json").is_file():
+        if (self.reports_root / meeting_id / "report.json").is_file():
             self.report_detail(meeting_id)
         live = list(snapshot.get("segments") or [])
         if _lines(final) == _lines(live):
@@ -765,9 +767,12 @@ class MeetingArchive:
             try:
                 # A finished analysis rebuild changes no file of the meeting, yet its report may go now.
                 stat = path.stat()
+                header = self._meeting_header(path)
+                directory = header.get("recording_dir")
                 version = (stat.st_mtime_ns, stat.st_size, _mtime(self.reports_root / meeting_id / "report.json"),
                            self.analysis_pending(meeting_id), _mtime(self.reports_root / meeting_id / "after.json"),
-                           capturing, self._summary_wait(self._meeting_header(path)))
+                           _mtime(Path(directory) / "speakers.json") if directory else None,
+                           capturing, self._summary_wait(header))
                 if self._history_checked.get(meeting_id) == version:
                     continue
                 # Remember "nothing to do" only once the 2-minute settling time is long over.
@@ -1182,10 +1187,12 @@ class MeetingArchive:
             if field in snapshot:
                 result[field] = snapshot[field]
         # Sign saved inputs before inference, spelling cleanup or library titles.
+        saved = {key: snapshot.get(key) for key in ("meeting", "segments", "speaker_names", "speaker_revision",
+                                                    "capture_warnings", "remote_attendees", "logical_interval")}
+        if me := recorder_names(result["recording_dir"])[0]:
+            saved["me"] = me
         result["raw_signature"] = _digest([
-            {key: snapshot.get(key) for key in ("meeting", "segments", "speaker_names", "speaker_revision",
-                                                 "capture_warnings", "remote_attendees", "logical_interval")},
-            frames, journal, chat, participants,
+            saved, frames, journal, chat, participants,
             [item for item in result["fact_checks"] if item.get("status") != "checking"],
         ])
         result["final_wait"] = self._final_wait(
@@ -1562,10 +1569,24 @@ class MeetingArchive:
         path = self.reports_root / canonical["meeting_id"] / "report.json"
         with self.lock:
             report = canonical["report"] = _json(path, {})
+            if report and not _went(report):
+                receipts = _json(path.with_name("delivery-receipts.json"), {})
+                if isinstance(receipts, dict) and _went(receipts):
+                    report.update(receipts)
             if _went(report) and not report.get("raw_signature"):
-                # Older deliveries have no comparable baseline. Adopt the saved inputs once.
-                report["raw_signature"] = canonical["raw_signature"]
-                _atomic_json(path, report)
+                # Adopt only inputs already present at print time. Delivery also writes after.json.
+                printed = _mtime(path.with_name("index.html")) or _mtime(path) or 0
+                # The journal and fact files are shared by all meetings: their time says nothing about this one.
+                inputs = []
+                for item in chain:
+                    inputs.append(self.archive_root / item["meeting_id"] / "meeting.json")
+                    if directory := item.get("recording_dir"):
+                        inputs.extend([Path(directory) / "transcript.json", Path(directory) / "speakers.json"])
+                edited = after["changed_at"] is not None or canonical["after_edits"]
+                if (not edited or (_mtime(path.with_name("after.json")) or 0) < printed) and all(
+                        (_mtime(source) or 0) <= printed for source in inputs):
+                    report["raw_signature"] = canonical["raw_signature"]
+                    _atomic_json(path, report)
         self._name_zoom_host(canonical)
         if len(chain) > 1 and (app := default_app(canonical["source_title"])):
             # Use all chunks for the generated title, preserving an explicit rename.

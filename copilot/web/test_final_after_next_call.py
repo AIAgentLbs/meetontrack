@@ -112,6 +112,17 @@ class FinalTranscriptAfterNextCallTests(unittest.TestCase):
              patch.object(self.archive, "deliver", side_effect=deliver):
             self.archive.finalize_history()
 
+    def test_replacing_a_final_transcript_before_upgrade_refreshes_the_report(self):
+        self.next_call_ends()
+        self.finalize()
+        path = self.root / "reports/FIRST-CALL/report.json"
+        report = json.loads(path.read_text())
+        report.pop("raw_signature")
+        path.write_text(json.dumps(report))
+        self.write_final([{"speaker": "them", "start_ms": 1000, "end_ms": 3000, "text": "Updated goodbye"}])
+        self.finalize()
+        self.assertIn("Updated goodbye", path.with_name("index.html").read_text())
+
     def test_final_transcript_replaces_live_and_report_follows_when_next_call_ends(self):
         self.finalize()
         stored = self.stored()

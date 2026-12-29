@@ -107,6 +107,11 @@ class ZoomParticipantTests(unittest.TestCase):
         self.assertEqual(line.get("speaker"), GUEST)
         self.assertEqual(zoom_label_counts(frames, [OWNER]), {GUEST: 2})
 
+    def test_owner_misread_in_separate_frames_is_not_a_guest(self):
+        rows = [frame(OWNER), frame("Tavi Qull"), frame("Tavi Qull")]
+        line, = self.annotate(rows, {"speaker": GUEST, "speaker_confidence": "calendar-one-on-one"})
+        self.assertEqual(line.get("speaker"), GUEST)
+
     def test_only_the_exact_owner_leaves_a_group_of_similar_names(self):
         near = OWNER + "e"
         for platform in ("zoom", "meet"):
@@ -200,6 +205,14 @@ class ZoomParticipantTests(unittest.TestCase):
         with patch.object(server, "ARCHIVE", archive), patch.object(server.PLANS, "calendar", None):
             live = self.frames.annotate({"meeting_id": "pilot", "segments": call["segments"]})
             self.assertEqual(live["segments"][0].get("speaker"), GUEST)
+
+    def test_legacy_highlights_keep_distinct_voices(self):
+        times = [f"2026-12-19T10:0{i}:00Z" for i in range(3)]
+        near = GUEST[:-1] + "r"
+        tiles = [dict(meeting_id="pilot", captured_at=at, speaker=name, visual_text=name,
+                      speaker_confidence="visual-active-speaker") for name, at in zip([GUEST, GUEST, near], times)]
+        result = self.annotate(tiles, {"timestamp": times[1]}, {"timestamp": times[2], "voice_id": "remote-2"})
+        self.assertEqual([s.get("speaker") for s in result], [GUEST, near])
 
     def test_distinct_voices_veto_spelling_merges(self):
         near = GUEST + "e"

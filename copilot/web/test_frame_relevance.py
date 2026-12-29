@@ -373,6 +373,20 @@ class FrameRelevanceTests(unittest.TestCase):
                 people = self.frames._people_from_frame(self.root / "image", ZOOM, [], {"remote_attendees": ["Lina Mossvale"]})
             self.assertEqual(people[0], expected)
 
+    def test_shared_highlight_never_expands_to_a_neighbouring_tile(self):
+        self.window = ZOOM
+        short, full = "Rin Ashbell", "Orin Ashbell"
+        self.observations = [{"text": "Mute", "y": .02}, {"text": "Chat", "y": .02},
+                             {"text": short, "x": .04, "y": .11, "width": .1},
+                             {"text": full, "x": .52, "y": .11, "width": .1}]
+        with patch.object(self.frames, "_speaker_from_frame", return_value=(short, "visual-active-speaker")):
+            self.assertFalse(self.capture(remote_attendees=[full])["speaker"])
+            self.observations.append({"text": "You are viewing a shared screen", "y": .9})
+            for guests, expected in [([full], ""), ([short, full], short)]:
+                people = self.frames._people_from_frame(self.root / "image", ZOOM, self.observations,
+                                                        {"remote_attendees": guests})
+                self.assertEqual(people[0], expected)
+
     def test_sharing_only_uses_earlier_labels_from_this_meeting(self):
         self.window = ZOOM
         self.observations = [{"text": "You are viewing a shared screen", "y": .9}]

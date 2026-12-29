@@ -8,6 +8,28 @@ import server
 
 
 class CanonicalTranscriptTests(unittest.TestCase):
+    def test_finished_replay_keeps_late_translations_and_attendees(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
+        line = {"source": "system", "timestamp": "2026-10-16T09:00:00Z", "text": "Bonjour"}
+        for warning in (False, True):
+            for change in ({"segments": [dict(line, translation_en="Hello")]}, {"remote_attendees": ["Tavi Quill"]}):
+                identity = f"call-{warning}-{next(iter(change))}"
+                with self.subTest(identity=identity):
+                    call = dict(meeting_id=identity, status="finished", updated_at="2026-10-16T09:10:00Z", segments=[line])
+                    old = dict(call, final_transcript="final")
+                    if warning:
+                        old["capture_warnings"] = [{"reason": "system-audio-lost", "started_at": line["timestamp"]}]
+                    path = root / "archive" / identity / "meeting.json"
+                    server._atomic_json(path, old)
+                    server._atomic_json(root / "reports" / identity / "report.json", {"mail_status": "sent"})
+                    archive.sync_transcript({**call, **change})
+                    saved = json.loads(path.read_text())
+                    if "segments" in change:
+                        self.assertEqual(saved["segments"][0].get("translation_en"), "Hello")
+                    else:
+                        self.assertEqual(saved.get("remote_attendees"), ["Tavi Quill"])
+
     def test_replaying_finished_speech_with_new_guesses_does_not_change_saved_inputs(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
