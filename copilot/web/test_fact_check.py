@@ -9,7 +9,7 @@ import time
 import urllib.request
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import ai_providers
 import fact_check
@@ -159,6 +159,24 @@ class StubAI:
 
 
 class VerifyTests(unittest.TestCase):
+    def test_site_requires_web_and_a_live_quote_naming_the_exact_product(self):
+        url = "https://spindlefox.example"
+        quote = "SpindleFox builds paper kites"
+        answer = {"confidence": "high", "url": url, "quote": quote}
+        ai = Mock()
+        ai.resolve.return_value.state = "ready"
+        ai.web_search.return_value = (False, [])
+        self.assertFalse(fact_check.official_site("SpindleFox", ai=ai, fetch=lambda u: self.fail(u)))
+        ai.run.assert_not_called()
+        ai.web_search.return_value = (True, [])
+        for reply, page in [(dict(answer, confidence="maybe"), quote), ({}, quote), (answer, None),
+                            (answer, "SpindleFox is mentioned but the quote is missing"),
+                            (dict(answer, quote="SpindleFoxes build kites"), "SpindleFoxes build kites"),
+                            (dict(answer, quote="The best paper kites"), "The best paper kites")]:
+            with self.subTest(reply=reply, page=page):
+                ai.run.return_value.text = json.dumps(reply)
+                self.assertFalse(fact_check.official_site("SpindleFox", ai=ai, fetch=pages({url: page})))
+
     def test_provider_without_web_checks_the_knowledge_base_only(self):
         ai = StubAI("ollama", json.dumps({"verdict": "confirmed", "sources": [
             {"kb": "kb1", "quote": "trains its own video generation models"}]}))

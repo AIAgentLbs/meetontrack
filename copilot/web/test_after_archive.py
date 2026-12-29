@@ -259,6 +259,22 @@ class AfterArchiveTests(unittest.TestCase):
         self.archive.generate_report("m1", deliver=False)
         self.assertIn("Zelmap", self.page())
 
+    def test_product_cards_keep_released_report_signatures(self):
+        rows = [{"id": kind, "meeting_id": "m1", "category": kind, "text": "SpindleFox"}
+                for kind in ("SERVICE", "PRODUCT")]
+        archive._atomic_json(self.archive.config_root / "journal.json", {"items": rows})
+        detail = self.archive.report_detail("m1")
+        # The released version signed both rows before displaying the report.
+        original = self.archive.source_signature({**detail, "journal": rows})
+        for status in ("pending", "sent"):
+            archive._atomic_json(self.reports / "m1/report.json", {
+                "mail_status": status, "raw_signature": detail["raw_signature"], "source_signature": original})
+            self.archive.finalize_history()
+            self.archive._print_pdf.assert_not_called()
+            self.assertEqual(self.sent, 0)
+            self.assertEqual(self.archive.source_signature(self.archive.report_detail("m1")), original)
+        self.assertEqual(self.archive._report_html(detail, []).count("SpindleFox"), 1)
+
     def test_retry_cannot_send_a_removed_fact_on_upgrade(self):
         self.archive.generate_report("m1", deliver=False)
         meta = self.report()
