@@ -40,6 +40,14 @@ class UtterancesTest(unittest.TestCase):
         self.assertEqual(utterances(words, 2), [dict(start=1000, end=3000, text="No deal this time",
                                                    speaker="2A", channel=2)])
 
+    def test_untimed_words_keep_their_speaker(self):
+        words = [word("No.", None, None), word("Agreed.", 4, 5, "speaker_1")]
+        said = [(x["speaker"], x["start"], x["end"], x["text"]) for x in utterances(words, 2)]
+        self.assertEqual(said, [("2A", 0, 0, "No."), ("2B", 4000, 5000, "Agreed.")])
+        words[1] = word("Agreed.", None, None, "speaker_1")
+        said = [(x["speaker"], x["end"], x["text"]) for x in utterances(words, 2, 7)]
+        self.assertEqual(said, [("2A", 0, "No."), ("2B", 7000, "Agreed.")])
+
     def test_turns_follow_voice_and_pause(self):
         words = [word("Hi", 0, .4), word(" ", .4, .5, kind="spacing"), word("there.", .5, .9),
                  word("(laughs)", .9, 1, kind="audio_event"), word("Yes.", 1, 1.3, "speaker_1"),
@@ -175,6 +183,26 @@ class ServiceTest(unittest.TestCase):
         self.run_queue()
         turns = self.call(path).json["utterances"]
         self.assertEqual([(t["channel"], t.get("speaker")) for t in turns], [(1, "1A"), (2, "2A")])
+
+    def test_a_task_left_by_a_failed_submit_does_not_run_twice(self):
+        self.channels = (0,)
+        failures = [RuntimeError]
+        def submit(*call):  # As the executor does when a thread cannot start: queued, then raises.
+            self.queue.append(call)
+            if failures:
+                raise failures.pop()
+        with patch.object(self.pool.submit, "side_effect", submit):
+            path = self.submit()
+            self.cleanup()
+        self.assertEqual(len(self.queue), 2)
+        split, calls = elevenlabs.split, []
+        def overlap(*args):
+            calls.append(1)
+            self.run_queue(1)
+            return split(*args)
+        with patch("elevenlabs.split", overlap):
+            self.run_queue()
+        self.assertEqual((len(calls), self.call(path).json["text"]), (1, "Channel1"))
 
     def test_dispatch_failure_still_returns_committed_job(self):
         self.channels = (0,)
@@ -614,6 +642,7 @@ class ServiceTest(unittest.TestCase):
             return reply
 
         with patch.object(again, "recognize", deleted_meanwhile):
+            again.active[job, 1] = "one"  # As its own dispatch would.
             again.work(self.folder / f"{job}.1.flac")
         self.assertEqual(self.requests[-1][:2], ("DELETE", "/v1/speech-to-text/transcripts/remote1"))
         self.assertEqual(list(self.folder.iterdir()), [])

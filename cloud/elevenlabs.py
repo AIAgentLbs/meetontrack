@@ -88,36 +88,46 @@ def duration(path):
     return seconds
 
 
-def utterances(words, channel):
-    """Words to turns, in the labels the apps read: channel 2, second voice is 2B. Mono is A, B."""
-    turns, last, prefix = [], None, ""
+def utterances(words, channel, seconds=0):
+    """Words to turns, in the labels the apps read: channel 2, second voice is 2B. Mono is A, B.
+    A word without times still belongs to its speaker. `seconds` ends a channel without any times."""
+    turns, last = [], None
     for word in words:
         if word.get("type") == "audio_event" or not isinstance(word.get("text"), str):
             continue
-        start, end = word.get("start"), word.get("end")
-        if word.get("type") == "spacing" or type(start) not in (int, float) or type(end) not in (int, float):
+        if word.get("type") == "spacing":
             if turns:
                 turns[-1]["text"] += word["text"]
-            else:
-                prefix += word["text"]
             continue
+        start, end = word.get("start"), word.get("end")
+        timed = type(start) in (int, float) and type(end) in (int, float)
         voice = word.get("speaker_id") or "speaker_0"
-        if not turns or voice != last or start * 1000 - turns[-1]["end"] > PAUSE * 1000:
+        pause = timed and turns and turns[-1]["end"] is not None and start * 1000 - turns[-1]["end"] > PAUSE * 1000
+        if not turns or voice != last or pause:
             number = re.search(r"\d+$", voice)
             n, letter = (int(number[0]) if number else 0) + 1, ""
             while n:
                 n, digit = divmod(n - 1, 26)
                 letter = chr(65 + digit) + letter
-            turns.append(dict(start=round(start * 1000), end=0, text="", speaker=f"{channel or ''}{letter}",
+            turns.append(dict(start=None, end=None, text="", speaker=f"{channel or ''}{letter}",
                               **({"channel": channel} if channel else {})))
-        if prefix:
-            turns[-1]["text"] = prefix.rstrip() + " "
-            prefix = ""
-        turns[-1]["text"] += word["text"]
-        turns[-1]["end"] = round(end * 1000)
+        turn = turns[-1]
+        if timed:
+            if turn["start"] is None:
+                turn["start"] = round(start * 1000)
+                if turn["text"]:  # The provider may leave out the space next to a word without times.
+                    turn["text"] = turn["text"].rstrip() + " "
+            turn["end"] = round(end * 1000)
+        turn["text"] += word["text"]
         last = voice
+    known = 0
     for turn in turns:
         turn["text"] = turn["text"].strip()
+        if turn["start"] is None:
+            turn["start"] = turn["end"] = known
+        known = turn["end"]
+    if turns and not known:
+        turns[-1]["end"] = round(seconds * 1000)
     return [turn for turn in turns if turn["text"]]
 
 
@@ -128,6 +138,7 @@ class ElevenLabs:
         self.reserve = reserve
         self.lock = lock or threading.RLock()
         self.active = {}
+        self.running = set()
         self.pending = {}
         self.pool = ThreadPoolExecutor(4, thread_name_prefix="elevenlabs")
         with self.connect() as db, db:
@@ -288,6 +299,11 @@ class ElevenLabs:
     def work(self, path):
         job, suffix = path.name.split(".", 1)
         channel = -1 if suffix == "src" else int(suffix.split(".")[0])
+        with self.lock:
+            # The pool can keep a task whose submit failed, and dispatch then submits it again.
+            if (job, channel) in self.running or (job, channel) not in self.active:
+                return
+            self.running.add((job, channel))
         try:
             if channel == -1:
                 try:
@@ -310,6 +326,7 @@ class ElevenLabs:
             return  # Maintenance resumes an unclaimed input or finishes the pending result.
         finally:
             with self.lock:
+                self.running.discard((job, channel))
                 self.active.pop((job, channel), None)
         self.dispatch()
 
@@ -345,7 +362,7 @@ class ElevenLabs:
             words = reply.get("words")
             if not isinstance(words, list) and not isinstance(text, str):
                 raise ValueError
-            turns = utterances(words or [], channel)
+            turns = utterances(words or [], channel, seconds)
             if not turns and isinstance(text, str) and text.strip():
                 turns = utterances([dict(start=0, end=seconds, text=text)], channel)
             return dict(id=transcript, seconds=seconds, turns=turns)
