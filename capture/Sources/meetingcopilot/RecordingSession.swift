@@ -34,6 +34,8 @@ final class RecordingSession {
     /// holding the microphone, attendees, link. Shapes the folder name and
     /// most of meta.json.
     let context: MeetingContext
+    /// A calendar recording can start before the call app opens its mic.
+    lazy var micAppIDs = context.micAppIDs
     let trigger: Trigger
 
     var title: String? { context.title }
