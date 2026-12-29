@@ -182,6 +182,8 @@ def register(app, url, require):
             seats = request.form.get("seats", type=int) if "seats" in request.form else 1
             if not price or seats is None or (seats != 1 if plan == "personal" else seats < 2):
                 abort(400)
+            if request.form.get("agree") != "yes":
+                abort(400)
             if customer:
                 expire_checkouts(customer)
                 if refresh(customer):
@@ -192,6 +194,8 @@ def register(app, url, require):
                 g.db.execute("UPDATE billing SET customer=? WHERE workspace=?", (customer, workspace))
             session = api.checkout.sessions.create({
                 "customer": customer, "mode": "subscription",
+                # The proof of consent stays with the subscription in Stripe, also after account deletion.
+                "subscription_data": {"metadata": {"terms_accepted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}},
                 "line_items": [{"price": price, "quantity": seats}],
                 "automatic_tax": {"enabled": True}, "billing_address_collection": "required",
                 "customer_update": {"name": "auto", "address": "auto"},

@@ -79,5 +79,5 @@ and language in `stt.choice`.
 Short automatic recordings use a 300-second minimum by default; intentional
 manual recordings are preserved. Interface language is confirmed on first
 launch, preselected Russian for a Russian Mac and English otherwise, and is
-separate from speech/summary language. This distribution does
-not collect or send product-usage statistics.
+separate from speech/summary language. The recorder
+itself does not collect or send product-usage statistics.

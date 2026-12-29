@@ -89,7 +89,7 @@ class TeamTest(unittest.TestCase):
         self.assertIn(b"No pending invitations.", self.owner.get("/members").data)
         page = member.get("/members").data
         self.assertIn(b"Leave workspace", page)
-        for text in (b"Invite", b"Remove", b"Manage billing", b"/switch-workspace"):
+        for text in (b"Invite", b"Remove", b"Manage or cancel subscription", b"/switch-workspace"):
             self.assertNotIn(text, page)
         for action in ("invite", "remove", "withdraw"):
             self.assertEqual(member.post("/members/" + action, data=dict(email=self.address)).status_code, 403)
@@ -105,6 +105,7 @@ class TeamTest(unittest.TestCase):
             mail = smtp.return_value.__enter__.return_value.send_message.call_args.args[0]
             self.assertIn("owner@example.invalid invited you", mail["Subject"])
             self.assertIn("/invite?token=x", mail.get_content())
+            self.assertIn("https://meetontrack.com/privacy.html", mail.get_content())
         with patch("device.send_link", side_effect=OSError):
             self.assertEqual(client.post("/members/invite", data=form).status_code, 503)
         self.assertIn(b"Seats used 1 of 2", client.get("/members").data)
@@ -155,7 +156,7 @@ class TeamTest(unittest.TestCase):
             self.plan(seats, name)
             page = self.owner.get("/members").data
             self.assertIn(b"Nobody has been removed.", page)
-            self.assertIn(b"Manage billing", page)
+            self.assertIn(b"Manage or cancel subscription", page)
             self.assertIn(b'href="/members"', member.get("/").data)
             self.assertIn(self.address.encode(), guest.get("/members").data)
             self.assertIn(self.owner.post("/members/invite", data=dict(email="new@example.invalid")).status_code,

@@ -837,8 +837,8 @@ internal sealed class SetupForm
                     "MeetOnTrack продолжит записывать, но её нигде не будет видно. Чтобы вернуть окно, откройте MeetOnTrack ещё раз из меню «Пуск».");
             noIconsNote.Visibility = noIconsNote.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
             autoRecord.IsChecked = settings.AutoRecord.Enabled;
-            autoRecordDetail.Text = T($"And stop when it lets go. A call shorter than {settings.AutoRecord.MinimumDurationSeconds} seconds is thrown away.",
-                $"Звонки короче {settings.AutoRecord.MinimumDurationSeconds} секунд игнорируются.");
+            autoRecordDetail.Text = T($"And stop when it lets go. A call shorter than {settings.AutoRecord.MinimumDurationSeconds} seconds is thrown away. Tell people on the call that you record.",
+                $"Звонки короче {settings.AutoRecord.MinimumDurationSeconds} секунд игнорируются. Предупредите участников звонка о записи.");
         }
         finally
         {

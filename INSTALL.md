@@ -87,8 +87,9 @@ separately. Leave them off to keep reports locally.
   the in-app instructions, then sign in to your account. MeetOnTrack does not
   provide a shared Google OAuth application. Connecting does not enable delivery.
 
-Secrets are kept in macOS Keychain or Windows DPAPI. Native usage statistics
-have been removed. Delivery errors and manual retry actions are shown in the
+Secrets are kept in macOS Keychain or Windows DPAPI. The app
+sends no usage statistics unless you sign in to MeetOnTrack Cloud, see
+[privacy](PRIVACY.md). Delivery errors and manual retry actions are shown in the
 assistant. See [delivery setup](docs/DELIVERY.md) for detailed instructions.
 
 ## Update

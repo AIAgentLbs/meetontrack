@@ -327,8 +327,8 @@ final class SetupForm: NSObject {
                 "Начинать запись, когда приложение звонка берёт микрофон")),
             detail: SetupLayout.detail(
                 localised(
-                    "And stop when it lets go. A call shorter than 45 seconds is thrown away.",
-                    "И заканчивать, когда отпустит. Звонок короче 45 секунд выбрасывается."),
+                    "And stop when it lets go. A call shorter than 45 seconds is thrown away. Tell people on the call that you record.",
+                    "И заканчивать, когда отпустит. Звонок короче 45 секунд выбрасывается. Предупредите участников звонка о записи."),
                 lines: 2, width: 520))
     }
 

@@ -11,6 +11,8 @@ from email.message import EmailMessage
 from flask import Response, abort, g, redirect, render_template, request
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+from plans import billing_enabled
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS devices(
   hash TEXT PRIMARY KEY, code TEXT UNIQUE, computer TEXT, expires INTEGER,
@@ -57,8 +59,9 @@ def send_link(email, link, *, inviter=None):
     msg = EmailMessage()
     msg["To"], msg["From"] = email, env["SMTP_FROM"]
     if inviter:
+        privacy = " Read our privacy notice at https://meetontrack.com/privacy.html" if billing_enabled() else ""
         msg["Subject"] = f"{inviter} invited you to MeetOnTrack Cloud"
-        msg.set_content(f"{inviter} invited you to a workspace with shared meetings. Use this link within 7 days to join the workspace. If you did not expect it, ignore this email.\n{link}")
+        msg.set_content(f"{inviter} invited you to a workspace with shared meetings. Use this link within 7 days to join the workspace. If you did not expect it, ignore this email.\n{link}\n\nWe got your email address from {inviter} to send you this invitation.{privacy}")
     else:
         msg["Subject"] = "Sign in to MeetOnTrack Cloud"
         msg.set_content(f"Sign in within 15 minutes using this link. If you did not request it, ignore this email.\n{link}")

@@ -17,7 +17,7 @@ Open [the account](http://127.0.0.1:18727), enter an email and follow the link p
 
 ## Team members
 
-On an active Team plan, open **Members** to invite someone by email. Each member, including the owner, and each pending invitation takes one seat. The recipient opens the link and confirms the invited address. The link works once and expires in 7 days. **Withdraw** frees the seat immediately. If a downgrade leaves too few seats, everyone keeps access. Withdraw excess invitations, remove members or use **Manage billing** to add seats before anyone else joins.
+On an active Team plan, open **Members** to invite someone by email. Each member, including the owner, and each pending invitation takes one seat. The recipient opens the link and confirms the invited address. The link works once and expires in 7 days. **Withdraw** frees the seat immediately. If a downgrade leaves too few seats, everyone keeps access. Withdraw excess invitations, remove members or use **Manage or cancel subscription** to add seats before anyone else joins.
 
 Joining keeps your existing workspaces. When you belong to several, use **Switch to** in the account or on the computer confirmation page. The owner's email identifies each workspace. Switching changes only the current web session. New app tokens stay with the workspace shown when you connect.
 
@@ -95,7 +95,7 @@ Pass these settings to the web process through the deployment environment. The l
 * `STRIPE_PRICE_PERSONAL_MONTH`, `STRIPE_PRICE_PERSONAL_YEAR` and `STRIPE_PORTAL_CONFIGURATION_ID` from setup.
 * For Team, both `STRIPE_PRICE_TEAM_MONTH` and `STRIPE_PRICE_TEAM_YEAR`. Keep the portal and the web process on the same price set.
 
-Allow webhook bodies up to 4 MiB through the proxy without changes. Restart the service with all settings together. Use a fresh email to check the trial, pay through hosted Checkout with a Stripe test payment method, then check the invoice and change or cancel the plan in **Manage billing**. Plan changes are prorated immediately. A scheduled cancellation keeps access through the paid period. A failed renewal keeps access while the [next retry](https://docs.stripe.com/billing/revenue-recovery/smart-retries) is pending. Expiry disables new uploads and transcription. Existing downloads and deletion remain available.
+Allow webhook bodies up to 4 MiB through the proxy without changes. Restart the service with all settings together. Use a fresh email to check the trial, pay through hosted Checkout with a Stripe test payment method, then check the invoice and change or cancel the plan in **Manage or cancel subscription**. Plan changes are prorated immediately. A scheduled cancellation keeps access through the paid period. A failed renewal keeps access while the [next retry](https://docs.stripe.com/billing/revenue-recovery/smart-retries) is pending. Expiry disables new uploads and transcription. Existing downloads and deletion remain available.
 
 Only owners can manage billing and see invoices. Deleting the last owner's account expires open checkouts and cancels subscriptions immediately before deleting workspace data. Keep Stripe configured until subscriptions are closed. Stripe retains its own customer and invoice records. Investigate any `Multiple live Stripe subscriptions` error in the service log for duplicate charges.
 

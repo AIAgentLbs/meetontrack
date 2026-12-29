@@ -95,8 +95,8 @@ enum SettingsSchema {
             Entry(["auto_record", "enabled"],
                   localised("Record meetings automatically", "Записывать встречи сама"),
                   localised(
-                      "Start and stop on their own when a call begins and ends.",
-                      "Запись начинается и заканчивается сама, вместе со звонком."),
+                      "Start and stop on their own when a call begins and ends. Tell people on the call that you record.",
+                      "Запись начинается и заканчивается сама, вместе со звонком. Предупредите участников звонка о записи."),
                   .toggle, default: true, askedInSetup: true),
             Entry(["auto_record", "mic_activity"],
                   localised("Start when a call app takes the mic", "Начинать по микрофону"),

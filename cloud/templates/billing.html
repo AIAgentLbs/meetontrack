@@ -6,7 +6,7 @@
 {% elif plan.name == 'none' and plan.until %}<p>Ended on {{ plan.until|date }}.</p>
 {% elif plan.name != 'none' %}<p>No active plan</p>{% endif %}
 {% if plan.status == 'past_due' %}
-<p role="alert">Payment failed. {% if owner %}Update your payment method in Manage billing.{% else %}Contact the workspace owner.{% endif %}</p>
+<p role="alert">Payment failed. {% if owner %}Use "Manage or cancel subscription" to update your payment method.{% else %}Contact the workspace owner.{% endif %}</p>
 {% endif %}
 <p>Storage used {{ usage.storage_bytes|filesizeformat }} of {{ limits.storage_bytes|filesizeformat }}<br>
 Transcription used {{ '%g'|format((usage.transcription_seconds / 3600)|round(2)) }} of {{ limits.transcription_seconds // 3600 }} hours
@@ -31,10 +31,11 @@ Transcription used {{ '%g'|format((usage.transcription_seconds / 3600)|round(2))
 {% endif %}
 </select></label>
 {% if name == 'team' %}<label>Seats<input name="seats" type="number" min="2" value="2" required></label>{% endif %}
+<label><span><input type="checkbox" name="agree" value="yes" required> I agree to the <a href="https://meetontrack.com/terms.html">Terms</a> and to automatic renewal at this price until I cancel. Please start my subscription now.</span></label>
 <button>Choose {{ name|title }}</button>
 </form>
 {% endfor %}
-<p>Prices are in USD before VAT. Stripe calculates tax at checkout.</p>
+<p>Ingecta Corp. sells the plans at the price shown plus tax. Stripe shows the total before payment, and the plan renews automatically at this price until you cancel online in Account. Access lasts through the paid period, and you can request a refund within 14 days of payment.</p>
 {% endif %}
 {% if invoices %}
 <h2>Invoices</h2>

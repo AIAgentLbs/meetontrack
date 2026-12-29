@@ -66,8 +66,8 @@ class BillingTest(unittest.TestCase):
     def account(self):
         return self.client.get("/api/account", headers=self.auth).json
 
-    def checkout(self, plan="personal", interval="month", seats=1):
-        return self.client.post("/billing/checkout", data=dict(plan=plan, interval=interval, seats=seats))
+    def checkout(self, plan="personal", interval="month", seats=1, agree="yes"):
+        return self.client.post("/billing/checkout", data=dict(plan=plan, interval=interval, seats=seats, agree=agree))
 
     def purchase(self):
         self.assertIn(b"checkout.example.invalid", self.checkout().data)
@@ -125,11 +125,15 @@ class BillingTest(unittest.TestCase):
                              "billing_address_collection": "required", "customer_update[name]": "auto",
                              "customer_update[address]": "auto"}.items():
             self.assertEqual(params[field], [value])
+        self.assertRegex(params["subscription_data[metadata][terms_accepted_at]"][0], r"^\d{4}-\d\d-\d\dT")
+        count = len(self.requests)
+        self.assertEqual(self.checkout(agree="").status_code, 400)
+        self.assertEqual(len(self.requests), count)
         self.invoices.append(dict(object="invoice", created=self.now, amount_due=1900, currency="usd",
                                   hosted_invoice_url="https://invoice.example.invalid/", status="paid"))
         self.assertEqual(params["success_url"], [os.environ["CLOUD_URL"] + "/account?billing=return"])
         page = self.client.get("/account?billing=return")
-        for text in (b"Personal", b"Renews on", b"19.00 USD", b"Paid", b"invoice.example.invalid", b"Manage billing"):
+        for text in (b"Personal", b"Renews on", b"19.00 USD", b"Paid", b"invoice.example.invalid", b"Manage or cancel subscription"):
             self.assertIn(text, page.data)
         self.assertNotIn(b"/billing/checkout", page.data)
         self.assertEqual(self.account()["limits"]["transcription_seconds"], 72000)
@@ -232,7 +236,7 @@ class BillingTest(unittest.TestCase):
         self.restart()
         other, _, _ = self.login("other@example.invalid")
         self.assertNotIn(b"Choose Team", other.get("/account").data)
-        self.assertEqual(other.post("/billing/checkout", data=dict(plan="team", interval="month", seats=2)).status_code, 400)
+        self.assertEqual(other.post("/billing/checkout", data=dict(plan="team", interval="month", seats=2, agree="yes")).status_code, 400)
 
     def test_member(self):
         self.purchase()
