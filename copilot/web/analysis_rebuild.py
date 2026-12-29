@@ -54,9 +54,8 @@ def chunk_key(segments: list[dict]) -> str:
 
 def transcript_signature(segments: list[dict], detail=None) -> str:
     """The final transcript a rebuild read: a rebuild done for another one is pending again."""
-    if any("original_text" in line for line in segments):
-        # Older rebuilds signed the participant spelling. Reproduce it without the user's glossary.
-        segments = respell_segments(detail, original_segments(segments))
+    # Older rebuilds signed the participant spelling. Reproduce it without the user's glossary.
+    segments = respell_segments(detail, original_segments(segments))
     return chunk_key([item for item in segments if not item.get("provisional")])
 
 

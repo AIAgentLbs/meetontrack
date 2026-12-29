@@ -248,6 +248,13 @@ class RebuildTests(unittest.TestCase):
         detail = {"participants": [{"name": "Zelmar"}], "transcript": [
             {"id": "q", "text": "Then Qoqri spoke.", "original_text": "Then Zelman spoke."}]}
         self.assertEqual(server.rebuild_state("m", detail)["state"], "done")
+        detail["transcript"] = [{"id": "q", "text": "Then Zelman spoke."}]  # the glossary kept the recorded name
+        self.assertEqual(server.rebuild_state("m", detail)["state"], "done")
+
+    def test_a_glossary_edit_does_not_move_the_range_an_analysis_covered(self):
+        said = {"timestamp": "2026-09-29T10:00:25+02:00", "source": "system", "text": "Xelmapia " * 9}
+        shown = {**said, "text": "Zel " * 9, "original_text": said["text"]}
+        self.assertEqual(server.analysis_window({"segments": [shown]}), server.analysis_window({"segments": [said]}))
 
     def test_glossary_fits_every_window_and_never_requeues_completed_analysis(self):
         root = Path(self.temp.name)

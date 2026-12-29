@@ -62,6 +62,8 @@ class PollTests(unittest.TestCase):
             self.assertIn("Names that may appear", summary)
             self.assertIn("Nuvoro", summary)
             self.assertIn("me: Zelmap arrived.", summary)
+            prompt = "Meeting notes\n\n---\nNadia Vell: Xelmap arrived."
+            self.assertIn("Nadia Vell: Zelmap arrived.", sent(system))
             self.assertEqual(sent("You are identifying who spoke in a meeting transcript."), prompt)
             prompt = "Meeting notes\n\n---\nme: " + "x" * 59996
             self.assertEqual(sent(system), prompt)

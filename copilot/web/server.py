@@ -3124,8 +3124,9 @@ def transcript_line(item: dict) -> str:
 
 
 def analysis_window(snap: dict, size: int = ANALYSIS_WINDOW) -> tuple[int, int]:
-    """Character range of the full transcript text the live analysis reads (its last WINDOW)."""
-    end = len("\n".join(map(transcript_line, snap.get("segments", []))))
+    """Character range of the full transcript text the live analysis reads (its last WINDOW).
+    Counted in the recorded words, so a glossary edit during the call does not move earlier ranges."""
+    end = len("\n".join(map(transcript_line, original_segments(snap.get("segments", [])))))
     return max(0, end - size), end
 
 
@@ -4009,7 +4010,7 @@ class Handler(BaseHTTPRequestHandler):
                     limit = 60_000  # Summarizer.maxCharsPerCall
                     lines = body.split("\n")
                     speech = [{"index": i, "label": m[0], "text": line[m.end():]} for i, line in enumerate(lines)
-                              if (m := re.match(r"(?:me|them)(?: [A-Z]+)?: ", line))]
+                              if (m := re.match(r"[^:\n]{1,80}: ", line))]
                     for line in respell_segments(None, speech, glossary):
                         lines[line["index"]] = line["label"] + line["text"]
                     corrected = "\n".join(lines)

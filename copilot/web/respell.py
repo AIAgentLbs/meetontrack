@@ -122,6 +122,10 @@ def respell_segments(detail: dict | None, segments: list[dict], glossary=()) -> 
     if not known and not aliases:
         return segments
     pattern = WORD
+    if known:  # A name the user spelled exactly is never bent into a similar participant's name.
+        for name in (entry["name"] for entry in glossary):
+            literals.add(name)
+            aliases.setdefault(name.casefold(), None)
     if aliases:
         # Longest first, in one pass so neither another alias nor a participant can rewrite a correction.
         terms = "|".join(map(re.escape, sorted(literals, key=len, reverse=True)))

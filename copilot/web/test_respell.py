@@ -39,6 +39,14 @@ class RespellTests(unittest.TestCase):
         self.assertEqual(fixed[1], {"text": untouched})
         self.assertEqual(original_segments(fixed), rows)
 
+    def test_a_glossary_name_is_not_bent_into_a_similar_participant(self):
+        detail = {"participants": [{"name": "Zelmar"}]}
+        row = {"text": "Then Xelmap and Zelmap met Zelmak."}
+        self.assertEqual(respell_segments(detail, [row], [{"name": "Zelmap", "mishearings": ["xelmap"]}])[0]["text"],
+                         "Then Zelmap and Zelmap met Zelmar.")
+        self.assertEqual(respell_segments(detail, [{"text": "Then Zelmap came."}], [{"name": "Zelmap"}])[0]["text"],
+                         "Then Zelmap came.")
+
     def test_explicit_replacements_are_not_guessed_again_and_a_hand_named_speaker_is_corrected_too(self):
         detail = {"participants": [{"name": "Zelmar"}]}
         names = [{"name": "Zelmap", "mishearings": ["xel", "xel kit"]},
