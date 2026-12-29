@@ -104,7 +104,7 @@ class AfterArchiveTests(unittest.TestCase):
         self.archive.after.send_now("m1")
         self.archive.generate_report("m1")
         self.assertEqual(self.sent, 1)
-        event = {"start": meeting["started_at"], "end": meeting["updated_at"], "attendees": [
+        event = {"id": "e1", "start": meeting["started_at"], "end": meeting["updated_at"], "attendees": [
             {"self": True, "name": "Owner"}, {"resource": True, "name": "Room"},
             {"name": "Tavi Quill", "email": "tavi@example.test", "responseStatus": "accepted"}]}
         calendar = Mock()
@@ -116,9 +116,9 @@ class AfterArchiveTests(unittest.TestCase):
                 started_at=iso(started), updated_at=iso(ended), latest_at=iso(ended),
                 status="recording" if identity == "live" else "finished"))
             call = dict(event, start=iso(started + timedelta(minutes=1)), end=iso(ended))
-            days[started.astimezone().date()] = [call, call] if identity == "ambiguous" else [call]
+            days[started.astimezone().date()] = [call, dict(call, id="e2")] if identity == "ambiguous" else [call]
         archive._atomic_json(root / "kept/participants.json", {"participants": [{"name": "Original"}]})
-        calendar.for_day.side_effect = lambda day: days.get(day, [event, dict(event, start=event["end"])])
+        calendar.for_day.side_effect = lambda day: days.get(day, [event, dict(event, id="e2", start=event["end"])])
         self.archive.backfill_participants(calendar)
         for identity in ("old", "ambiguous", "live"):
             self.assertFalse((root / identity / "participants.json").exists())
@@ -136,7 +136,7 @@ class AfterArchiveTests(unittest.TestCase):
         self.archive.generate_report("m1", on_request=True)
         before = self.archive.report_detail("m1")
         calendar = Mock()
-        calendar.for_day.return_value = [{"start": before["started_at"], "end": before["ended_at"],
+        calendar.for_day.return_value = [{"id": "e1", "start": before["started_at"], "end": before["ended_at"],
                                          "attendees": [{"name": "Lumi Finch"}]}]
         self.archive.backfill_participants(calendar)
         self.assertEqual(before, self.archive.report_detail("m1"))
