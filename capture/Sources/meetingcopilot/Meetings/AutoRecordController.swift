@@ -54,10 +54,8 @@ struct AutoStopCountdown {
 ///
 /// Two independent triggers, either of which is enough: a call app opens the
 /// microphone and keeps it open, or a calendar event that looks like a call
-/// just started. Stopping is deliberately reluctant — an auto-recording ends
-/// only once nobody is holding the mic *and* nothing has come out of the
-/// speakers for a while. Recording a few extra silent minutes costs megabytes;
-/// stopping early costs the meeting.
+/// just started. Unless the Mac sleeps or the call app quits, wait for both
+/// mic release and quiet speakers. Stopping early costs the meeting.
 ///
 /// Two backstops exist because the primary rule can be defeated by an app that
 /// holds the microphone long after a call ends: silence on both tracks, and a
@@ -106,6 +104,10 @@ final class AutoRecordController {
     private let skips: () -> [SkipRecording.Call]?
     private let notifyMicrophoneMissing: @MainActor () -> Void
     private var timer: Timer?
+    private var sampling: Task<Void, Never>?
+    private var pendingQuit: (session: RecordingSession, bundleID: String)?
+    private var sleeping = false
+    private var wakeWaiters: [CheckedContinuation<Void, Never>] = []
     private var micActiveSince: Date?
     private var micIdleSince: Date?
     private var unavailableMicTicks = 0
@@ -163,7 +165,40 @@ final class AutoRecordController {
     func stop() {
         timer?.invalidate()
         timer = nil
+        sampling?.cancel()
+        pendingQuit = nil
         countdown.reset()
+    }
+
+    // MEETONTRACK-228. Close the files inside willSleep. A pre-sleep sample
+    // must never start another session, even if it returns after didWake.
+    func willSleep() {
+        sleeping = true
+        sampling?.cancel()
+        pendingQuit = nil
+        if let session = currentSession?() {
+            stopImmediately(session, on: .sleep)
+        } else {
+            resetMicTiming()
+        }
+    }
+
+    func didWake() {
+        sleeping = false
+        for waiter in wakeWaiters { waiter.resume() }
+        wakeWaiters.removeAll()
+    }
+
+    func waitUntilAwake() async {
+        if sleeping { await withCheckedContinuation { wakeWaiters.append($0) } }
+    }
+
+    func applicationTerminated(_ bundleID: String) {
+        guard !sleeping, let session = currentSession?(), session.trigger != .manual,
+              session.context.micAppIDs.contains(bundleID) else { return }
+        pendingQuit = (session, bundleID)
+        // A handoff can happen between ticks. Ask again, off the main thread.
+        sampleMic(loadSettings())
     }
 
     func keepRecording() { countdown.keepRecording(now: now()) }
@@ -181,6 +216,8 @@ final class AutoRecordController {
     /// don't want it recorded; stay out of the way until that call actually
     /// ends, and consider the current calendar event dealt with.
     func noteManualStop() {
+        sampling?.cancel()
+        pendingQuit = nil
         standDown = .untilRelease
         micActiveSince = nil
         countdown.reset()
@@ -192,6 +229,7 @@ final class AutoRecordController {
     // MARK: -
 
     func tick() {
+        guard !sleeping else { return }
         let settings = loadSettings()
         guard enabled, settings.enabled else {
             countdown.reset()
@@ -200,12 +238,18 @@ final class AutoRecordController {
             return
         }
 
+        sampleMic(settings)
+    }
+
+    private func sampleMic(_ settings: Config.AutoRecordSettings) {
+        sampling?.cancel()
         if let checkMic {
             evaluate(settings, mic: checkMic(settings))
         } else {
-            Task {
+            sampling = Task {
+                guard !Task.isCancelled else { return }
                 let mic = await MicActivityMonitor.sample(settings)
-                guard enabled, timer != nil else { return }
+                guard !Task.isCancelled, pendingQuit != nil || (enabled && timer != nil) else { return }
                 evaluate(settings, mic: mic)
             }
         }
@@ -226,6 +270,13 @@ final class AutoRecordController {
             if startingEventID == nil { failureShown = false }
         }
 
+        // A handoff resets the idle clock above. Retry a missed quit sample on the next tick.
+        if let quit = pendingQuit, mic.available {
+            pendingQuit = nil
+            guard currentSession?() === quit.session else { return }
+            stopImmediately(quit.session, on: .appQuit(quit.bundleID, mic))
+            return
+        }
         if let session = currentSession?() {
             evaluateStop(session: session, settings: settings, now: now, mic: mic)
         } else {
@@ -328,7 +379,7 @@ final class AutoRecordController {
         if startingEventID != event?.id { failureShown = false }
         startingEventID = nil
         if let event, handledEventIDs.insert(event.id).inserted { startingEventID = event.id }
-        startRecording?(trigger, MeetingContext(meeting: event, app: mic.names.first, appFamilies: mic.families))
+        startRecording?(trigger, MeetingContext(meeting: event, mic: mic))
     }
 
     /// The prompt itself can be refused, so report its outcome, not the preflight.
@@ -348,6 +399,39 @@ final class AutoRecordController {
     }
 
     // MARK: - stop
+
+    private func resetMicTiming() {
+        micActiveSince = nil
+        micIdleSince = nil
+        unavailableMicTicks = 0
+    }
+
+    enum EndSignal {
+        case sleep
+        case appQuit(String, MicActivityMonitor.Result)
+    }
+
+    nonisolated static func immediateStop(
+        trigger: RecordingSession.Trigger, micAppIDs: Set<String>, signal: EndSignal
+    ) -> String? {
+        guard trigger != .manual else { return nil }
+        switch signal {
+        case .sleep: return "system-sleep"
+        case .appQuit(let id, let mic):
+            // Core Audio can still list the exiting app's helper. Any other holder wins.
+            guard micAppIDs.contains(id), mic.available, !mic.active || mic.appBundleIDs == [id] else { return nil }
+            return "call-app-quit"
+        }
+    }
+
+    private func stopImmediately(_ session: RecordingSession, on signal: EndSignal) {
+        guard let reason = Self.immediateStop(
+            trigger: session.trigger, micAppIDs: session.context.micAppIDs, signal: signal) else { return }
+        resetMicTiming()
+        countdown.reset()
+        lastDecision = localised("stopped — the call ended", "остановила — звонок кончился")
+        stopRecording?(reason, 0)
+    }
 
     private func evaluateStop(
         session: RecordingSession,
@@ -482,14 +566,14 @@ final class AutoRecordController {
     // MARK: - discard
 
     /// The quiet an automatic recording had to sit through before this reason
-    /// could fire. None of it was the meeting: `call-ended` means nobody
+    /// could fire. A call app quitting ends the meeting with no wait. `call-ended` means nobody
     /// touched the microphone for `stopDelay`, `silence` means neither track
     /// made a sound for `silenceStop`, and `calendar-event-ended` means the
     /// far end was quiet for `calendarEndQuiet` after the event was over.
     /// A new call can cut the countdown short. Only subtract the time we actually waited.
     ///
     /// `nil` for every other reason, because the others say nothing about
-    /// whether a meeting happened: "app-quit" and "max-duration" mean we
+    /// whether a meeting happened: "system-sleep", "app-quit" and "max-duration" mean we
     /// stopped it, not that it ended. Treating those as evidence threw away
     /// the first fifteen seconds of a genuine call that happened to start
     /// while meetingcopilot was being reinstalled (2026.08.18).
@@ -497,6 +581,7 @@ final class AutoRecordController {
         for reason: String, settings: Config.AutoRecordSettings, countdownElapsed: TimeInterval = 0
     ) -> TimeInterval? {
         switch reason {
+        case "call-app-quit": return 0
         case "call-ended": return settings.stopDelay + countdownElapsed
         case "silence": return settings.silenceStop + countdownElapsed
         case "calendar-event-ended": return calendarEndQuiet + countdownElapsed

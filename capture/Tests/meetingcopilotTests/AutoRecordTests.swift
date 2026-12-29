@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 
@@ -173,6 +174,147 @@ struct AutoStopCountdownTests {
         clock.addTimeInterval(settings.startDelay)
         controller.tick()
         #expect(starts == 1)
+    }
+}
+
+@MainActor
+struct WorkspaceStopTests {
+    private func mic(_ ids: String...) -> MicActivityMonitor.Result {
+        MicActivityMonitor.evaluate(processes: ids.map {
+            AudioProcesses.Process(object: 1, pid: 100, bundleID: $0, name: "Call",
+                                   runningInput: true, runningOutput: true)
+        }, callApps: ["test.Browser", "test.Calls"])
+    }
+
+    @Test("Only system sleep ends an automatic session, and wake requires a fresh hold",
+          arguments: [RecordingSession.Trigger.micActivity, .calendar, .manual])
+    func sleepAndWake(_ trigger: RecordingSession.Trigger) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let held = mic("test.Browser.helper.Renderer")
+        let first = try RecordingSession(root: root, context: MeetingContext(meeting: nil, mic: held), trigger: trigger)
+        var session: RecordingSession? = first
+        var settings = Config.AutoRecordSettings()
+        settings.maxDuration = 60
+        var clock = first.startedAt.addingTimeInterval(settings.maxDuration)
+        let controller = AutoRecordController(settings: settings, calendar: nil, loadSettings: { settings },
+                                              checkMic: { _ in held }, now: { clock }, skips: { [] })
+        let center = NotificationCenter()
+        let observers = AppController.observeWorkspace(center, autoRecord: controller)
+        defer { for observer in observers { center.removeObserver(observer) } }
+        var starts: [RecordingSession.Trigger] = []
+        var stops: [String] = []
+        controller.currentSession = { session }
+        controller.startRecording = { trigger, _ in starts.append(trigger) }
+        controller.stopRecording = { reason, elapsed in
+            #expect(elapsed == 0)
+            stops.append(reason)
+            session = nil
+        }
+        controller.tick()
+        #expect(controller.countdown.pending?.reason == "max-duration")
+        center.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        #expect(stops.isEmpty)
+        center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        if trigger == .manual {
+            center.post(name: NSWorkspace.didWakeNotification, object: nil)
+            #expect(stops.isEmpty)
+            #expect(controller.countdown.pending?.reason == "max-duration")
+            return
+        }
+        #expect(stops == ["system-sleep"])
+        #expect(controller.countdown.pending == nil)
+        #expect(!AutoRecordController.shouldDiscard(
+            trigger: trigger, reason: "system-sleep", duration: 10, settings: settings))
+        clock.addTimeInterval(600)
+        controller.tick()
+        clock.addTimeInterval(settings.startDelay)
+        controller.tick()
+        #expect(starts.isEmpty)
+        center.post(name: NSWorkspace.didWakeNotification, object: nil)
+        controller.tick()
+        clock.addTimeInterval(settings.startDelay - 1)
+        controller.tick()
+        #expect(starts.isEmpty)
+        clock.addTimeInterval(1)
+        controller.tick()
+        #expect(starts == [.micActivity])
+    }
+
+    @Test("A sleep stop holds the final transcription until wake, even if wake wins the race")
+    func transcriptionAfterWake() async {
+        let controller = AutoRecordController(settings: .init(), calendar: nil)
+        controller.willSleep()
+        var started = false
+        var ready = false
+        let waiting = Task {
+            started = true
+            await controller.waitUntilAwake()
+            ready = true
+        }
+        while !started { await Task.yield() }
+        #expect(!ready)
+        controller.didWake()
+        await waiting.value
+        #expect(ready)
+        await controller.waitUntilAwake()
+    }
+
+    @Test("Only the original app quitting ends the call immediately",
+          arguments: ["browser", "native", "manual", "no-holder", "handoff", "overlap", "unavailable", "replaced"])
+    func callAppQuit(_ scenario: String) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = Config.AutoRecordSettings()
+        let native = scenario == "native"
+        let app = native ? "test.Calls2" : "test.Browser"
+        let original = scenario == "no-holder" ? mic() : mic(native ? app : app + ".helper.Renderer")
+        let trigger: RecordingSession.Trigger = scenario == "manual" ? .manual : native ? .micActivity : .calendar
+        var session: RecordingSession? = try RecordingSession(
+            root: root, context: MeetingContext(meeting: nil, mic: original), trigger: trigger)
+        var sample = original
+        var stops: [String] = []
+        let controller = AutoRecordController(settings: settings, calendar: nil, loadSettings: { settings },
+                                              checkMic: { _ in sample }, skips: { [] })
+        controller.currentSession = { session }
+        controller.stopRecording = { reason, elapsed in
+            #expect(elapsed == 0)
+            stops.append(reason)
+            session = nil
+        }
+        controller.tick()
+        sample = mic()
+        controller.applicationTerminated(app + ".helper.Renderer")
+        controller.applicationTerminated(app + "Preview")
+        controller.applicationTerminated("test.Calls")
+        controller.tick() // A tab releasing the mic still goes through the usual timers.
+        #expect(stops.isEmpty)
+        switch scenario {
+        case "browser": sample = original // A helper is still visible to Core Audio.
+        case "handoff": sample = mic("test.Calls2")
+        case "overlap": sample = mic(app, "test.BrowserPreview")
+        case "unavailable", "replaced": sample = .unavailable
+        default: break
+        }
+        controller.applicationTerminated(app)
+        if !sample.available {
+            #expect(stops.isEmpty)
+            if scenario == "replaced" { session = try RecordingSession(root: root, trigger: .micActivity) }
+            sample = mic()
+            controller.tick()
+        }
+        let ends = ["browser", "native", "unavailable"].contains(scenario)
+        #expect(stops == (ends ? ["call-app-quit"] : []))
+        #expect(controller.countdown.pending == nil)
+    }
+
+    @Test("App quit applies the minimum to the actual recording, with no trailing wait")
+    func quitMinimum() {
+        let settings = Config.AutoRecordSettings()
+        #expect(AutoRecordController.shouldDiscard(trigger: .micActivity, reason: "call-app-quit",
+                                                   duration: settings.minDuration - 1, settings: settings))
+        #expect(!AutoRecordController.shouldDiscard(trigger: .micActivity, reason: "call-app-quit",
+                                                    duration: settings.minDuration, settings: settings))
     }
 }
 

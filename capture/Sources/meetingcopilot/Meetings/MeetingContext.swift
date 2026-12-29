@@ -24,6 +24,8 @@ struct MeetingContext {
     /// Bundle-id families of the call app, for pointing the system-audio tap
     /// at the call rather than at everything the Mac plays.
     var appFamilies: [String] = []
+    /// Only the mic holders at start, even if the tap follows more apps later.
+    var micAppIDs = Set<String>()
     var attendees: [String] = []
     var remoteAttendees: [String] = []
     /// Conference link or location from the calendar event.
@@ -53,19 +55,21 @@ struct MeetingContext {
         self.scheduledEnd = scheduledEnd
     }
 
-    init(meeting: CalendarWatcher.Meeting?, app: String?, appFamilies: [String] = []) {
+    init(meeting: CalendarWatcher.Meeting?, mic: MicActivityMonitor.Result) {
+        let app = mic.names.first
         self.init(
             title: meeting?.title,
             // An unnameable process is better left out than turned into
             // something meaningless in a folder name.
             app: (app?.isEmpty ?? true) ? nil : app,
-            appFamilies: appFamilies,
+            appFamilies: mic.families,
             attendees: meeting?.attendees ?? [],
             remoteAttendees: meeting?.remoteAttendees ?? [],
             link: meeting?.link,
             scheduledStart: meeting?.start,
             scheduledEnd: meeting?.end
         )
+        micAppIDs = Set(mic.appBundleIDs.compactMap { $0 })
     }
 
     /// The part of a session folder's name that follows the timestamp, or nil

@@ -133,7 +133,14 @@ struct RetranscriptionTests {
         nonisolated let model = "test"
         nonisolated let input: TranscriptionInput = .perTrack
 
-        func prepare() async throws { throw CannotPrepare() }
+        private var onPrepare: (@Sendable () async -> Void)?
+        func onFirstPrepare(_ action: @escaping @Sendable () async -> Void) { onPrepare = action }
+        func prepare() async throws {
+            let action = onPrepare
+            onPrepare = nil
+            await action?()
+            throw CannotPrepare()
+        }
         func release() async {}
         func transcribe(_ audio: URL) async throws -> [TranscriptSegment] { [] }
     }
@@ -379,6 +386,32 @@ struct RetranscriptionTests {
     }
 
     // MARK: - one session, two processes
+
+    @Test("The wake handoff cannot enqueue a session already picked up by the network scan",
+          .enabled(if: Config.transcriptionEnabled()), .timeLimit(.minutes(1)))
+    func wakeDuringPendingScan() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("call", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: ["files": ["mic": "mic.caf"], "stop_reason": "system-sleep"])
+            .write(to: dir.appendingPathComponent("meta.json"))
+        let engine = BrokenEngine()
+        let coordinator = TranscriptionCoordinator(engine: engine, onStop: { nil })
+        await engine.onFirstPrepare { await coordinator.enqueue(dir) }
+        let statuses = AsyncStream<TranscriptionCoordinator.Status>.makeStream()
+        await coordinator.setStatusHandler { status in
+            statuses.continuation.yield(status)
+            if case .transcribing = status { return }
+            statuses.continuation.finish()
+        }
+        await coordinator.resumePending(root: root)
+        var starts = 0
+        for await status in statuses.stream {
+            if case .transcribing = status { starts += 1 }
+        }
+        #expect(starts == 1)
+    }
 
     /// The claim is only worth having if it goes away again. A run that leaves
     /// `.transcribing.json` behind locks the session out of every later queue

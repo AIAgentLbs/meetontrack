@@ -97,6 +97,9 @@ enum MicActivityMonitor {
         var allHolders: [String]
         var hasOutput = false
         var available = true
+        /// Full app IDs for quit notifications. A tap prefix can match several apps.
+        /// A bundleless holder still counts as a possible handoff.
+        var appBundleIDs = Set<String?>()
         static let unavailable = Result(active: false, names: [], families: [], allHolders: [], available: false)
     }
 
@@ -140,12 +143,14 @@ enum MicActivityMonitor {
         let holders = processes.filter(\.runningInput)
         var names: [String] = []
         var families: [String] = []
+        var appBundleIDs = Set<String?>()
         for holder in holders {
             if alwaysIgnored.contains(holder.bundleID) { continue }
             if ignoring.contains(holder.bundleID) || ignoring.contains(holder.name)
                 || (!holder.rawName.isEmpty && ignoring.contains(holder.rawName)) { continue }
             if !callApps.isEmpty && !AudioProcesses.belongs(holder, to: callApps) { continue }
             names.append(holder.name)
+            appBundleIDs.insert(holder.bundleID.isEmpty ? nil : AudioProcesses.family(of: holder, knownApps: []))
             if let family = AudioProcesses.family(of: holder, knownApps: callApps),
                !families.contains(family) {
                 families.append(family)
@@ -156,7 +161,8 @@ enum MicActivityMonitor {
             names: names,
             families: families,
             allHolders: holders.map(\.name),
-            hasOutput: AudioProcesses.matching(families: families, in: processes).contains { $0.runningOutput }
+            hasOutput: AudioProcesses.matching(families: families, in: processes).contains { $0.runningOutput },
+            appBundleIDs: appBundleIDs
         )
     }
 }

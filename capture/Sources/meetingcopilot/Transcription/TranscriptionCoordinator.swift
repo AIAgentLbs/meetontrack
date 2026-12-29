@@ -68,6 +68,10 @@ actor TranscriptionCoordinator {
     /// Queue a finished session. With transcription disabled in config, the
     /// on_stop hook still fires — it just gets an untranscribed folder.
     func enqueue(_ sessionDir: URL) {
+        // On wake the network's pending scan can reach the same recording first.
+        guard !queue.contains(sessionDir),
+              !FileManager.default.fileExists(atPath: sessionDir.appendingPathComponent("transcript.json").path)
+        else { return }
         guard Config.transcriptionEnabled() else {
             Task(priority: .background) {
                 do { try await archiveRecordingOnly(sessionDir) }
@@ -144,9 +148,10 @@ actor TranscriptionCoordinator {
     }
 
     private func drain() async {
-        while !queue.isEmpty {
-            let dir = queue.removeFirst()
-            publish(.transcribing(session: dir.lastPathComponent, queued: queue.count))
+        while let dir = queue.first {
+            // Keep the active folder visible to both enqueue and resumePending across awaits.
+            defer { queue.removeFirst() }
+            publish(.transcribing(session: dir.lastPathComponent, queued: queue.count - 1))
             do {
                 try await transcribeAndAnnounce(dir)
             } catch let busy as SessionClaim.Busy {
