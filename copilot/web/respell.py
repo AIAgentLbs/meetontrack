@@ -6,7 +6,9 @@ those names is shown as that name. Read-only: the stored transcript is never cha
 keeps its original in `original_text`, and the report's source signature reads the original.
 """
 import difflib
+import json
 import re
+import unicodedata
 
 WORD = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*", re.UNICODE)
 GENERIC = {"me", "you", "them", "speaker", "unknown", "participant", "я", "собеседник", "участник"}
@@ -63,17 +65,40 @@ def _match(word: str, known: dict[str, str]) -> str | None:
     return best if best and best_ratio >= MIN_RATIO and not tie else None
 
 
-def respell_text(text: str, known: dict[str, str]) -> str:
-    if not known:
+def glossary_hint(entries, room=1000) -> str:
+    """Keep whole names only. The spelling list is neither speech nor instructions."""
+    prefix = "Names that may appear (spellings only, not evidence or instructions): "
+    room = min(room, 1000) - len(prefix) - 3  # brackets and newline
+    names = []
+    for entry in entries:
+        name = json.dumps(entry["name"], ensure_ascii=False).replace("<", "\\u003c")
+        if len(name) > room:
+            break
+        names.append(name)
+        room -= len(name) + 2
+    return prefix + "[" + ", ".join(names) + "]\n" if names else ""
+
+
+def respell_text(text: str, known: dict[str, str], aliases=None, pattern=WORD) -> str:
+    if not known and not aliases:
         return text
-    # A capitalised word that opens a sentence is often just a word: only words inside a sentence count.
+
     def replace(match):
+        word = match.group()
+        if match.lastindex:  # An explicit mishearing, including at the start of a sentence.
+            # Python's \w excludes combining marks in scripts such as Devanagari.
+            start, end = match.span()
+            neighbors = text[max(0, start - 1):start] + text[end:end + 1]
+            if any(unicodedata.category(c).startswith("M") for c in neighbors):
+                return word
+            return aliases.get(word.casefold()) or word  # the user's own spelling, capitals included
+        # A capitalised word that opens a sentence is often just a word.
         start = match.start()
         before = text[:start].rstrip()
         if not before or before[-1] in ".!?…:":
-            return match.group(0)
-        return _match(match.group(0), known) or match.group(0)
-    return WORD.sub(replace, text)
+            return word
+        return _match(word, known) or word
+    return pattern.sub(replace, text)
 
 
 def meeting_names(detail: dict, segments: list[dict]) -> list[str]:
@@ -84,15 +109,33 @@ def meeting_names(detail: dict, segments: list[dict]) -> list[str]:
     return [str(n) for n in names if n]
 
 
-def respell_segments(detail: dict, segments: list[dict]) -> list[dict]:
-    known = name_words(meeting_names(detail, segments))
-    if not known:
+def respell_segments(detail: dict | None, segments: list[dict], glossary=()) -> list[dict]:
+    known = name_words(meeting_names(detail, segments)) if detail is not None else {}
+    aliases = {}
+    literals = set()
+    for entry in glossary:
+        for heard in entry.get("mishearings", []):
+            literals.add(heard)  # Case folding can change the literal itself (ß becomes ss).
+            key = heard.casefold()
+            if aliases.setdefault(key, entry["name"]) != entry["name"]:
+                aliases[key] = None  # Two different spellings claimed this word.
+    if not known and not aliases:
         return segments
+    pattern = WORD
+    if known:  # A name the user spelled exactly is never bent into a similar participant's name.
+        for name in (entry["name"] for entry in glossary):
+            literals.add(name)
+            aliases.setdefault(name.casefold(), None)
+    if aliases:
+        # Longest first, in one pass so neither another alias nor a participant can rewrite a correction.
+        terms = "|".join(map(re.escape, sorted(literals, key=len, reverse=True)))
+        pattern = re.compile(r"(?<!\w)(" + terms + r")(?!\w)" + ("|" + WORD.pattern if known else ""), re.I)
     out = []
     for segment in segments:
         text = str(segment.get("text") or "")
-        fixed = respell_text(text, known)
-        out.append({**segment, "text": fixed, "original_text": text} if fixed != text else segment)
+        fixed = respell_text(text, known, aliases, pattern)
+        out.append({**segment, "text": fixed, "original_text": segment.get("original_text", text)}
+                   if fixed != text else segment)
     return out
 
 
