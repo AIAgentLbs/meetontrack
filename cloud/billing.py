@@ -6,7 +6,7 @@ import time
 import stripe
 from flask import abort, current_app, g, render_template, request
 
-from plans import billing_enabled, entitlement
+from plans import billing_enabled, entitlement, subscription_active
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS trial_emails(hash TEXT PRIMARY KEY);
@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS billing(
 
 EVENTS = ["checkout.session.completed", "customer.subscription.created",
           "customer.subscription.updated", "customer.subscription.deleted",
-          "invoice.payment_failed", "invoice.paid", "invoice.updated"]
+          "invoice.payment_failed", "invoice.paid", "invoice.updated",
+          "charge.refunded", "charge.dispute.created", "charge.dispute.closed"]
 
 
 def start_trial(db, email, workspace):
@@ -34,9 +35,11 @@ def start_trial(db, email, workspace):
 
 def init_db(db):
     db.executescript(SCHEMA)
+    db.execute("BEGIN IMMEDIATE")
+    if "checked" not in {row[1] for row in db.execute("PRAGMA table_info(billing)")}:
+        db.execute("ALTER TABLE billing ADD COLUMN checked INTEGER NOT NULL DEFAULT 0")
     if not billing_enabled():
         return
-    db.execute("BEGIN IMMEDIATE")
     # Attribute a pre-existing workspace to its first owner.
     for email, workspace in db.execute("""SELECT email,workspace FROM members
             WHERE rowid IN (SELECT min(rowid) FROM members WHERE role='owner' GROUP BY workspace)
@@ -51,39 +54,63 @@ def is_owner(email, workspace):
 
 def subscriptions(customer):
     result = g.stripe.subscriptions.list({"customer": customer, "expand": ["data.latest_invoice"]})
-    live = [s for s in result.auto_paging_iter() if s.status not in ("canceled", "incomplete_expired")]
-    if len(live) > 1:
-        current_app.logger.error("Multiple live Stripe subscriptions for customer %s: %s",
-                                 customer, [s.id for s in live])
-    return live
+    return [s for s in result.auto_paging_iter() if s.status not in ("canceled", "incomplete_expired")]
 
 
-def refresh(customer):
-    # Serialize the remote read with the write so a stale response cannot win a race.
-    row = g.db.execute("SELECT subscription FROM billing WHERE customer=?", (customer,)).fetchone()
+def refresh(customer, *, checked=None, reversed_payment=None, lost=False):
+    # Concurrent requests for an expired period share the first Stripe read, even if it fails.
+    now = int(time.time())
+    row = g.db.execute("""UPDATE billing SET checked=? WHERE customer=?
+                          AND checked=coalesce(?,checked) RETURNING subscription""",
+                       (now, customer, checked)).fetchone()
     if not row:
-        return False
-    # A pending first payment must not consume the rest of a cardless trial.
-    live = [s for s in subscriptions(customer) if s.status != "incomplete"]
-    if not live:
+        return
+    live = subscriptions(customer)
+    if live and reversed_payment:
+        payments = g.stripe.invoice_payments.list({
+            "payment": {"type": "payment_intent", "payment_intent": reversed_payment},
+            "status": "paid", "expand": ["data.invoice"]})
+        for payment in payments.auto_paging_iter():
+            invoice = payment.invoice
+            details = invoice.parent and invoice.parent.subscription_details
+            sub = details and next((s for s in live if s.id == details.subscription), None)
+            if not sub:
+                continue
+            if lost or (sub.latest_invoice and sub.latest_invoice.id == invoice.id
+                        and payment.amount_paid == invoice.amount_paid and invoice.status == "paid"):
+                g.stripe.subscriptions.cancel(sub.id)
+                live.remove(sub)
+                # The reversal can arrive before the first subscription webhook.
+                g.db.execute("UPDATE billing SET trial_start=NULL WHERE customer=?", (customer,))
+    choices = []
+    for sub in live:
+        if sub.status == "incomplete":
+            continue  # Block another checkout without consuming the cardless trial.
+        item, = sub.items.data
+        plan = g.prices.get(item.price.id, "none")
+        seats = item.quantity
+        if plan == "none" or (plan == "personal" and seats != 1) or (plan == "team" and seats < 2):
+            current_app.logger.error("Unexpected Stripe price or quantity for subscription %s", sub.id)
+            plan, seats = "none", 1
+        end = min(sub.cancel_at, item.current_period_end) if sub.cancel_at else item.current_period_end
+        retry = sub.latest_invoice.next_payment_attempt if sub.status == "past_due" and sub.latest_invoice else None
+        cancel = sub.cancel_at_period_end or bool(sub.cancel_at)
+        active = plan != "none" and subscription_active(sub.status, end, cancel, retry, now)
+        rank = (active, plan != "none", seats, end, sub.id == row[0])
+        choices.append((rank, sub, plan, seats, end, cancel, retry))
+    if not choices:
         if row[0]:
             g.db.execute("""UPDATE billing SET subscription=NULL, status='canceled', cancel=0,
-                            until=min(until,?), retry=NULL WHERE customer=?""", (int(time.time()), customer))
-        return False
-    sub = next((s for s in live if s.id == row[0]), live[0])
-    item, = sub.items.data
-    plan = g.prices.get(item.price.id, "none")
-    seats = item.quantity
-    if plan == "none" or (plan == "personal" and seats != 1) or (plan == "team" and seats < 2):
-        current_app.logger.error("Unexpected Stripe price or quantity for subscription %s", sub.id)
-        plan, seats = "none", 1
-    end = min(sub.cancel_at, item.current_period_end) if sub.cancel_at else item.current_period_end
-    retry = sub.latest_invoice.next_payment_attempt if sub.status == "past_due" and sub.latest_invoice else None
+                            until=min(until,?), retry=NULL WHERE customer=?""", (now, customer))
+        return live[0] if live else None
+    _, sub, plan, seats, end, cancel, retry = max(choices, key=lambda choice: choice[0])
+    if len(live) > 1:
+        current_app.logger.error("Multiple live Stripe subscriptions for customer %s: keeping %s, review %s",
+                                 customer, sub.id, [s.id for s in live if s.id != sub.id])
     g.db.execute("""UPDATE billing SET trial_start=NULL, subscription=?, plan=?, status=?, seats=?,
                     started=?, until=?, cancel=?, retry=? WHERE customer=?""",
-                 (sub.id, plan, sub.status, seats, sub.start_date, end,
-                  sub.cancel_at_period_end or bool(sub.cancel_at), retry, customer))
-    return True
+                 (sub.id, plan, sub.status, seats, sub.start_date, end, cancel, retry, customer))
+    return sub
 
 
 def expire_checkouts(customer):
@@ -108,19 +135,23 @@ def account(email, workspace):
         return {}
     owner = is_owner(email, workspace)
     invoices = []
-    customer, subscription = g.db.execute("SELECT customer,subscription FROM billing WHERE workspace=?",
-                                          (workspace,)).fetchone()
+    customer, = g.db.execute("SELECT customer FROM billing WHERE workspace=?", (workspace,)).fetchone()
     if owner and customer:
-        try:
-            if request.args.get("billing") == "return":
-                with g.db:
-                    g.db.execute("BEGIN IMMEDIATE")
-                    subscription = refresh(customer)
-            invoices = list(g.stripe.invoices.list({"customer": customer, "limit": 100}).auto_paging_iter())
-        except stripe.StripeError:
-            invoices = None
+        if request.args.get("billing") == "return":
+            with g.db:
+                try:
+                    refresh(customer)
+                except stripe.StripeError:
+                    invoices = None  # Commit the attempt so entitlement won't immediately retry.
+        if invoices is not None:
+            try:
+                invoices = list(g.stripe.invoices.list({"customer": customer, "limit": 100}).auto_paging_iter())
+            except stripe.StripeError:
+                invoices = None
+    details = entitlement(g.db, workspace)
+    subscription, = g.db.execute("SELECT subscription FROM billing WHERE workspace=?", (workspace,)).fetchone()
     return dict(owner=owner, subscribed=bool(subscription), invoices=invoices,
-                offers=set(g.prices.values()), **entitlement(g.db, workspace))
+                offers=set(g.prices.values()), **details)
 
 
 def register(app, url, require):
@@ -186,7 +217,12 @@ def register(app, url, require):
                 abort(400)
             if customer:
                 expire_checkouts(customer)
-                if refresh(customer):
+                sub = refresh(customer)
+                if sub:
+                    if sub.status == "incomplete":
+                        invoice = getattr(sub, "latest_invoice", None)
+                        if invoice and invoice.hosted_invoice_url:
+                            return render_template("redirect.html", destination=invoice.hosted_invoice_url)
                     return portal(customer)
             else:
                 customer = api.customers.create({"email": email},
@@ -215,7 +251,24 @@ def register(app, url, require):
         except (ValueError, stripe.SignatureVerificationError):
             abort(400)
         if event.type in EVENTS:
+            obj = event.data.object
+            reversed_payment = None
+            lost = False
+            if event.type == "charge.refunded":
+                charge = api.charges.retrieve(obj.id)
+                customer = charge.customer
+                if charge.refunded:
+                    reversed_payment = charge.payment_intent
+            elif event.type.startswith("charge.dispute."):
+                dispute = api.disputes.retrieve(obj.id)
+                charge = api.charges.retrieve(dispute.charge)
+                customer = charge.customer
+                lost = dispute.status == "lost"
+                if lost:
+                    reversed_payment = charge.payment_intent
+            else:
+                customer = obj.customer
             with g.db:
                 g.db.execute("BEGIN IMMEDIATE")
-                refresh(event.data.object.customer)
+                refresh(customer, reversed_payment=reversed_payment, lost=lost)
         return "", 204

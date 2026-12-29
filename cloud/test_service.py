@@ -9,6 +9,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 import boto3
@@ -489,6 +490,28 @@ class CloudTest(unittest.TestCase):
         with sqlite3.connect(self.path) as db:
             db.execute("DROP TABLE workspaces")
         self.assertEqual(client.get("/health").status_code, 503)
+
+    def test_backup_forgets_deleted_transcript_words(self):
+        client, auth, workspace = self.login("erase@example.invalid")
+        # Simulate the old index with a stale posting and a surviving meeting.
+        with sqlite3.connect(self.path) as db:
+            db.execute("INSERT INTO search(search,rank) VALUES('secure-delete',0)")
+        self.assertEqual(self.put(client, auth, "old", text="zirquaveld").status_code, 201)
+        self.assertEqual(client.post("/meetings/old/delete").status_code, 302)
+        self.assertEqual(self.put(client, auth, text="vexquillora").status_code, 201)
+        with sqlite3.connect(self.path) as db:
+            statements = []
+            db.set_trace_callback(statements.append)
+            service.initialize(db)
+            service.initialize(db)
+            self.assertEqual(sum("'rebuild'" in sql for sql in statements), 1)
+        self.assertIn(b"vexquillora", client.get("/meetings?q=vexquillora").data)
+        self.assertEqual(client.post("/delete-account", data={"owned": workspace}).status_code, 302)
+        with patch("sys.argv", ["service.py", "backup", self.path + ".copy"]):
+            service.main(self.path)
+        backup = Path(self.path + ".copy").read_bytes()
+        for word in (b"zirquaveld", b"vexquillora"):
+            self.assertFalse(word in backup, word)
 
     def test_existing_database_migration(self):
         old = self.path + ".old"

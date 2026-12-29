@@ -29,6 +29,7 @@ from plans import entitlement
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(email TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS deletions(email TEXT PRIMARY KEY REFERENCES users ON DELETE CASCADE, owned TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY, quota INTEGER NOT NULL CHECK(quota>=0));
 CREATE TABLE IF NOT EXISTS members(
   email TEXT REFERENCES users ON DELETE CASCADE,
@@ -57,10 +58,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(workspace UNINDEXED,mid UNI
 CREATE TRIGGER IF NOT EXISTS unindex_meeting AFTER DELETE ON meetings BEGIN
   DELETE FROM search WHERE workspace=old.workspace AND mid=old.id;
 END;
-CREATE TRIGGER IF NOT EXISTS discard_retained_audio AFTER DELETE ON meetings
-WHEN old.audio_prefix IS NOT NULL BEGIN
-  INSERT INTO uploads(prefix,expires) VALUES(old.audio_prefix,0);
-END;
 """
 DATABASE = "/data/cloud.sqlite"
 TEXT_LIMIT = 100_000_000
@@ -72,8 +69,12 @@ FILE = re.compile(r'index\.html|transcript\.txt|assets/frame-\d+\.jpg|audio-\d+\
 
 
 def initialize(db):
+    db.execute("PRAGMA secure_delete=ON")
     db.executescript(SCHEMA + device.SCHEMA + events.SCHEMA + team.SCHEMA)
     db.execute("BEGIN IMMEDIATE")
+    if not db.execute("SELECT 1 FROM search_config WHERE k='secure-delete' AND v=1").fetchone():
+        db.execute("INSERT INTO search(search,rank) VALUES('secure-delete',1)")
+        db.execute("INSERT INTO search(search) VALUES('rebuild')")
     for table, columns in (
         ("sessions", ("computer TEXT", "last_used INTEGER")),
         ("meetings", ("digest TEXT", "prefix TEXT", "key_id TEXT", "started_at INTEGER", "seconds INTEGER",
@@ -89,6 +90,10 @@ def initialize(db):
                 if column == "prefix TEXT":
                     db.execute("UPDATE meetings SET prefix=workspace||'/'||id||'/'")
                     db.execute("INSERT INTO search(workspace,mid,title) SELECT workspace,id,title FROM meetings")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS discard_retained_audio AFTER DELETE ON meetings
+WHEN old.audio_prefix IS NOT NULL BEGIN
+  INSERT INTO uploads(prefix,expires) VALUES(old.audio_prefix,0);
+END""")
     events.purge(db)
 
 
@@ -208,6 +213,7 @@ def create_app(database=DATABASE):
         try:
             g.db = sqlite3.connect(database, timeout=60)
             g.db.execute("PRAGMA foreign_keys=ON")
+            g.db.execute("PRAGMA secure_delete=ON")
         except sqlite3.Error:
             if request.endpoint == "health":
                 return dict(ok=False), 503
@@ -259,6 +265,8 @@ def create_app(database=DATABASE):
     purge_speech = speech.register(app, database, require)
 
     def issue(email, workspace, kind, computer=None):
+        if g.db.execute("SELECT 1 FROM deletions WHERE email=?", (email,)).fetchone():
+            abort(401)
         token = secrets.token_urlsafe(32)
         now = int(time.time())
         g.db.execute("""INSERT INTO sessions(hash,email,workspace,kind,expires,computer,last_used)
@@ -426,11 +434,19 @@ def create_app(database=DATABASE):
         nonlocal next_cleanup
         if time.time() >= next_cleanup and request.endpoint != "health":
             next_cleanup = time.time() + 60
+            finish_deletions()
             cleanup()
 
     def check_deleted(workspace, mid):
         if g.db.execute("SELECT 1 FROM deleted_meetings WHERE workspace=? AND id=?", (workspace, mid)).fetchone():
             abort(410)
+
+    def finish_deletions():
+        for email, in g.db.execute("SELECT email FROM deletions").fetchall():
+            try:
+                finish_deletion(email)
+            except Exception as error:
+                app.logger.warning("Account deletion failed (%s). Will retry.", type(error).__name__)
 
     def allowance(workspace, mid, email):
         check_deleted(workspace, mid)
@@ -613,6 +629,24 @@ def create_app(database=DATABASE):
             owned = last_owned(email)
             if set(owned) != set(request.form.getlist("owned")):
                 abort(409)
+            # Freeze the confirmed scope and revoke sessions and devices before contacting Stripe.
+            g.db.execute("INSERT INTO deletions VALUES(?,?)", (email, json.dumps(owned)))
+            g.db.execute("DELETE FROM members WHERE email=?", (email,))
+            for workspace in owned:
+                g.db.execute("DELETE FROM members WHERE workspace=?", (workspace,))
+                g.db.execute("DELETE FROM invitations WHERE workspace=?", (workspace,))
+        g.web_user = None
+        finish_deletions()  # Accepted already: a failure here is not the person's to repeat.
+        cleanup()
+        return logout()
+
+    def finish_deletion(email):
+        with g.db:
+            g.db.execute("BEGIN IMMEDIATE")
+            row = g.db.execute("SELECT owned FROM deletions WHERE email=?", (email,)).fetchone()
+            if not row:
+                return
+            owned = json.loads(row[0])
             billing.cancel_owned(owned)
             for workspace in owned:
                 discard(workspace + "/")
@@ -624,8 +658,6 @@ def create_app(database=DATABASE):
             g.db.execute("DELETE FROM users WHERE email=?", (email,))
         if purge_speech:
             purge_speech()
-        cleanup()
-        return logout()
 
     @app.post("/logout")
     def logout():
