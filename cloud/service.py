@@ -14,6 +14,8 @@ from email.message import EmailMessage
 import boto3
 from flask import Flask, Response, abort, g, redirect, render_template, request
 
+from plans import entitlement
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(email TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY, quota INTEGER NOT NULL CHECK(quota>=0));
@@ -28,6 +30,9 @@ CREATE TABLE IF NOT EXISTS meetings(
   workspace TEXT REFERENCES workspaces ON DELETE CASCADE,
   id TEXT, title TEXT NOT NULL, files TEXT NOT NULL, size INTEGER NOT NULL,
   PRIMARY KEY(workspace,id));
+CREATE TABLE IF NOT EXISTS speech_jobs(
+  id TEXT PRIMARY KEY, workspace TEXT REFERENCES workspaces ON DELETE CASCADE,
+  seconds INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS links(hash TEXT PRIMARY KEY, email TEXT, expires INTEGER);
 CREATE TABLE IF NOT EXISTS sessions(
   hash TEXT PRIMARY KEY, email TEXT, workspace TEXT, kind TEXT, expires INTEGER,
@@ -158,7 +163,7 @@ def create_app(database="/data/cloud.sqlite"):
     @app.get("/api/account")
     def account():
         email, workspace = require("app")
-        return dict(email=email, workspace=workspace)
+        return dict(email=email, workspace=workspace, **entitlement(g.db, workspace))
 
     def last_owned(email):
         return [w for w, in g.db.execute("""SELECT workspace FROM members WHERE role='owner'
