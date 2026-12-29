@@ -2040,8 +2040,7 @@ class MeetingArchive:
             "pdf_path": str(pdf_path or ""),
             **({"pdf_error": pdf_error} if pdf_error else {}),
             "included_frames": len(frames),
-            "included_frame_ids": [frame.get("id") for frame in frames],
-            "included_frame_indexes": [detail["frames"].index(frame) for frame in frames],
+            "included_frame_ids": [frame.get("id") or frame.get("path") for frame in frames],
             "drive_status": "pending",
             # Keep sent markers durable even if the process exits during
             # a slow Drive refresh; a restart must not resend the memo.

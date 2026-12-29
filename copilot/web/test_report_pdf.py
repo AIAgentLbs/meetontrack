@@ -87,11 +87,10 @@ class ReportFrameTests(unittest.TestCase):
         self.archive.frames_provider = lambda: frames
         with patch.object(self.archive, "_print_pdf", side_effect=lambda html, pdf: pdf.write_bytes(b"%PDF")):
             meta = self.archive.generate_report("sample", deliver=False)
-        self.assertEqual(meta["included_frame_ids"], [None, "f2"])
+        self.assertEqual(meta["included_frame_ids"], [old["path"], "f2"])
         with patch.object(self.archive, "_choose_frames", side_effect=AssertionError("reselected images")):
             parts = dict(cloud_sync.parts(self.archive, self.archive.report_detail("sample")))
         self.assertEqual(parts["assets/frame-02.jpg"], Path(meta["html_path"]).parent / "assets/frame-02.jpg")
-        self.assertEqual(meta["included_frame_indexes"], [0, 2])
 
     def test_one_clear_photo_per_set_and_no_sampling_out_shares(self):
         group = ["Tavi Quill", "Lina Mossvale"]
