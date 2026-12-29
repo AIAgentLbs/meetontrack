@@ -81,6 +81,37 @@ class SpeechTest(unittest.TestCase):
     def usage(self):
         return self.client.get("/api/account", headers={"Authorization": "Bearer one"}).json["usage"]["transcription_seconds"]
 
+    def test_engine_switch_keeps_legacy_and_pending_jobs_on_their_provider(self):
+        path = self.submit()
+        with self.db:
+            self.db.execute("INSERT INTO speech_jobs(id,workspace,created) VALUES('prior','one',?)", (int(time.time()),))
+            self.db.execute("INSERT INTO speech_remote(id,remote,created) VALUES('prior','aai-123',?)",
+                            (int(time.time()),))
+        env = dict(SPEECH_ENGINE="elevenlabs", SPEECH_URL="https://other.invalid/v1", SPEECH_KEY="other",
+                   ASSEMBLYAI_URL=self.env["SPEECH_URL"], ASSEMBLYAI_KEY=self.env["SPEECH_KEY"])
+        with patch.dict(os.environ, {**self.env, **env}), patch("speech.threading.Thread") as thread:
+            self.client = create_app(self.path).test_client()
+            cleanup = thread.call_args.kwargs["args"][1]
+        reply = self.call(path)
+        self.assertEqual(reply.json["status"], "completed")
+        reply.close()
+        with patch("speech.time.time", return_value=time.time() + 86400):
+            cleanup()
+        self.assertEqual([x[:2] for x in self.calls[2:]], [
+            ("GET", "/v2/transcript/upstream"), ("DELETE", "/v2/transcript/upstream"),
+            ("GET", "/v2/transcript/aai-123"), ("DELETE", "/v2/transcript/aai-123")])
+
+    def test_switch_without_old_credentials_keeps_job_for_later(self):
+        path = self.submit()
+        env = dict(SPEECH_ENGINE="elevenlabs", ASSEMBLYAI_URL="", ASSEMBLYAI_KEY="")
+        with patch.dict(os.environ, {**self.env, **env}), patch("speech.threading.Thread") as thread:
+            self.client = create_app(self.path).test_client()
+            cleanup = thread.call_args.kwargs["args"][1]
+        self.assertEqual(self.call(path).status_code, 503)
+        cleanup()
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.db.execute("SELECT remote FROM speech_remote").fetchone(), ("upstream",))
+
     def test_refuse_before_streaming(self):
         reply = self.client.post("/stt/v2/upload")
         self.assertEqual((reply.status_code, reply.json), (401, {"error": "unauthorized"}))

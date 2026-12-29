@@ -73,6 +73,17 @@ Monitor `GET /health` for HTTP 200 and `{"ok":true}`. It checks SQLite without a
 
 `python service.py stats` prints UTC weeks starting on Monday, counts by event and distinct active workspaces. Events older than 13 months are removed on startup, ingestion, stats and backup. Account deletion removes that account's events even in shared workspaces.
 
+## Optional cloud transcription
+
+Set `SPEECH_URL` (HTTPS), `SPEECH_KEY` and `SPEECH_MODEL`. Without all three the service answers 503 `not_configured`. The model is your choice, there is no default. Audio leaves your server for that provider.
+
+* An AssemblyAI v2 compatible service needs nothing more.
+* For ElevenLabs set `SPEECH_ENGINE=elevenlabs` and the address that ends in `/v1`. The service needs `ffmpeg`, which the image includes. Each channel is sent and billed as a separate file. If one channel fails permanently, the service skips the remaining queued channels. The 3 GB temporary storage limit includes the expanded FLAC files. If ElevenLabs omits the duration, usage counts the longest channel including silence.
+
+The service requests deletion after collection, workspace deletion or within a day, and retries until confirmed. If an ElevenLabs response is lost, the job fails without an automatic resubmission. The provider may have charged for the request and retained a transcript the service cannot delete without its ID. Check the data use setting of the account before accepting other people's recordings.
+
+Changing `SPEECH_ENGINE` affects new jobs. Until old jobs and deletions finish, keep the previous provider's URL and key available as `ASSEMBLYAI_URL` and `ASSEMBLYAI_KEY` or `ELEVENLABS_URL` and `ELEVENLABS_KEY`.
+
 ## Optional Stripe billing
 
 Leave `STRIPE_SECRET_KEY` unset for self-hosting. The web service hides billing and enables both features. Setting the key starts billing on the next service start. Existing workspaces start their trial then. New workspaces start at first confirmed sign-in. A trial lasts 14 days without a card and includes three hours of transcription in total. Deleting the workspace leaves only a hash of the normalized trial email in the trial register.

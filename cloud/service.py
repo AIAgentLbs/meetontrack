@@ -256,7 +256,7 @@ def create_app(database=DATABASE):
         return user
 
     billing.register(app, url, require)
-    speech.register(app, database, require)
+    purge_speech = speech.register(app, database, require)
 
     def issue(email, workspace, kind, computer=None):
         token = secrets.token_urlsafe(32)
@@ -622,6 +622,8 @@ def create_app(database=DATABASE):
             g.db.execute("DELETE FROM events WHERE account=?", (digest(email),))
             g.db.execute("DELETE FROM devices WHERE email=?", (email,))
             g.db.execute("DELETE FROM users WHERE email=?", (email,))
+        if purge_speech:
+            purge_speech()
         cleanup()
         return logout()
 
