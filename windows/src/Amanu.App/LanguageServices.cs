@@ -6,6 +6,7 @@ using System.Net.Http.Json;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using Amanu.Core;
 using Amanu.Core.Configuration;
 using Amanu.Core.Processing;
 using static Amanu.Core.Localization.Localized;
@@ -18,11 +19,12 @@ namespace Amanu.App;
 /// that has never been told about one. Such a backend refusing the connection
 /// says nothing will change, so it never makes a pass wait for it.
 /// </param>
+/// <param name="AskDirect">Null when the local assistant runs the chosen provider.</param>
 public sealed record LanguageModelBackend(
     string Name,
     string? Model,
     bool UnchosenFallback,
-    Func<string, string, CancellationToken, Task<string>> Ask);
+    Func<string, string, CancellationToken, Task<string>>? AskDirect);
 
 /// <summary>The answer, and who gave it.</summary>
 public sealed record LanguageModelAnswer(string Text, string Backend, string? Model);
@@ -34,18 +36,37 @@ public sealed record LanguageModelAnswer(string Text, string Backend, string? Mo
 /// </summary>
 public sealed class LanguageModels(HttpClient httpClient, SecretStore secrets, Func<AppSettings> settings)
 {
+    internal HttpClient Assistant { get; init; } = AmanuRuntime.AssistantHttp;
+    internal Func<string?> AssistantPort { get; init; } = AmanuRuntime.RecordedAssistantPort;
+
     public IReadOnlyList<LanguageModelBackend> For(EgressPurpose purpose)
     {
         var current = settings();
         var route = MeetingEgress.Route(purpose, current);
         if (route is null) return [];
         var summary = current.Summary;
+        // MEETONTRACK-259: a shared choice never falls through to the legacy key store or auto chain.
+        string? chosenModel = null;
+        if (current.Unknown?.GetValueOrDefault("ai") is { ValueKind: JsonValueKind.Object } ai &&
+            ai.TryGetProperty("choice", out var choice))
+        {
+            if (choice.ValueKind != JsonValueKind.Object) return [];
+            string? Field(string key) => choice.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String
+                ? value.GetString()?.Trim() : null;
+            if (Field("provider") is not { Length: > 0 } provider || Field("model") is not { Length: > 0 } model ||
+                Field("effort") is null || Field("speed") is null) return [];
+            // Python owns the API adapter catalog and checks the choice again before using its key.
+            var native = LanguageModelChain.Order.FirstOrDefault(name => name == provider || name == provider + "-cli");
+            if (native is null) return [new(provider, model, false, AskDirect: null)];
+            chosenModel = model;
+            route = new(native, model);
+        }
         var candidates = new Dictionary<string, LanguageModelBackend>();
 
         if (CommandLineTools.Find("claude") is { } claude)
             candidates["claude-cli"] = new("claude-cli", route.AnthropicModel, false,
                 (system, prompt, token) => ClaudeCliAsync(claude, route.AnthropicModel, system, prompt, token));
-        if (secrets.Get(SecretNames.Anthropic) is { Length: > 0 } anthropicKey)
+        if (chosenModel is null && secrets.Get(SecretNames.Anthropic) is { Length: > 0 } anthropicKey)
         {
             var model = route.AnthropicModel ?? summary.AnthropicModel;
             candidates["anthropic-api"] = new("anthropic-api", model, false,
@@ -53,17 +74,20 @@ public sealed class LanguageModels(HttpClient httpClient, SecretStore secrets, F
         }
         // The OpenAI default is an API model; codex on a ChatGPT sign-in refuses
         // it, so codex is told a model only when somebody chose one.
-        var codexModel = summary.OpenAiModel == new SummarySettings().OpenAiModel ? null : summary.OpenAiModel;
+        var codexModel = chosenModel ?? (summary.OpenAiModel == new SummarySettings().OpenAiModel ? null : summary.OpenAiModel);
         if (CommandLineTools.Find("codex") is { } codex)
             candidates["codex-cli"] = new("codex-cli", codexModel, false,
                 (system, prompt, token) => CodexCliAsync(codex, codexModel, system, prompt, token));
-        if (KeyRouting.AcceptableServer(summary.EffectiveOpenAiBaseUrl)
+        if (chosenModel is null && KeyRouting.AcceptableServer(summary.EffectiveOpenAiBaseUrl)
             && KeyRouting.SummaryOpenAiKey(summary.EffectiveOpenAiBaseUrl, secrets.Get(SecretNames.OpenAi), secrets.Get(SecretNames.OpenAiCompatible)) is { Length: > 0 } openAiKey)
             candidates["openai-api"] = new("openai-api", summary.OpenAiModel, false,
                 (system, prompt, token) => OpenAiAsync(openAiKey, summary.EffectiveOpenAiBaseUrl, summary.OpenAiModel, system, prompt, token));
         if (KeyRouting.AcceptableServer(summary.OllamaBaseUrl))
-            candidates["ollama"] = new("ollama", summary.OllamaModel, route.Preference != "ollama",
-                (system, prompt, token) => OllamaAsync(summary.OllamaBaseUrl, summary.OllamaModel, system, prompt, token));
+        {
+            var model = chosenModel ?? summary.OllamaModel;
+            candidates["ollama"] = new("ollama", model, route.Preference != "ollama",
+                (system, prompt, token) => OllamaAsync(summary.OllamaBaseUrl, model, system, prompt, token));
+        }
 
         return LanguageModelChain.Allowed(route.Preference, candidates.ContainsKey).Select(name => candidates[name]).ToArray();
     }
@@ -81,6 +105,15 @@ public sealed class LanguageModels(HttpClient httpClient, SecretStore secrets, F
             "No model is set up for this: install Claude Code or Codex, add an API key, or run Ollama.",
             "Для этого не настроена ни одна модель: установите Claude Code или Codex, добавьте API-ключ или запустите Ollama."));
         if (backends.Count == 0) throw noModel;
+        if (purpose == EgressPurpose.Summary && backends[0].AskDirect is not null &&
+            settings().Unknown?.GetValueOrDefault("glossary") is { ValueKind: JsonValueKind.Array } glossary && glossary.GetArrayLength() > 0)
+        {
+            try
+            {
+                prompt = (await RecorderAsync(backends[0], purpose, system, prompt, prepare: true, cancellationToken).ConfigureAwait(false)).Text;
+            }
+            catch (ProcessingFailure) { } // A direct backend still works when the assistant is offline.
+        }
         var errors = new List<string>();
         var transient = false;
         // Whether every backend was an Ollama nobody chose that isn't running —
@@ -90,9 +123,11 @@ public sealed class LanguageModels(HttpClient httpClient, SecretStore secrets, F
         var onlyAbsentFallbacks = true;
         foreach (var backend in backends)
         {
+            if (backend.AskDirect is null)
+                return await RecorderAsync(backend, purpose, system, prompt, prepare: false, cancellationToken).ConfigureAwait(false);
             try
             {
-                var text = (await backend.Ask(system, prompt, cancellationToken).ConfigureAwait(false)).Trim();
+                var text = (await backend.AskDirect(system, prompt, cancellationToken).ConfigureAwait(false)).Trim();
                 if (text.Length > 0) return new LanguageModelAnswer(text, backend.Name, backend.Model);
                 errors.Add($"{backend.Name}: " + T("returned nothing", "ничего не ответил"));
                 onlyAbsentFallbacks = false;
@@ -107,6 +142,42 @@ public sealed class LanguageModels(HttpClient httpClient, SecretStore secrets, F
         }
         if (onlyAbsentFallbacks) throw noModel;
         throw new ProcessingFailure(transient ? FailureKind.Transient : FailureKind.Recording, string.Join("; ", errors));
+    }
+
+    private async Task<LanguageModelAnswer> RecorderAsync(LanguageModelBackend backend, EgressPurpose purpose,
+        string system, string prompt, bool prepare, CancellationToken cancellationToken)
+    {
+        var unavailable = ProcessingFailure.FromHttp("MeetOnTrack", null, null);
+        // The launcher records the port on every start; without a usable record it is the usual one.
+        if (!int.TryParse(AssistantPort(), out var port) || port is < 1 or > 65535) port = AssistantAddress.DefaultPort;
+        if (!await AmanuRuntime.AnswersAsAssistantAsync(Assistant, port, cancellationToken).ConfigureAwait(false))
+            throw unavailable;
+
+        var task = purpose == EgressPurpose.Summary ? "summary" : "speaker_names";
+        var url = $"http://127.0.0.1:{port}/api/ai/recorder" + (prepare ? "/prepare" : "");
+        // Handler._body requires Content-Length. JsonContent can send a chunked body.
+        using var content = new StringContent(JsonSerializer.Serialize(new { task, system, prompt }), Encoding.UTF8, "application/json");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (prepare) timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            using var response = await Assistant.PostAsync(url, content, timeout.Token).ConfigureAwait(false);
+            var json = await response.Content.ReadFromJsonAsync<JsonElement>(timeout.Token).ConfigureAwait(false);
+            if (json.ValueKind != JsonValueKind.Object) throw unavailable;
+            if (!response.IsSuccessStatusCode || !json.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True)
+                throw json.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String
+                    ? new ProcessingFailure(FailureKind.Transient, error.GetString()!) : unavailable;
+            if (!json.TryGetProperty("text", out var text) || text.ValueKind != JsonValueKind.String ||
+                string.IsNullOrWhiteSpace(text.GetString())) throw unavailable;
+            var model = json.TryGetProperty("model", out var actual) && actual.ValueKind == JsonValueKind.String
+                ? actual.GetString() : backend.Model;
+            return new(text.GetString()!, backend.Name, model);
+        }
+        catch (Exception error) when (!cancellationToken.IsCancellationRequested &&
+            error is HttpRequestException or OperationCanceledException or JsonException)
+        {
+            throw unavailable;
+        }
     }
 
     private async Task<string> AnthropicAsync(string key, string model, string system, string prompt, CancellationToken cancellationToken)

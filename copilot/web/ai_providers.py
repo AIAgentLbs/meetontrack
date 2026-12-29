@@ -38,12 +38,12 @@ import uuid
 from first_run import ai_failure, pick_codex
 from private_dirs import private_dir
 
-# The AI tasks. summary and speaker_names run in the Swift recorder; Python lists and checks them.
+# Both recorders supply the prompts for summary and speaker_names.
 PURPOSES = ("live_analysis", "live_translation", "frame_relevance", "summary_rewrite", "summary", "speaker_names",
             "fact_check", "memo", "memo_check", "teleprompter")
 LIVE_PURPOSES = {"teleprompter"}  # run at `ai.live_effort` (owner 2026-12-08, MEETONTRACK-234)
 NEEDS_IMAGE = {"frame_relevance"}
-RECORDER_TASKS = {"summary", "speaker_names"}  # run by the Swift recorder (Summary/LLMBackend.swift)
+RECORDER_TASKS = {"summary", "speaker_names"}
 CHOICE_KEYS = ("provider", "model", "effort", "speed")
 STANDARD = "standard"  # an explicit "no speed tier" when a model offers tiers
 WINDOWS = os.name == "nt"
@@ -904,7 +904,7 @@ class ApiKeyAdapter:
     """One provider behind an API key: models from GET /models, answers from POST /chat/completions.
     Stateless like Ollama, so a kept conversation is held here."""
     reads_files, web_search, takes_rules = False, False, True
-    recorder = not WINDOWS  # the Mac recorder reaches these through POST /api/ai/recorder (MEETONTRACK-252)
+    recorder = True  # Both recorders use POST /api/ai/recorder (MEETONTRACK-252, MEETONTRACK-259).
     key_required = True
     SESSIONS, HISTORY = 8, 40
 

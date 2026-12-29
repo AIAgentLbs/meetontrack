@@ -47,11 +47,14 @@ class PollTests(unittest.TestCase):
         archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
         system = "You are taking notes on a meeting from its transcript."
         prompt = "Meeting notes\n\n---\nme: Xelmap arrived."
-        with patch.object(server, "ARCHIVE", archive), patch.object(server.AI, "resolve"), \
+        with patch.object(server, "ARCHIVE", archive), patch.object(server.AI, "resolve") as resolve, \
                 patch.object(server.AI, "run", return_value=SimpleNamespace(text="ok", model="fixture")) as run:
-            def sent(rules):
-                result = response("POST", "/api/ai/recorder", body={"system": rules, "prompt": prompt})
+            def sent(rules, **fields):
+                result = response("POST", "/api/ai/recorder", body={"system": rules, "prompt": prompt, **fields})
                 self.assertIn(b" 200 ", result.splitlines()[0])
+                if fields:
+                    resolve.assert_called_with(fields["task"])
+                    self.assertEqual(run.call_args.args[0], fields["task"])
                 self.assertEqual(run.call_args.kwargs["rules"], rules)
                 return run.call_args.args[1]
 
@@ -62,11 +65,39 @@ class PollTests(unittest.TestCase):
             self.assertIn("Names that may appear", summary)
             self.assertIn("Nuvoro", summary)
             self.assertIn("me: Zelmap arrived.", summary)
+            self.assertEqual(sent("Revised instructions", task="summary"), summary)
+            self.assertEqual(sent(system, task="speaker_names"), prompt)
             prompt = "Meeting notes\n\n---\nNadia Vell: Xelmap arrived."
             self.assertIn("Nadia Vell: Zelmap arrived.", sent(system))
             self.assertEqual(sent("You are identifying who spoke in a meeting transcript."), prompt)
             prompt = "Meeting notes\n\n---\nme: " + "x" * 59996
             self.assertEqual(sent(system), prompt)
+
+    def test_windows_summary_and_local_preparation_correct_only_speech(self):
+        markdown = ("Transcript:\n# Xelmap\r\n\r\nengine: Xelmap (demo)\r\nspeakers: them → Xelmap\r\n\r\n"
+                    "**[1:02:03] Xelmap:** Xelmap arrived.\r\n\r\n")
+        payload = {"task": "summary", "system": "Fixture template", "prompt": markdown}
+        glossary = [{"name": "Zelmap", "mishearings": ["xelmap"]}]
+        with patch.object(server, "ARCHIVE", SimpleNamespace(glossary=glossary)), \
+                patch.object(server.AI, "resolve") as resolve, \
+                patch.object(server.AI, "run", return_value=SimpleNamespace(text="ok", model="fixture")) as run:
+            path = "/api/ai/recorder"
+            for prompt in (markdown, "Transcript:\n**[0:12] them:** Xelmap arrived.\r\n",
+                           "Instructions\n\n---\nme: Xelmap arrived."):
+                payload["prompt"] = prompt
+                expected = server.glossary_hint(glossary) + prompt.replace("Xelmap arrived", "Zelmap arrived")
+                result = response("POST", path + "/prepare", body=payload)
+                self.assertIn(b" 200 ", result.splitlines()[0])
+                self.assertEqual(json.loads(result.split(b"\r\n\r\n")[1])["text"], expected)
+                resolve.assert_not_called()
+                run.assert_not_called()
+                self.assertIn(b" 200 ", response("POST", path, body=payload).splitlines()[0])
+                self.assertEqual(run.call_args.args[1], expected)
+                run.reset_mock()
+                resolve.reset_mock()
+            for task in ("other", [], None):
+                self.assertIn(b" 400 ", response("POST", path, body={**payload, "task": task}).splitlines()[0])
+            run.assert_not_called()
 
     def test_live_glossary_changes_the_view_and_analysis_but_not_the_recording(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

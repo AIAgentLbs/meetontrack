@@ -67,7 +67,7 @@ from teams_participants import teams_one_to_one_name, teams_participant_labels
 from zoom_participants import (SHARING, ZOOM_OCR_SPEAKERS, is_zoom_meeting, label_frames, shared_frame, shared_screen_speaker,
                                legacy_zoom_names, zoom_name, zoom_segments, zoom_tiles)
 from first_run import AIReadiness
-from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, SignIns, _file_lock
+from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, RECORDER_TASKS, SignIns, _file_lock
 import contact_cards
 import memo_check
 from fact_check import FactChecks, extraction_rules, fetch_text, parse_claims, strip_claims, verify as verify_fact, with_speakers
@@ -3755,7 +3755,8 @@ class Handler(BaseHTTPRequestHandler):
     def _body(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
         # A whole transcript reaches /api/ai/recorder in one prompt (MEETONTRACK-252).
-        limit = {"/api/meeting-chat/import": 2_500_000, "/api/ai/recorder": 8_000_000}.get(urlparse(self.path).path, 50000)
+        limit = {"/api/meeting-chat/import": 2_500_000, "/api/ai/recorder": 8_000_000,
+                 "/api/ai/recorder/prepare": 8_000_000}.get(urlparse(self.path).path, 50000)
         if length <= 0 or length > limit:
             raise ValueError("Invalid request body")
         return json.loads(self.rfile.read(length).decode("utf-8"))
@@ -3995,29 +3996,40 @@ class Handler(BaseHTTPRequestHandler):
                 if base_url is not None and (not isinstance(base_url, str) or len(base_url) > 500):
                     raise ValueError("Enter the base URL")
                 self._json({"ok": True, "options": AI.set_key(str(payload.get("provider") or ""), key, base_url)})
-            elif path == "/api/ai/recorder":
-                # The Mac recorder's summary and speaker names with an API-key provider (MEETONTRACK-252):
-                # the key stays here, the recorder sends its system and user prompts.
+            elif path in ("/api/ai/recorder", "/api/ai/recorder/prepare"):
                 system, prompt = payload.get("system"), payload.get("prompt")
                 if not isinstance(system, str) or not isinstance(prompt, str) or not prompt.strip():
                     raise ValueError("Send system and prompt")
-                ticket = AI.resolve("summary")
-                if ticket.state == "ready" and not isinstance(AI.adapters[ticket.choice["provider"]], ApiKeyAdapter):
-                    raise ValueError("The recorder runs this provider itself")
-                # shortcut: the recorder supplies no task id. Match Summarizer.swift until the protocol carries one.
-                if system.startswith("You are taking notes on a meeting from its transcript.") and (glossary := ARCHIVE.glossary):
-                    header, separator, body = prompt.partition("\n\n---\n")
-                    limit = 60_000  # Summarizer.maxCharsPerCall
+                task = payload.get("task", "summary")
+                if not isinstance(task, str) or task not in RECORDER_TASKS:
+                    raise ValueError("Invalid request body")
+                # Only older Swift recorders need the prompt match (MEETONTRACK-318).
+                summary = task == "summary" and ("task" in payload or system.startswith(
+                    "You are taking notes on a meeting from its transcript."))
+                if summary and (glossary := ARCHIVE.glossary):
+                    if prompt.startswith("Transcript:\n"):  # TranscriptWriter.RenderMarkdown, including later chunks
+                        header, separator, body = prompt.partition("\n")
+                        label = r"\*\*\[\d+:\d\d(?::\d\d)?\] .+?:\*\* "
+                    else:
+                        header, separator, body = prompt.partition("\n\n---\n")
+                        label = r"[^:\n]{1,80}: "
+                    limit = 60_000  # Summarizer.maxCharsPerCall and SummaryChunker.Split
                     lines = body.split("\n")
                     speech = [{"index": i, "label": m[0], "text": line[m.end():]} for i, line in enumerate(lines)
-                              if (m := re.match(r"[^:\n]{1,80}: ", line))]
+                              if (m := re.match(label, line))]
                     for line in respell_segments(None, speech, glossary):
                         lines[line["index"]] = line["label"] + line["text"]
                     corrected = "\n".join(lines)
                     if len(corrected) <= limit:
                         body = corrected
                     prompt = glossary_hint(glossary, limit - len(body)) + header + separator + body
-                reply = AI.run("summary", prompt, ticket, rules=system, timeout=1800)
+                # A separate path cannot accidentally run a provider on an older server.
+                if path.endswith("/prepare"):
+                    return self._json({"ok": True, "text": prompt})
+                ticket = AI.resolve(task)
+                if ticket.state == "ready" and not isinstance(AI.adapters[ticket.choice["provider"]], ApiKeyAdapter):
+                    raise ValueError("The recorder runs this provider itself")
+                reply = AI.run(task, prompt, ticket, rules=system, timeout=1800)
                 self._json({"ok": True, "text": reply.text, "model": reply.model})
             elif path == "/api/ai/live_effort":
                 # Live tasks (the teleprompter) run the chosen model at this effort; '' means low (MEETONTRACK-234).

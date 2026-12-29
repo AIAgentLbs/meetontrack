@@ -559,7 +559,8 @@ public sealed class AmanuRuntime : IAsyncDisposable
     /// </summary>
     public static void OpenAssistant()
     {
-        var url = AssistantAddress.Url(RecordedAssistantPort(), AnswersAsAssistant);
+        var url = AssistantAddress.Url(RecordedAssistantPort(), port =>
+            AnswersAsAssistantAsync(AssistantHttp, port, CancellationToken.None).GetAwaiter().GetResult());
         try
         {
             dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")!)!;
@@ -583,7 +584,7 @@ public sealed class AmanuRuntime : IAsyncDisposable
     }
 
     /// <summary>The port meeting-copilot.ps1 recorded when 43121 was taken (MEETONTRACK-131), if any.</summary>
-    private static string? RecordedAssistantPort()
+    internal static string? RecordedAssistantPort()
     {
         try
         {
@@ -593,18 +594,23 @@ public sealed class AmanuRuntime : IAsyncDisposable
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return null; }
     }
 
+    internal static readonly HttpClient AssistantHttp = new(new HttpClientHandler
+        { AllowAutoRedirect = false, UseProxy = false, UseCookies = false }) { Timeout = TimeSpan.FromMinutes(30) };
+
     /// <summary>Whether the service on <paramref name="port"/> is MeetOnTrack's, as /api/health says.</summary>
-    private static bool AnswersAsAssistant(int port)
+    internal static async Task<bool> AnswersAsAssistantAsync(HttpClient client, int port, CancellationToken cancellationToken)
     {
         try
         {
-            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(1) };
-            using var health = JsonDocument.Parse(client.GetStringAsync($"http://127.0.0.1:{port}/api/health").GetAwaiter().GetResult());
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(1));
+            using var health = JsonDocument.Parse(await client.GetStringAsync($"http://127.0.0.1:{port}/api/health", timeout.Token).ConfigureAwait(false));
             return health.RootElement.ValueKind == JsonValueKind.Object
                 && health.RootElement.TryGetProperty("service", out var service)
                 && service.ValueKind == JsonValueKind.String && service.ValueEquals("meeting-copilot");
         }
-        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or JsonException) { return false; }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested &&
+            exception is HttpRequestException or OperationCanceledException or JsonException) { return false; }
     }
 
     /// <summary>The default https browser when it can open an app window, null when it can't, Edge when unknown.</summary>

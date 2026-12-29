@@ -503,7 +503,7 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
 
     /// <summary>
     /// The cloud first when the plan has one, and this computer's model only when
-    /// the cloud could not be reached or was busy — for this session alone. Each
+    /// the cloud could not be reached, was busy or timed out — for this session alone. Each
     /// engine gets <paramref name="limit"/>; past it a <see cref="TimeoutException"/>
     /// says the transcription did not finish.
     /// </summary>
@@ -520,7 +520,8 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
                 return result;
             }
             catch (Exception failure) when (!cancellationToken.IsCancellationRequested &&
-                (cloud == CloudSpeech.Id || (plan.Local is not null && failure is ProcessingFailure { Kind: not FailureKind.Recording })))
+                (cloud == CloudSpeech.Id || (plan.Local is not null &&
+                    failure is TimeoutException or ProcessingFailure { Kind: not FailureKind.Recording })))
             {
                 // A cloud failure never consumes a recording attempt, including a watchdog timeout.
                 var reason = cloud == CloudSpeech.Id && failure is not ProcessingFailure { Kind: FailureKind.Environmental }

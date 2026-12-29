@@ -563,6 +563,37 @@ struct AIChoiceTests {
 
     // MARK: - API-key providers (MEETONTRACK-252)
 
+    @Test("The app runs both key-backed tasks and only prepares direct summaries")
+    func recorderTasks() async throws {
+        let dir = try scratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = dir.appendingPathComponent("log")
+        let cli = try fakeCLI(at: dir.appendingPathComponent("codex"), log: log, reply: """
+            {"type":"item.completed","item":{"type":"agent_message","text":"direct"}}
+            """)
+        for provider in ["custom", "codex"] {
+            var settings = config(["provider": provider, "model": "fixture", "effort": "", "speed": ""])
+            settings["glossary"] = [["name": "Zelmap"]]
+            for task in ["summary", "speaker_names"] {
+                let backend = try ready(LLMBackend.resolve(
+                    config: settings, tool: { _ in cli.path }, task: task, recorder: { choice, body, prepare in
+                        #expect(body == ["task": task, "system": "rules", "prompt": "original"])
+                        #expect(prepare == (provider == "codex"))
+                        #expect(!prepare || task == "summary")
+                        return LLMReply(text: "prepared", model: choice.model)
+                    }))
+                let reply = try await backend.call("rules", "original")
+                if provider == "custom" {
+                    #expect(reply.text == "prepared")
+                } else {
+                    #expect(reply.text == "direct")
+                    let sent = try recorded(log)
+                    #expect(sent.stdin == (task == "summary" ? "rules\n\nprepared" : "rules\n\noriginal"))
+                }
+            }
+        }
+    }
+
     @Test("An API-key provider runs through the app's server, found by its port file")
     func apiKeyProviderIsServed() throws {
         let backend = try ready(LLMBackend.resolve(

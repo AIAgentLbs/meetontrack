@@ -19,7 +19,7 @@ struct LLMBackend {
     /// The model id that was asked for.
     let model: String
     /// (system prompt, user prompt) → the answer and the model that gave it.
-    let call: (String, String) async throws -> LLMReply
+    var call: (String, String) async throws -> LLMReply
     /// The most prompt units (see `measure`) one call may carry, when the provider has a
     /// limit worth sizing to (Ollama's context window); nil means no such limit.
     var inputLimit: () async throws -> Int? = { nil }
@@ -29,43 +29,64 @@ struct LLMBackend {
 
     /// The backend for the person's choice, from their config. Runs the
     /// one-time migration of the old summary settings first.
-    static func resolve() -> LLMBackendResolution {
+    static func resolve(task: String = "summary") -> LLMBackendResolution {
         Config.migrateLegacyAIChoices()
         if let problem = Config.loadProblem() { return .unavailable(problem) }
-        return resolve(config: Config.current(), tool: cliPath)
+        return resolve(config: Config.current(), tool: cliPath, task: task)
     }
 
     static func resolve(
         config: [String: Any]?,
         tool: (String) -> String?,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        task: String = "summary",
+        recorder: @escaping (AIChoice, [String: String], Bool) async throws -> LLMReply = recorderPost
     ) -> LLMBackendResolution {
         switch AIChoice.resolve(in: config) {
         case .needsChoice: return .needsChoice
         case .unavailable(let reason): return .unavailable(reason)
         case .ready(let choice):
+            let served = AIChoice.served.contains(choice.provider)
+            func post(_ system: String, _ prompt: String) async throws -> LLMReply {
+                try await recorder(choice, ["task": task, "system": system, "prompt": prompt], !served)
+            }
+            if served {
+                return .ready(LLMBackend(name: choice.provider, model: choice.model, call: post))
+            }
+            let direct: LLMBackend
             switch choice.provider {
             case "codex":
                 guard let path = tool("codex") else { return .unavailable("the codex CLI is not installed") }
-                return .ready(codex(path: path, choice: choice))
+                direct = codex(path: path, choice: choice)
             case "claude":
                 guard let path = tool("claude") else { return .unavailable("the claude CLI is not installed") }
                 guard ["", "standard", "fastMode"].contains(choice.speed) else {
                     return .unavailable("claude offers no speed tier \(choice.speed)")
                 }
-                return .ready(claude(path: path, choice: choice))
+                direct = claude(path: path, choice: choice)
             case "antigravity":
                 guard let path = tool("agy") else { return .unavailable("the agy CLI is not installed") }
                 // `agy models` reports no speed tiers (same rule as Python choice_problem).
                 guard choice.speed.isEmpty else {
                     return .unavailable("antigravity offers no speed tier \(choice.speed)")
                 }
-                return .ready(antigravity(path: path, choice: choice, environment: environment))
-            case let provider where AIChoice.served.contains(provider):
-                return .ready(served(choice: choice))
+                direct = antigravity(path: path, choice: choice, environment: environment)
             default:
-                return .ready(ollama(choice: choice, url: ollamaChatURL(environment: environment)))
+                direct = ollama(choice: choice, url: ollamaChatURL(environment: environment))
             }
+            guard task == "summary", let glossary = config?["glossary"] as? [Any], !glossary.isEmpty
+            else { return .ready(direct) }
+            // MEETONTRACK-318: reuse Python's spelling rules without making a direct model depend on it.
+            var backend = direct
+            backend.call = { system, prompt in
+                guard let prepared = try? await post(system, prompt).text, prepared != prompt
+                else { return try await direct.call(system, prompt) }
+                if let limit = try await direct.inputLimit(), direct.measure("\(system)\n\n\(prepared)") > limit {
+                    return try await direct.call(system, prompt)
+                }
+                return try await direct.call(system, prepared)
+            }
+            return .ready(backend)
         }
     }
 
@@ -375,17 +396,17 @@ struct LLMBackend {
 
     /// The key stays with the server that saved it: the recorder never reads it, so
     /// no Keychain prompt, and the server runs the same chat call as the app does.
-    private static func served(choice: AIChoice) -> LLMBackend {
-        LLMBackend(name: choice.provider, model: choice.model) { system, prompt in
-            guard let url = servedURL() else {
-                throw LLMError.http(0, "MeetOnTrack is not running; open it so \(choice.provider) can be reached")
-            }
-            let json = try await ollamaPost(url, ["system": system, "prompt": prompt], timeout: 1800, label: choice.provider)
-            guard let text = json["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw LLMError.emptyResponse(choice.provider)
-            }
-            return LLMReply(text: text, model: json["model"] as? String ?? choice.model)
+    private static func recorderPost(_ choice: AIChoice, _ body: [String: String], _ prepareOnly: Bool) async throws -> LLMReply {
+        guard let url = servedURL(), let port = url.port else {
+            throw LLMError.http(0, "MeetOnTrack is not running; open it so \(choice.provider) can be reached")
         }
+        guard await LocalServer.health(port: port) != nil else { throw URLError(.cannotConnectToHost) }
+        let json = try await ollamaPost(prepareOnly ? url.appendingPathComponent("prepare") : url,
+                                        body, timeout: prepareOnly ? 5 : 1800, label: choice.provider)
+        guard let text = json["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw LLMError.emptyResponse(choice.provider)
+        }
+        return LLMReply(text: text, model: json["model"] as? String ?? choice.model)
     }
 
     private static func ollama(choice: AIChoice, url: URL) -> LLMBackend {

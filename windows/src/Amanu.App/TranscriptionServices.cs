@@ -365,7 +365,7 @@ public sealed class AssemblyAiTranscriptionEngine(
         }
     }
 
-    private async Task<string> SubmitAsync(string source, bool multichannel, string directory, string? cachePath, CancellationToken cancellationToken)
+    internal async Task<string> SubmitAsync(string source, bool multichannel, string directory, string? cachePath, CancellationToken cancellationToken)
     {
         if (cloud is not null && await cloud.ReasonAsync(cancellationToken).ConfigureAwait(false) is { } reason)
             throw new ProcessingFailure(FailureKind.Environmental, reason);

@@ -34,7 +34,7 @@ enum Summarizer {
         }
 
         let backend: LLMBackend
-        switch LLMBackend.resolve() {
+        switch LLMBackend.resolve(task: "summary") {
         case .ready(let chosen): backend = chosen
         case let other:
             // Not a failure of this meeting: once an AI is chosen, the next
