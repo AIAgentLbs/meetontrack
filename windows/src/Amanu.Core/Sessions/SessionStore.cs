@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 namespace Amanu.Core.Sessions;
@@ -216,6 +217,26 @@ public sealed partial class SessionStore(string rootDirectory, int processId)
             ["system"] = systemOffsetMs,
         },
     };
+
+    public static void SetTranscriptionDeferred(string directory, string? reason)
+    {
+        const string key = "transcription_deferred";
+        var path = Path.Combine(directory, MetaName);
+        if (JsonNode.Parse(File.ReadAllText(path)) is not JsonObject meta) return;
+        var previous = meta[key] as JsonObject;
+        var needsChoice = previous?["kind"]?.ToString() == "needs_choice";
+        if (reason is null)
+        {
+            if (!needsChoice) return;
+            meta.Remove(key);
+        }
+        else
+        {
+            if (needsChoice && previous?["reason"]?.ToString() == reason) return;
+            meta[key] = JsonSerializer.SerializeToNode(new { kind = "needs_choice", reason, at = DateTimeOffset.UtcNow });
+        }
+        WriteJsonAtomically(path, meta);
+    }
 
     private static void WriteJsonAtomically(string path, object value)
     {

@@ -552,6 +552,39 @@ class FinalOnlyDeliveryTests(unittest.TestCase):
         self.assertEqual((wait["state"], wait["reason"]), ("missing", "final_transcript"))
         self.assertNotIn("minutes", wait, "elapsed minutes are never shown")
 
+    def test_windows_recovers_a_paused_call_before_finishing_and_importing_it(self):
+        path = self.root / "archive/FIRST-CALL/meeting.json"
+        saved = self.stored()
+        del saved["recording_dir"]
+        path.write_text(json.dumps({**saved, "status": "paused"}))
+        meta = self.first / "meta.json"
+        stopped = meta.read_text()
+        meta.write_text(json.dumps({"started": iso(self.start)}))
+        with patch("archive.os", wraps=archive.os) as platform:
+            platform.name = "nt"
+            self.finalize()
+            self.assertEqual(self.stored()["status"], "paused")
+            meta.write_text(stopped)
+            self.write_final(self.final)
+            self.finalize()
+        meeting = self.stored()
+        self.assertEqual(meeting["status"], "finished")
+        self.assertEqual(meeting["recording_dir"], str(self.first))
+        self.assertTrue(meeting["final_transcript"])
+        self.assertEqual(meeting["segments"][-1]["text"], "Final goodbye")
+
+    def test_windows_recovery_write_failure_does_not_block_the_next_retry(self):
+        earlier = self.start - timedelta(hours=2)
+        self.recording("Earlier", earlier, earlier + timedelta(hours=1))
+        self.archive.sync_transcript({**self.live, "meeting_id": "EARLIER", "started_at": iso(earlier),
+                                      "recording_dir": ""})
+        (self.root / "archive/EARLIER/meeting.json.tmp").mkdir()
+        with patch("archive.os", wraps=archive.os) as platform, patch("builtins.print") as log:
+            platform.name = "nt"
+            self.assertEqual(self.archive.final_retries_due(), [("FIRST-CALL", self.first)])
+            self.assertIn("EARLIER", str(log.call_args_list))
+        self.assertNotIn("recording_dir", self.stored("EARLIER"))
+
     def test_windows_recovers_only_a_unique_exact_start_for_retry_and_final_import(self):
         path = self.root / "archive/FIRST-CALL/meeting.json"
         saved = self.stored()
@@ -606,9 +639,17 @@ class FinalOnlyDeliveryTests(unittest.TestCase):
             disabled.unlink()
             self.assertEqual(self.archive.final_retries_due(), [("FIRST-CALL", self.first)])
             stop.is_set.side_effect = [False, True] * 3
+            meta = self.first / "meta.json"
+            original = meta.read_text()
+            meta.write_text(json.dumps({**json.loads(original), "transcription_deferred": {"kind": "needs_choice"}}))
             run.return_value.returncode = 1
             server.delivery_loop()
             store.note_final_retry.assert_not_called()
+            wait = {"state": "missing", "reason": "needs_choice"}
+            self.assertEqual(self.archive.detail("FIRST-CALL")["final_wait"], wait)
+            self.assertEqual(self.archive.delivery_health()["undelivered"][0]["final_wait"], wait)
+            self.assertEqual(self.archive.final_retries_due(), [("FIRST-CALL", self.first)])
+            meta.write_text(original)
             run.return_value.returncode = 0
             server.delivery_loop()
             server.delivery_loop()  # Backoff after the acknowledged request.

@@ -866,8 +866,9 @@ class MeetingArchive:
     def _final_header(self, path: Path) -> dict:
         header = self._meeting_header(path)
         # Older Windows exports lost the default recording folder during archive sync.
-        if (os.name == "nt" and header.get("status") == "finished" and not header["recording_dir"]
-                and not header["final_transcript"] and (recording := self._meeting_recording(header, path.parent.name))):
+        if (os.name == "nt" and header and not header["recording_dir"] and not header["final_transcript"]
+                and (recording := self._meeting_recording(header, path.parent.name))
+                and (header["status"] == "finished" or _date(recording["ended_at"]))):
             with self.speaker_edits.lock:
                 saved = _json(path, {})
                 if saved and self._meeting_header(path) == header:
@@ -1232,7 +1233,7 @@ class MeetingArchive:
             if folder not in values:
                 values[folder] = self._recording(folder / "meta.json")
             return values[folder]
-        if os.name == "nt" and snapshot.get("status") == "finished":
+        if os.name == "nt" and snapshot:
             # Never import or retry a neighbouring recording based on the display heuristic.
             def exact_start(value):
                 # datetime truncates the seventh fractional digit written by DateTimeOffset.
@@ -1426,11 +1427,12 @@ class MeetingArchive:
             if (not meta or folder.parent != root or folder.resolve() != folder or folder.name.startswith((".", "-"))
                     or (folder / "transcript.json").exists()):
                 return {"state": "missing", "reason": "final_transcript"}
-        if not self._final_retries_spent(retries, datetime.now().astimezone()):
-            return {"state": "retrying", "reason": "final_transcript"}
+        spent = self._final_retries_spent(retries, datetime.now().astimezone())
         deferred = meta.get("transcription_deferred")
-        if isinstance(deferred, dict) and deferred.get("kind") == "needs_choice":
+        if (os.name == "nt" or spent) and isinstance(deferred, dict) and deferred.get("kind") == "needs_choice":
             return {"state": "missing", "reason": "needs_choice"}
+        if not spent:
+            return {"state": "retrying", "reason": "final_transcript"}
         return {"state": "missing", "reason": "final_transcript"}
 
     @staticmethod
@@ -1470,7 +1472,11 @@ class MeetingArchive:
         now = datetime.now().astimezone()
         due = []
         for path in sorted(self._meeting_paths()):
-            snapshot = self._final_header(path)
+            try:
+                snapshot = self._final_header(path)
+            except Exception as exc:
+                print(f"recording folder recovery failed for {path.parent.name}: {type(exc).__name__}", flush=True)
+                continue
             if (snapshot.get("final_transcript")
                     or snapshot.get("status") != "finished" or not snapshot.get("recording_dir")):
                 continue  # Cheap checks first: the full detail reads every index.
@@ -1484,9 +1490,9 @@ class MeetingArchive:
             if (folder / "transcript.json").exists() or not (folder / "meta.json").is_file():
                 continue
             wait = (self.detail(path.parent.name) or {}).get("final_wait") or {}
-            if wait.get("state") != "retrying":
-                continue
-            due.append((path.parent.name, folder))
+            # Windows rechecks the plan without charging an attempt until it is usable.
+            if wait.get("state") == "retrying" or (os.name == "nt" and wait.get("reason") == "needs_choice"):
+                due.append((path.parent.name, folder))
         return due
 
     def note_final_retry(self, meeting_id: str) -> None:

@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Threading.Channels;
 using Amanu.Core.Configuration;
 using Amanu.Core.Processing;
+using Amanu.Core.Sessions;
 using static Amanu.Core.Localization.Localized;
 
 namespace Amanu.App;
@@ -179,14 +180,16 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(current.RecordingsDirectory));
         if (!string.Equals(Path.GetDirectoryName(directory), root, StringComparison.OrdinalIgnoreCase)
             || Path.GetFileName(directory).StartsWith('.') || !Has(directory, "meta.json")
-            || File.GetAttributes(directory).HasFlag(FileAttributes.ReparsePoint)
-            || !TranscriptionPlan(directory, current).Usable) return false;
+            || File.GetAttributes(directory).HasFlag(FileAttributes.ReparsePoint)) return false;
 
+        var plan = TranscriptionPlan(directory, current);
         lock (queueLock)
         {
             if (closed || preparing.Contains(directory) || queued.Contains(directory)
                 || Has(directory, ".recording.json") || Has(directory, "transcript.json") || Has(directory, "transcribe.off"))
                 return false;
+            SessionStore.SetTranscriptionDeferred(directory, plan.Missing);
+            if (!plan.Usable) return false;
             // One more pass, preserving the attempt ledger, speech choice and hook state.
             File.Delete(Path.Combine(directory, "transcribe.failed"));
             queued.Add(directory);
@@ -449,6 +452,7 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
         }
 
         var plan = TranscriptionPlan(directory, current);
+        SessionStore.SetTranscriptionDeferred(directory, plan.Missing);
         if (!plan.Usable)
         {
             await DeferAsync(directory, "transcribe.deferred", plan.Missing!, cancellationToken).ConfigureAwait(false);

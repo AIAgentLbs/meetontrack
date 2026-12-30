@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Text.Json;
 using Amanu.App;
 using Amanu.Core.Configuration;
 using Amanu.Core.Localization;
@@ -84,6 +85,14 @@ public sealed class RecordingQueueTests
         Assert.False(fixture.Processor.IsBusy);
         Assert.True(File.Exists(failed));
         Assert.Equal(2, ProcessingCoordinator.Ledger(fixture.First).TranscribeAttempts);
+        var path = Path.Combine(fixture.First, "meta.json");
+        using var waiting = JsonDocument.Parse(await File.ReadAllTextAsync(path));
+        Assert.Equal("needs_choice", waiting.RootElement.GetProperty("transcription_deferred").GetProperty("kind").GetString());
+        await File.WriteAllBytesAsync(fixture.ModelPath, []);
+        Assert.True(fixture.Processor.RetryFinal(fixture.First));
+        using var ready = JsonDocument.Parse(await File.ReadAllTextAsync(path));
+        Assert.False(ready.RootElement.TryGetProperty("transcription_deferred", out _));
+        Assert.Equal("Queue fixture", ready.RootElement.GetProperty("title").GetString());
     }
 
     [Fact]
@@ -167,6 +176,7 @@ public sealed class RecordingQueueTests
         private readonly HttpClient http = new();
         public string First => Path.Combine(root, "recordings", "first");
         public string Second => Path.Combine(root, "recordings", "second");
+        public string ModelPath { get; private set; } = null!;
         public ControlledEngine Engine { get; } = new();
         public ProcessingCoordinator Processor { get; private set; } = null!;
         public static async Task<QueueFixture> CreateAsync(bool modelReady = true)
@@ -190,7 +200,8 @@ public sealed class RecordingQueueTests
             Directory.CreateDirectory(models.ModelDirectory);
             Directory.CreateDirectory(Path.Combine(fixture.root, "local-runtime"));
             await File.WriteAllBytesAsync(Path.Combine(fixture.root, "local-runtime", "transcribe-cli.exe"), []);
-            if (modelReady) await File.WriteAllBytesAsync(models.ModelPath(settings.Transcription.Engine), []);
+            fixture.ModelPath = models.ModelPath(settings.Transcription.Engine);
+            if (modelReady) await File.WriteAllBytesAsync(fixture.ModelPath, []);
             fixture.NextVersion = () => new(() => settings, () => true, new SecretStore(), models, fixture.http,
                 (_, _) => fixture.Engine);
             fixture.Processor = fixture.NextVersion();

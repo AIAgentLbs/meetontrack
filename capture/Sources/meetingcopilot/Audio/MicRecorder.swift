@@ -142,12 +142,13 @@ final class MicRecorder: @unchecked Sendable {
         /// closes it with silence.
         var gapSince: Date?
         var restarts: [Restart] = []
-        /// Set by `seal()`: no file is opened or written from then on.
+        /// Set by `seal()` before draining the taps that already hold the file.
         var sealed = false
         var wroteAudio = false
         var finalVoiceProcessing = false
     }
     private let state = OSAllocatedUnfairLock(initialState: LockedState())
+    private let pendingWrites = DispatchGroup()
 
     var wroteAudio: Bool { state.withLock { $0.wroteAudio } }
 
@@ -156,14 +157,24 @@ final class MicRecorder: @unchecked Sendable {
         set { state.withLock { if !$0.sealed || newValue == nil { $0.file = newValue } } }
     }
 
-    /// Close the write path for good, from any thread, even while `start` is
-    /// still running elsewhere: a session stopped during a slow start must
-    /// not get audio written after Stop (MEETONTRACK-189 review).
+    func beginTap() -> AVAudioFile? {
+        state.withLock {
+            guard let file = $0.file else { return nil }
+            pendingWrites.enter()
+            return file
+        }
+    }
+
+    func endTap() { pendingWrites.leave() }
+
+    /// Close admission under the same lock as beginTap. Metadata needs the
+    /// last write result even if the driver is still starting on its worker.
     func seal() {
         state.withLock {
             $0.sealed = true
             $0.file = nil
         }
+        pendingWrites.wait()
     }
 
     /// Wall-clock time of the first captured buffer — the track's true start,
@@ -520,7 +531,8 @@ final class MicRecorder: @unchecked Sendable {
     ) {
         let checkFrames = Int(format.sampleRate * (reusingFile ? 3 : 1))
         input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
-            guard let self, let file = self.file else { return }
+            guard let self, let file = self.beginTap() else { return }
+            defer { self.endTap() }
             if self.firstBufferAt == nil { self.firstBufferAt = Date() }
             self.lastBufferAt = Date()
 
@@ -549,7 +561,7 @@ final class MicRecorder: @unchecked Sendable {
     /// Write one captured buffer, recording its level on the way through and
     /// substituting silence while paused. Both taps funnel through here so the
     /// pause and the level tracking can't diverge between the two paths.
-    private func writeTracked(_ buffer: AVAudioPCMBuffer, to file: AVAudioFile) {
+    func writeTracked(_ buffer: AVAudioPCMBuffer, to file: AVAudioFile) {
         padPendingGap(before: buffer, to: file)
         let peak = AudioLevel.peak(of: buffer)
         let muted: Bool = state.withLock { s in
@@ -588,7 +600,8 @@ final class MicRecorder: @unchecked Sendable {
         let sameRate = inputFormat.sampleRate == monoFormat.sampleRate
         let ratio = monoFormat.sampleRate / inputFormat.sampleRate
         input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
-            guard let self, let file = self.file else { return }
+            guard let self, let file = self.beginTap() else { return }
+            defer { self.endTap() }
             if self.firstBufferAt == nil { self.firstBufferAt = Date() }
             self.lastBufferAt = Date()
             let capacity = AVAudioFrameCount(Double(buffer.frameCapacity) * ratio) + 64
