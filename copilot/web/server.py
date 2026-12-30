@@ -2031,6 +2031,10 @@ class MeetingFrames:
                                        if confidence in {"visual-active-speaker", "meet-active-tile"} else "")
                     if not item["speaker"]:
                         item["speaker_confidence"] = ""
+                if not item["speaker"]:
+                    name, how = self._speaker_from_frame(path, observations)
+                    if how == "visual-active-speaker":
+                        item["speaker_candidate"] = name  # Trusted once it recurs (MEETONTRACK-320).
             item["relevance"] = reason
             stage = "index"
             if final.exists() or final.is_symlink():

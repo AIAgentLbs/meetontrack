@@ -43,6 +43,27 @@ class ZoomParticipantTests(unittest.TestCase):
         self.assertEqual(names("meet-active-tile"), {"Vera Orlova": "", "Quarterly Plan": ""})
         self.assertEqual(names("visual-active-speaker")["Vera Orlova"], "")
 
+    def test_a_tile_highlighted_again_and_again_beside_a_shared_screen_is_a_person(self):
+        """MEETONTRACK-320: the only place a name shows during a shared screen is its highlighted tile."""
+        def shared(name, how="visual-active-speaker"):
+            return {"shared_screen": True, "speaker": name, "speaker_confidence": how, "participant_labels": []}
+        frames = [shared("Vera Orlova")] * 3 + [shared("Quarterly Plan")] * 2 + [shared("REC")] * 9 + [shared("all in git")] * 4
+        self.assertEqual(zoom_participants.tile_names(frames),
+                         {"Vera Orlova": "Vera Orlova", "Quarterly Plan": "", "REC": "", "all in git": ""})
+        misread = [shared("Vera Orlova")] * 15 + [shared("Vera Orlov")] * 3 + [shared("Vera Orlove")]
+        self.assertEqual(set(zoom_participants.tile_names(misread).values()), {"Vera Orlova"})
+        two = [shared("Ivan Petrov")] * 6 + [shared("Ivan Petrova")] * 5
+        self.assertEqual(set(zoom_participants.tile_names(two).values()), {"Ivan Petrov", "Ivan Petrova"})
+        self.assertEqual(zoom_participants.tile_names([shared("Project Plan", "meet-active-tile")] * 5), {"Project Plan": ""})
+        lines = [{"source": "system", "voice_id": "remote-1", "speaker": "Vera Orlova", "speaker_confidence": "visual-voice-map"},
+                 {"source": "system", "speaker": "Vera Orlova", "speaker_confidence": "spoken-nearest-voice"}]
+        self.assertEqual({s["speaker"] for s in zoom_participants.zoom_segments(lines, frames)}, {"Vera Orlova"})
+
+    def test_a_new_recording_learns_a_name_from_its_recurring_tile(self):
+        candidate = {"shared_screen": True, "speaker": "", "speaker_confidence": "", "speaker_candidate": "Vera Orlova"}
+        learn = lambda n: zoom_participants.shared_screen_speaker("Vera Orlova", {}, [candidate] * n)
+        self.assertEqual((learn(2), learn(3)), ("", "Vera Orlova"))
+
     def test_desktop_gallery(self):
         observations = TOOLBAR + [chip(OWNER, .04, .51), chip("🔇 " + GUEST, .52, .514),
                                   chip("Share Screen"), chip("Room 12"), chip("Talking: " + OTHER),

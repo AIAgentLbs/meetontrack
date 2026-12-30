@@ -88,6 +88,27 @@ def snap_zoom_label(label: str, rows: tuple[frozenset[str], ...]) -> str:
     return matches.pop() if len(matches) == 1 else ""
 
 
+def recurring_tiles(frames):
+    """MEETONTRACK-320: beside a shared screen one highlighted caption can be slide text, a recurring one is a person.
+
+    Returns {spelling: person}: a rare spelling cut or misread at the end goes with a far more frequent one.
+    ponytail: a capitalised window caption that stays highlighted for three frames still passes.
+    """
+    everywhere, shared = Counter(), Counter()
+    for frame in frames:
+        name = zoom_name(frame.get("speaker") or frame.get("speaker_candidate") or "")
+        everywhere[name] += 1
+        if (frame.get("speaker_candidate") or frame.get("speaker_confidence") == "visual-active-speaker") and shared_frame(frame):
+            shared[name] += 1
+    people = {}
+    for name, count in shared.items():
+        word = re.match(r"[^\W\d_]{3,}", name)
+        full = [n for n in everywhere if everywhere[n] >= max(3, 5 * everywhere[name]) and _end_variant(name, n)]
+        if word and word[0].istitle() and (full or count >= 3):
+            people[name] = max(full, key=everywhere.get, default=name)
+    return people
+
+
 def shared_screen_speaker(label, transcript, frames, observations=()):
     """A highlighted strip can overlap slide text. Require independent evidence from this call."""
     label = zoom_name(label)
@@ -96,6 +117,7 @@ def shared_screen_speaker(label, transcript, frames, observations=()):
     known = set(transcript.get("remote_attendees") or [])
     known.update((transcript.get("speaker_names") or {}).values())
     known.update(s.get("speaker") for s in transcript.get("segments", []) if s.get("speaker_identity") == "manual")
+    known.update(recurring_tiles(frames))
     beside = {zoom_name(row["text"]) for row in observations}
     for frame in frames:
         names = frame.get("participant_labels") or []
@@ -193,6 +215,7 @@ def tile_names(frames, trusted=(), segments=()):
     spoken = [s["speaker"] for s in segments if s.get("speaker") and s.get("speaker_confidence") in TILE_SPEAKERS]
     rows, raw, blocked, zoom = [], set(), set(), set()
     legacy = legacy_zoom_names(frames)
+    recurring = recurring_tiles(frames)
     for frame in frames:
         names = {n for n in frame.get("participant_labels") or [] if isinstance(n, str)}
         speaker = frame.get("speaker")
@@ -205,6 +228,8 @@ def tile_names(frames, trusted=(), segments=()):
             blocked.update(names)
             if spoken and "participant_labels" not in frame:
                 blocked.update(str(frame.get("visual_text") or "").splitlines())
+            if speaker and recurring.get(zoom_name(speaker)) == zoom_name(speaker):
+                rows.append({speaker})
             continue
         # A legacy speaker copied from the title has no tile evidence of its own.
         if (speaker and not frame.get("speaker_confidence") and speaker not in (frame.get("participant_labels") or [])
@@ -232,6 +257,7 @@ def tile_names(frames, trusted=(), segments=()):
     aliases = dict(snapped_labels(frozenset(cleaned[n] for n in raw - legacy.keys()) - blocked - {""}, tuple(rows), known,
                                   frozenset((cleaned[n], voice) for n, voice in voices if n)))
     aliases.update({cleaned[n]: cleaned[n] if multiple else name for n, name in legacy.items() if cleaned[n] not in blocked})
+    aliases.update({n: aliases.get(person, person) for n, person in recurring.items() if n not in aliases})
     for n in unmapped:
         if cleaned[n] in aliases:
             aliases[cleaned[n]] = cleaned[n]

@@ -286,6 +286,14 @@ class FrameRelevanceTests(unittest.TestCase):
         self.assertEqual((item["speaker"], item["participant_labels"]), ("", []))
         self.assertIn("Launch Outline", item["visual_text"])
 
+    def test_a_shared_screen_remembers_the_highlighted_tile_until_it_recurs(self):
+        self.window = ZOOM
+        self.observations = [{"text": "You are viewing a screen", "y": .9}, {"text": "Vera Orlova", "x": .05, "y": .7}]
+        self.ai.run.return_value.text = '{"kind":"shared","shared_screen":true,"reason":"diagram"}'
+        with patch.object(self.frames, "_speaker_from_frame", return_value=("Vera Orlova", "visual-active-speaker")):
+            item = self.capture()
+        self.assertEqual((item["speaker"], item["speaker_candidate"]), ("", "Vera Orlova"))
+
     def test_shared_meet_outline_is_not_evidence_of_a_person(self):
         from PIL import Image, ImageDraw
 
