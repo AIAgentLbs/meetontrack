@@ -179,7 +179,8 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(current.RecordingsDirectory));
         if (!string.Equals(Path.GetDirectoryName(directory), root, StringComparison.OrdinalIgnoreCase)
             || Path.GetFileName(directory).StartsWith('.') || !Has(directory, "meta.json")
-            || File.GetAttributes(directory).HasFlag(FileAttributes.ReparsePoint)) return false;
+            || File.GetAttributes(directory).HasFlag(FileAttributes.ReparsePoint)
+            || !TranscriptionPlan(directory, current).Usable) return false;
 
         lock (queueLock)
         {
@@ -428,6 +429,13 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
         Publish(directory, "complete", T($"Finished {title}", $"Готово: {title}"), false);
     }
 
+    private EnginePlan TranscriptionPlan(string directory, AppSettings current)
+    {
+        var engine = ReadText(directory, "transcribe.engine") ?? current.Transcription.Engine;
+        return EngineResolver.Plan(engine, current.Transcription.Cloud, current.Transcription.LocalEngine,
+            provider => provider == CloudSpeech.Id ? CloudSpeech.Connected(current) : !string.IsNullOrWhiteSpace(secrets.Get(provider)), models.IsReady);
+    }
+
     /// <returns>Whether there is now a transcript.</returns>
     private async Task<bool> TranscribeAsync(string directory, string title, ProcessingLedger ledger, CancellationToken cancellationToken)
     {
@@ -440,9 +448,7 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
             return false;
         }
 
-        var engine = ReadText(directory, "transcribe.engine") ?? current.Transcription.Engine;
-        var plan = EngineResolver.Plan(engine, current.Transcription.Cloud, current.Transcription.LocalEngine,
-            provider => provider == CloudSpeech.Id ? CloudSpeech.Connected(current) : !string.IsNullOrWhiteSpace(secrets.Get(provider)), models.IsReady);
+        var plan = TranscriptionPlan(directory, current);
         if (!plan.Usable)
         {
             await DeferAsync(directory, "transcribe.deferred", plan.Missing!, cancellationToken).ConfigureAwait(false);

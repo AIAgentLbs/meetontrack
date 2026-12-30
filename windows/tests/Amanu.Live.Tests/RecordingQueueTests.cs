@@ -75,6 +75,18 @@ public sealed class RecordingQueueTests
     }
 
     [Fact]
+    public async Task Final_retry_rejects_a_missing_model_without_spending_an_attempt()
+    {
+        await using var fixture = await QueueFixture.CreateAsync(modelReady: false);
+        var failed = Path.Combine(fixture.First, "transcribe.failed");
+        await File.WriteAllTextAsync(failed, "Failed recording");
+        Assert.False(fixture.Processor.RetryFinal(fixture.First));
+        Assert.False(fixture.Processor.IsBusy);
+        Assert.True(File.Exists(failed));
+        Assert.Equal(2, ProcessingCoordinator.Ledger(fixture.First).TranscribeAttempts);
+    }
+
+    [Fact]
     public async Task Final_retry_queues_only_an_idle_finished_recording_without_a_transcript()
     {
         await using var fixture = await QueueFixture.CreateAsync();
@@ -157,7 +169,7 @@ public sealed class RecordingQueueTests
         public string Second => Path.Combine(root, "recordings", "second");
         public ControlledEngine Engine { get; } = new();
         public ProcessingCoordinator Processor { get; private set; } = null!;
-        public static async Task<QueueFixture> CreateAsync()
+        public static async Task<QueueFixture> CreateAsync(bool modelReady = true)
         {
             var fixture = new QueueFixture();
             var settings = AppSettings.CreateConservative(fixture.root);
@@ -178,7 +190,7 @@ public sealed class RecordingQueueTests
             Directory.CreateDirectory(models.ModelDirectory);
             Directory.CreateDirectory(Path.Combine(fixture.root, "local-runtime"));
             await File.WriteAllBytesAsync(Path.Combine(fixture.root, "local-runtime", "transcribe-cli.exe"), []);
-            await File.WriteAllBytesAsync(models.ModelPath("parakeet"), []);
+            if (modelReady) await File.WriteAllBytesAsync(models.ModelPath(settings.Transcription.Engine), []);
             fixture.NextVersion = () => new(() => settings, () => true, new SecretStore(), models, fixture.http,
                 (_, _) => fixture.Engine);
             fixture.Processor = fixture.NextVersion();

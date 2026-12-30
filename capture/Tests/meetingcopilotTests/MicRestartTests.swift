@@ -10,6 +10,24 @@ import Testing
 /// clock, and the record left behind for the person reading meta.json a day
 /// later.
 struct MicRestartTests {
+    @Test("Raw fallback keeps the first second even if Stop seals the track during restart")
+    func fallbackPreservesTheSealedTrack() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).caf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let mic = MicRecorder()
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        do {
+            let first = try mic.track(format: format, writingTo: url)
+            try MicRecorder.writeSilence(frames: 16_000, to: first)
+            let raw = try mic.track(format: format)
+            #expect(raw === first)
+        }
+        mic.seal()
+        #expect(throws: CancellationError.self) { try mic.track(format: format) }
+        let saved = try AVAudioFile(forReading: url)
+        #expect(saved.length == 16_000)
+    }
+
     @Test("Capture metadata distinguishes requested processing from what ran")
     func captureMetadataRecordsTheExperiment() throws {
         let capture = MicRecorder.Capture(

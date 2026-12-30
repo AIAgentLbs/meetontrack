@@ -128,7 +128,10 @@ def marker_state(path: Path, now: float | None = None) -> str:
     it live at any age (a manual recording has no duration ceiling). An
     unreadable marker counts as live while it is fresh: the safe direction.
     """
-    marker = read_json(path)
+    return _marker_state(path, read_json(path), now)
+
+
+def _marker_state(path: Path, marker: dict, now: float | None = None, *, require_pid=False) -> str:
     pid = marker.get("pid")
     if isinstance(pid, int) and not isinstance(pid, bool) and 1 < pid < 2**31:
         if not owner_alive(pid):
@@ -139,6 +142,8 @@ def marker_state(path: Path, now: float | None = None) -> str:
             if actual is not None:
                 # ps reports whole seconds; the recorder writes the exact time.
                 return "live" if abs(actual - recorded) < 2 else "dead"
+    elif require_pid:
+        return "dead"
     try:
         age = (now if now is not None else time.time()) - path.stat().st_mtime
     except OSError:
@@ -189,7 +194,7 @@ class RecordingLocations:
                 continue
             marker = read_json(path)
             started = epoch(marker.get("started"))
-            if not owner_alive(marker.get("pid")) or not started:
+            if not started or _marker_state(path, marker, require_pid=True) != "live":
                 continue
             if started_at and abs(started - epoch(started_at)) > 2:
                 continue

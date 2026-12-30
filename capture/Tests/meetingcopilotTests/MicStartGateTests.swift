@@ -5,7 +5,7 @@ import Testing
 @testable import meetingcopilot
 
 /// MEETONTRACK-189 review: the microphone now starts on a background thread.
-/// A voice-processing route that delivers silence asks main to fall back to
+/// A voice-processing route that delivers silence asks to fall back to
 /// raw capture; if that request lands before `start` finishes, it was dropped
 /// and the microphone stayed silent for the rest of the call.
 struct MicStartGateTests {
@@ -28,6 +28,21 @@ struct MicStartGateTests {
             }, late: { _ in })
         #expect(result == .started)
         #expect(ran.count == 1)
+    }
+
+    @Test("Silence detected after startup uses the serial engine worker off main")
+    @MainActor
+    func fallbackAfterStartRunsOnWorker() async {
+        let gate = MicStartGate()
+        gate.beginStart()
+        gate.finishStart { Issue.record("unexpected fallback during startup") }
+        let onMain: Bool = await withCheckedContinuation { continuation in
+            gate.requestFallback {
+                dispatchPrecondition(condition: .onQueue(gate.worker))
+                continuation.resume(returning: Thread.isMainThread)
+            }
+        }
+        #expect(!onMain)
     }
 
     @Test("Outside a start the fallback runs at once, and a failed start forgets it")

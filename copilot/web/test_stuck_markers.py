@@ -64,6 +64,16 @@ class StuckMarkerTests(unittest.TestCase):
         with patch("recording_health.process_started", return_value=None):
             self.assertEqual(marker_state(old_mine), "stale", "unreadable start time: the 12-hour rule")
 
+    def test_active_recording_rejects_a_recycled_pid(self):
+        locations = RecordingLocations(self.config_file(), self.recordings, self.recordings.parent)
+        marker = self.marker("reused", {"pid": os.getpid(), "pid_started": 1000,
+                                        "started": "2026-01-05T09:00:00Z", "files": {"mic": "mic.wav"}})
+        with patch("recording_health.process_started", return_value=2000):
+            self.assertEqual(marker_state(marker), "dead")
+            self.assertIsNone(locations.active())
+        with patch("recording_health.process_started", return_value=1000):
+            self.assertEqual(locations.active()["directory"], str(marker.parent))
+
     def test_windows_creation_time_keeps_a_long_recording_live(self):
         import ctypes
         from ctypes import wintypes

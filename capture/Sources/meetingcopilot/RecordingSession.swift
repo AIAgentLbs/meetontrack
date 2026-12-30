@@ -813,7 +813,6 @@ final class RecordingSession {
         // hour is not.
         if case .running = micState {
             mic.follow(callApps: tapFamilies)
-            mic.checkRoute()
         }
 
         // Refresh the manifest once both first buffers have landed, so a crash

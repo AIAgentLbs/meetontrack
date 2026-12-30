@@ -19,7 +19,7 @@ from archive import MeetingArchive
 from delivery_health import DeliveryHealth
 from speaker_edits import carry_corrections
 from functools import partial
-from after_state import AfterState
+from after_state import AfterState, after_payload
 
 
 def retries_spent(root: Path, meeting_id: str = "FIRST-CALL") -> None:
@@ -552,6 +552,40 @@ class FinalOnlyDeliveryTests(unittest.TestCase):
         self.assertEqual((wait["state"], wait["reason"]), ("missing", "final_transcript"))
         self.assertNotIn("minutes", wait, "elapsed minutes are never shown")
 
+    def test_windows_recovers_only_a_unique_exact_start_for_retry_and_final_import(self):
+        path = self.root / "archive/FIRST-CALL/meeting.json"
+        saved = self.stored()
+        del saved["recording_dir"]
+        path.write_text(json.dumps(saved))
+        duplicate = self.recording("Duplicate", self.start, self.end)
+        with patch("archive.os", wraps=archive.os) as platform:
+            platform.name = "nt"
+            self.assertEqual(self.archive.final_retries_due(), [])
+            self.assertEqual(self.archive.detail("FIRST-CALL")["final_wait"]["state"], "missing")
+            self.assertNotIn("recording_dir", self.stored())
+            # .NET timestamps distinguish 100 ns ticks. Only the original still matches.
+            (duplicate / "meta.json").write_text(json.dumps({"started": iso(self.start).replace("Z", ".0000001+00:00")}))
+            self.assertEqual(self.archive.final_retries_due(), [("FIRST-CALL", self.first)])
+            self.assertEqual(self.stored()["recording_dir"], str(self.first))
+            path.write_text(json.dumps(saved))  # The final can also arrive before the first retry scan.
+            self.write_final(self.final)
+            self.finalize()
+            self.assertEqual(self.stored()["recording_dir"], str(self.first))
+            self.assertTrue(self.stored()["final_transcript"])
+
+    def test_windows_does_not_retry_a_nearby_recording_or_one_without_metadata(self):
+        path = self.root / "archive/FIRST-CALL/meeting.json"
+        saved = self.stored()
+        (self.first / "meta.json").unlink()
+        self.recording("Nearby", self.start + timedelta(seconds=1), self.end)
+        with patch("archive.os", wraps=archive.os) as platform:
+            platform.name = "nt"
+            for directory in (str(self.first), ""):
+                path.write_text(json.dumps({**saved, "recording_dir": directory}))
+                self.assertEqual(self.archive.final_retries_due(), [])
+                self.assertEqual(self.archive.detail("FIRST-CALL")["final_wait"]["state"], "missing")
+                self.assertIn("FIRST-CALL", [i["meeting_id"] for i in self.archive.delivery_health()["undelivered"]])
+
     def test_windows_only_counts_a_retry_accepted_by_the_recorder(self):
         import server
         import stt
@@ -639,7 +673,7 @@ class FinalOnlyDeliveryTests(unittest.TestCase):
         early = self.start - timedelta(minutes=30)
         chunk = self.recording("2026.10.22-1530 Google Chrome Helper (Ap", early, self.start - timedelta(seconds=30))
         for folder, problems in [(chunk, ["mic_not_recorded", "far_end_not_recorded"]),
-                                 (self.first, ["far_end_not_recorded"])]:
+                                 (self.first, ["mic_not_recorded"])]:
             path = folder / "meta.json"
             path.write_text(json.dumps({**json.loads(path.read_text()), "capture_problems": problems}))
         self.archive.sync_transcript({**self.live, "meeting": "Synthetic sync"})  # Same title: one call.
@@ -656,8 +690,9 @@ class FinalOnlyDeliveryTests(unittest.TestCase):
         self.assertEqual(self.sent, ["FIRST-CALL"])
         detail = self.archive.report_detail("FIRST-CALL")
         self.assertEqual(detail["capture_problems"], ["mic_not_recorded", "far_end_not_recorded"])
-        self.assertNotEqual(self.archive.source_signature(detail), self.archive.source_signature(
-            {**detail, "capture_problems": ["far_end_not_recorded"]}))
+        self.assertEqual(archive.capture_problem_lines(detail), [archive.CAPTURE_PROBLEM_TEXT["mic_not_recorded"]])
+        self.assertEqual(after_payload(self.archive, "FIRST-CALL", {}, time.time())["capture_problems"],
+                         ["mic_not_recorded"])
         texts = [item["text"] for item in detail["transcript"]]
         self.assertIn("Earlier chunk final", texts)
         self.assertNotIn("Live chunk", texts)
