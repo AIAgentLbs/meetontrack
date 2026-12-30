@@ -61,7 +61,8 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
         SecretStore secrets,
         ModelManager models,
         HttpClient httpClient,
-        Func<string, AppSettings, ITranscriptionEngine>? localEngineFactory = null)
+        Func<string, AppSettings, ITranscriptionEngine>? localEngineFactory = null,
+        Func<AppSettings>? dispatchSettings = null)
     {
         this.settings = settings;
         this.configReadable = configReadable;
@@ -69,7 +70,7 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
         this.models = models;
         this.httpClient = httpClient;
         this.localEngineFactory = localEngineFactory;
-        languageModels = new LanguageModels(httpClient, secrets, settings);
+        languageModels = new LanguageModels(httpClient, secrets, dispatchSettings ?? settings);
     }
 
     public event EventHandler<ProcessingStatus>? StatusChanged;
@@ -503,7 +504,7 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
 
     /// <summary>
     /// The cloud first when the plan has one, and this computer's model only when
-    /// the cloud could not be reached or was busy — for this session alone. Each
+    /// the cloud could not be reached, was busy or timed out — for this session alone. Each
     /// engine gets <paramref name="limit"/>; past it a <see cref="TimeoutException"/>
     /// says the transcription did not finish.
     /// </summary>
@@ -520,13 +521,15 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
                 return result;
             }
             catch (Exception failure) when (!cancellationToken.IsCancellationRequested &&
-                (cloud == CloudSpeech.Id || (plan.Local is not null && failure is ProcessingFailure { Kind: not FailureKind.Recording })))
+                (cloud == CloudSpeech.Id || (plan.Local is not null &&
+                    failure is TimeoutException or ProcessingFailure { Kind: not FailureKind.Recording })))
             {
                 // A cloud failure never consumes a recording attempt, including a watchdog timeout.
                 var reason = cloud == CloudSpeech.Id && failure is not ProcessingFailure { Kind: FailureKind.Environmental }
                     ? EngineResolver.CloudUnavailable : failure.Message;
                 if (plan.Local is null)
                     throw new ProcessingFailure(FailureKind.Environmental, reason);
+                // shortcut: an accepted cloud job may still finish and incur a charge, reconcile its ID when job tracking is added.
                 var message = T("Cloud transcription failed, transcribing on this computer…", "Облачная расшифровка не удалась, расшифровываю на этом компьютере…");
                 await File.AppendAllTextAsync(Path.Combine(audio.Directory, "transcribe.log"),
                     $"{DateTimeOffset.UtcNow:O} {cloud} → {plan.Local}: {reason}{Environment.NewLine}" +
@@ -633,7 +636,9 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
     private async Task<bool> SummarizeAsync(string directory, CancellationToken cancellationToken)
     {
         var current = settings();
-        if (MeetingEgress.Route(EgressPurpose.Summary, current) is null)
+        // A pending opt-in must defer like any missing model, never leave a permanent summary.off.
+        if (MeetingEgress.Route(EgressPurpose.Summary, current) is null &&
+            !(current.Summary.Enabled && current.Summary.WindowsUseChoice))
         {
             if (!Has(directory, "summary.md"))
                 await AtomicFiles.WriteTextAsync(Path.Combine(directory, "summary.off"), "disabled", cancellationToken).ConfigureAwait(false);

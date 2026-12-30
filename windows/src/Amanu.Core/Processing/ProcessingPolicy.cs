@@ -93,7 +93,9 @@ public static class SpeakerNameValidator
 
 public static class SummaryChunker
 {
-    public static IReadOnlyList<string> Split(string text, int maximumCharacters = 60_000)
+    public const int MaximumCharacters = 60_000;
+
+    public static IReadOnlyList<string> Split(string text, int maximumCharacters = MaximumCharacters)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(maximumCharacters, 1);
         if (text.Length <= maximumCharacters) return [text];

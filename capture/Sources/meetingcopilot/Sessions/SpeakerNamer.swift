@@ -83,7 +83,7 @@ enum SpeakerNamer {
 
         // Naming runs on the same one AI choice as everything else (`ai.choice`).
         let backend: LLMBackend
-        switch LLMBackend.resolve() {
+        switch LLMBackend.resolve(task: "speaker_names") {
         case .ready(let chosen): backend = chosen
         case let other:
             log("speakers not named — \(other.problem ?? AIChoice.needsChoiceMessage)")

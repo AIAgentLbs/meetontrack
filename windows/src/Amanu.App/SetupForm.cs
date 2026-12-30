@@ -15,7 +15,6 @@ using Orientation = System.Windows.Controls.Orientation;
 using PasswordBox = System.Windows.Controls.PasswordBox;
 using ProgressBar = System.Windows.Controls.ProgressBar;
 using RadioButton = System.Windows.Controls.RadioButton;
-using TextBox = System.Windows.Controls.TextBox;
 
 namespace Amanu.App;
 
@@ -70,21 +69,7 @@ internal sealed class SetupForm
     private readonly CheckBox keepAudio = Ui.Switch(T("Keep the audio after transcribing", "Оставлять звук после расшифровки"));
 
     private readonly CheckBox summaries = Ui.Switch(T("Write summaries", "Писать саммари"));
-    private readonly Dictionary<string, RadioButton> summaryCards = [];
-    private readonly Dictionary<string, TextBlock> summaryStatus = [];
-    private readonly Dictionary<string, (TextBlock Install, Button SignIn)> cliActions = [];
-    private readonly ComboBox keyProvider = new() { MinWidth = 150, HorizontalAlignment = HorizontalAlignment.Left };
-    private readonly PasswordBox summaryKey;
-    private readonly FrameworkElement summaryKeyView;
-    private readonly TextBlock summaryKeyStatus = Ui.Status();
-    private readonly StackPanel openAiOptions = new();
-    private Grid? openAiBaseRow;
-    private TextBlock? summaryKeyLink;
-    private readonly TextBox openAiBaseUrl;
-    private readonly TextBox openAiModel;
-    private readonly TextBox ollamaBaseUrl;
-    private readonly TextBox ollamaModel;
-    private readonly TextBlock summaryAuto = Ui.Status();
+    private readonly TextBlock summaryChoice = Ui.Status();
 
     private readonly CheckBox tray = Ui.Switch(T("In the notification area", "В области уведомлений"));
     private readonly CheckBox taskbar = Ui.Switch(T("On the taskbar", "На панели задач"));
@@ -110,12 +95,6 @@ internal sealed class SetupForm
         localDownload["nemotron-live"] = Ui.Button(T("Download live model…", "Скачать модель лайва…"), () => _ = DownloadAsync("nemotron-live"));
         micSettings = Ui.Button(T("Open settings", "Открыть параметры"), MicrophoneAccess.OpenSettings);
         (var cloudKeyView, cloudKey) = Ui.Secret(T("paste key", "вставьте ключ"), 260);
-        (summaryKeyView, summaryKey) = Ui.Secret(T("API key", "API-ключ"));
-        (var openAiBaseView, openAiBaseUrl) = Ui.Field(T("API server URL", "URL API-сервера"));
-        (var openAiModelView, openAiModel) = Ui.Field("gpt-5");
-        (var ollamaBaseView, ollamaBaseUrl) = Ui.Field("http://127.0.0.1:11434");
-        (var ollamaModelView, ollamaModel) = Ui.Field("qwen3:8b");
-
         configProblem.Margin = new Thickness(0, 0, 0, 16);
         configProblem.Visibility = Visibility.Collapsed;
         View.Children.Add(configProblem);
@@ -146,7 +125,10 @@ internal sealed class SetupForm
                 Ui.Detail(T("One stereo M4A: your mic on the left, the other side on the right.",
                     "Один стереофайл M4A: ваш микрофон слева, собеседники справа.")), keepAudio))));
 
-        View.Children.Add(Ui.Section(T("Summaries", "Саммари"), SummaryChoices(openAiBaseView, openAiModelView, ollamaBaseView, ollamaModelView), summaries));
+        View.Children.Add(Ui.Section(T("Summaries", "Саммари"), Ui.Group(8,
+            summaryChoice, Ui.Button(T("Choose AI", "Выбрать ИИ"), AmanuRuntime.OpenAiSettings),
+            Ui.Detail(T("Claude, Codex and API models receive meeting content. Ollama stays on this computer only with a localhost URL.",
+                "Claude, Codex и API-модели получают данные встречи. Ollama остаётся на этом компьютере только с адресом localhost."))), summaries));
 
         noIconsNote.Margin = new Thickness(0, Ui.HeaderGap, 0, 0);
         View.Children.Add(Ui.Section(T("Where MeetOnTrack shows up", "Где видно MeetOnTrack"), Ui.Group(0,
@@ -183,7 +165,6 @@ internal sealed class SetupForm
         runtime.SettingsChanged += OnSettingsChanged;
         runtime.DownloadProgressChanged += OnDownloadProgress;
         Refresh();
-        _ = DetectToolsAsync();
     }
 
     private async Task PrepareLocalAsync()
@@ -311,57 +292,6 @@ internal sealed class SetupForm
         return stack;
     }
 
-    private StackPanel SummaryChoices(FrameworkElement openAiBaseView, FrameworkElement openAiModelView,
-        FrameworkElement ollamaBaseView, FrameworkElement ollamaModelView)
-    {
-        foreach (var id in new[] { "claude-cli", "codex-cli", "api-key", "ollama" }) summaryStatus[id] = Ui.Status();
-        summaryCards["claude-cli"] = Ui.Card("claude-cli", "Claude Code",
-            T("On the subscription you’re already signed into. No key.", "По подписке, в которую вы уже вошли. Ключ не нужен."),
-            summaryStatus["claude-cli"], CliActions("claude-cli", "claude", "https://claude.com/product/claude-code"));
-        summaryCards["codex-cli"] = Ui.Card("codex-cli", "Codex",
-            T("Same deal, on your OpenAI subscription.", "То же самое, но по подписке OpenAI."),
-            summaryStatus["codex-cli"], CliActions("codex-cli", "codex", "https://developers.openai.com/codex/cli/"));
-
-        keyProvider.Items.Add(new ComboBoxItem { Content = "OpenAI", Tag = "openai-api" });
-        keyProvider.Items.Add(new ComboBoxItem { Content = "Anthropic", Tag = "anthropic-api" });
-        keyProvider.Items.Add(new ComboBoxItem { Content = "OpenAI-compatible", Tag = "openai-compatible" });
-        openAiBaseRow = FieldRow(T("Base URL", "URL сервера"), openAiBaseView);
-        openAiOptions.Children.Add(openAiBaseRow);
-        summaryKeyLink = Ui.Link(T("Get a key", "Получить ключ"), "https://console.anthropic.com/settings/keys");
-        openAiOptions.Children.Add(FieldRow(T("Model", "Модель"), openAiModelView));
-        summaryCards["api-key"] = Ui.Card("api-key", T("My own key", "Свой ключ"),
-            T("Billed per meeting, needs no CLI.", "Оплата за встречу, без CLI."),
-            keyProvider, summaryKeyView, openAiOptions, summaryKeyStatus, summaryKeyLink);
-
-        var ollamaFields = new StackPanel();
-        ollamaFields.Children.Add(FieldRow(T("Base URL", "URL сервера"), ollamaBaseView));
-        ollamaFields.Children.Add(FieldRow(T("Model", "Модель"), ollamaModelView));
-        summaryCards["ollama"] = Ui.Card("ollama", "Ollama",
-            T("Local by default. A remote URL sends the transcript there.", "По умолчанию локально. Удалённый URL получит расшифровку."),
-            ollamaFields, summaryStatus["ollama"], Ui.Link(T("Install Ollama", "Установить Ollama"), "https://ollama.com/download/windows"));
-
-        foreach (var card in summaryCards.Values) card.GroupName = "summary";
-        var disclosure = Ui.Detail(T("Claude, Codex and API models receive meeting content. Ollama stays on this computer only with a localhost URL.",
-            "Claude, Codex и API-модели получают данные встречи. Ollama остаётся на этом компьютере только с адресом localhost."));
-        return Ui.Group(Ui.CardGap,
-            summaryAuto,
-            Ui.Cards(summaryCards["claude-cli"], summaryCards["codex-cli"], summaryCards["api-key"]),
-            summaryCards["ollama"],
-            disclosure);
-    }
-
-    private static Grid FieldRow(string label, FrameworkElement field)
-    {
-        var grid = new Grid { Margin = new Thickness(0, 4, 0, 0) };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(90) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        var text = Ui.Status(label);
-        grid.Children.Add(text);
-        Grid.SetColumn(field, 1);
-        grid.Children.Add(field);
-        return grid;
-    }
-
     // MARK: actions
 
     private void Wire()
@@ -386,35 +316,11 @@ internal sealed class SetupForm
         live.Click += (_, _) => Change(settings => settings.LiveTranscription.Enabled = live.IsChecked == true);
         keepAudio.Click += (_, _) => Change(settings => settings.KeepAudio = keepAudio.IsChecked == true);
 
-        summaries.Click += (_, _) => Change(settings => settings.Summary.Enabled = summaries.IsChecked == true);
-        foreach (var (id, card) in summaryCards)
-            card.Click += (_, _) => Change(settings => settings.Summary.Backend = id == "api-key" ? SelectedKeyBackend : id);
-        keyProvider.SelectionChanged += (_, _) =>
-        {
-            if (refreshing) return;
-            summaryKey.Clear();
-            var selected = SelectedKeyBackend;
-            var compatible = keyProvider.SelectedIndex == 2;
-            var ownKey = summaryCards["api-key"].IsChecked == true;
-            Change(settings =>
-            {
-                if (selected == "openai-api") settings.Summary.OpenAiCompatible = compatible;
-                if (ownKey) settings.Summary.Backend = selected;
-            });
-        };
-        summaryKey.KeyDown += (_, args) => { if (args.Key == Key.Enter) _ = SaveSummaryKeyAsync(); };
-        summaryKey.LostKeyboardFocus += (_, _) => _ = SaveSummaryKeyAsync();
-        CommitOnLeave(openAiBaseUrl, "summary.openai_base_url", server: true);
-        CommitOnLeave(openAiModel, "summary.openai_model");
-        CommitOnLeave(ollamaBaseUrl, "summary.ollama_base_url", server: true);
-        CommitOnLeave(ollamaModel, "summary.ollama_model");
-
+        summaries.Click += (_, _) => Change(settings => MeetingEgress.SetSummariesEnabled(settings, summaries.IsChecked == true));
         tray.Click += (_, _) => Change(settings => settings.TrayIcon = tray.IsChecked == true);
         taskbar.Click += (_, _) => Change(settings => settings.TaskbarIcon = taskbar.IsChecked == true);
         autoRecord.Click += (_, _) => Change(settings => settings.AutoRecord.Enabled = autoRecord.IsChecked == true);
     }
-
-    private string SelectedKeyBackend => keyProvider.SelectedIndex == 1 ? "anthropic-api" : "openai-api";
 
     private void Change(Action<AppSettings> change)
     {
@@ -493,27 +399,6 @@ internal sealed class SetupForm
         Refresh();
     }
 
-    private string SummaryKeySlot => SelectedKeyBackend == "anthropic-api" ? SecretNames.Anthropic
-        : keyProvider.SelectedIndex == 2 ? SecretNames.OpenAiCompatible : SecretNames.OpenAi;
-
-    private async Task SaveSummaryKeyAsync()
-    {
-        var key = summaryKey.Password.Trim();
-        if (key.Length == 0) return;
-        var slot = SummaryKeySlot;
-        bool saved;
-        if (slot == SecretNames.OpenAiCompatible)
-        {
-            // A compatible server has no one place to check a key against.
-            runtime.SetSecret(slot, key);
-            summaryKeyStatus.Text = T("saved", "сохранён");
-            saved = true;
-        }
-        else saved = await CheckAndSaveAsync(slot, key, summaryKeyStatus);
-        if (saved) summaryKey.Clear();
-        Refresh();
-    }
-
     private async Task<bool> CheckAndSaveAsync(string slot, string key, TextBlock status)
     {
         status.Text = T("checking…", "проверяю…");
@@ -539,33 +424,10 @@ internal sealed class SetupForm
         return true;
     }
 
-    /// <summary>Said wherever a server address is typed: here and in Advanced.</summary>
     internal static void RefuseServer(Window? owner) =>
         Ui.ShowError(owner, T("This address can’t be used", "Этот адрес не подходит"),
             T("Anything not on this computer must be reached over https, because it will see the meeting.",
               "Всё, что не на этом компьютере, должно быть по https: этот сервер увидит содержимое встречи."));
-
-    private void CommitOnLeave(TextBox box, string path, bool server = false)
-    {
-        void Commit()
-        {
-            if (refreshing) return;
-            var text = box.Text.Trim();
-            var value = runtime.GetValue(path);
-            // The field shows nothing when the value is the default; leaving it so changes nothing.
-            var stored = value is null || JsonNode.DeepEquals(value, runtime.DefaultFor(path)) ? "" : value.ToString();
-            if (text == stored) return;
-            if (server && text.Length > 0 && !KeyRouting.AcceptableServer(text))
-            {
-                RefuseServer(Owner);
-                box.Text = stored;
-                return;
-            }
-            Set(path, text.Length == 0 ? null : JsonValue.Create(text));
-        }
-        box.LostKeyboardFocus += (_, _) => Commit();
-        box.KeyDown += (_, args) => { if (args.Key == Key.Enter) Commit(); };
-    }
 
     private void ChooseFolder()
     {
@@ -618,75 +480,6 @@ internal sealed class SetupForm
         var name = EngineResolver.DisplayName(progress.Item.Replace("Model ", "", StringComparison.Ordinal));
         downloadStatus.Text = $"{name}: {Ui.Megabytes(progress.Received)} / {Ui.Megabytes(progress.Total)}";
     });
-
-    /// <summary>
-    /// What a CLI card offers next: installing it while it is missing, signing in
-    /// once it is here without an account — "not installed" was the wrong thing
-    /// to say to someone whose claude only needed a sign-in — and nothing once it
-    /// answers.
-    /// </summary>
-    private StackPanel CliActions(string id, string tool, string installUrl)
-    {
-        var install = Ui.Link(T("Install it", "Установить"), installUrl);
-        var signIn = Ui.Button(T("Sign in…", "Войти…"), () => _ = SignInAsync(id, tool));
-        signIn.HorizontalAlignment = HorizontalAlignment.Left;
-        signIn.Visibility = Visibility.Collapsed;
-        cliActions[id] = (install, signIn);
-        var panel = new StackPanel();
-        panel.Children.Add(install);
-        panel.Children.Add(signIn);
-        return panel;
-    }
-
-    private async Task SignInAsync(string id, string tool)
-    {
-        var signIn = cliActions[id].SignIn;
-        signIn.IsEnabled = false;
-        summaryStatus[id].Text = T("finish signing in in the browser…", "завершите вход в браузере…");
-        try
-        {
-            await CliProbe.SignInAsync(tool);
-            await ShowToolAsync(id, tool);
-        }
-        finally
-        {
-            signIn.IsEnabled = true;
-        }
-    }
-
-    private async Task ShowToolAsync(string id, string tool)
-    {
-        var status = await CliProbe.ProbeAsync(tool);
-        summaryStatus[id].Text = status.Text;
-        var (install, signIn) = cliActions[id];
-        install.Visibility = status.State == CliState.Missing ? Visibility.Visible : Visibility.Collapsed;
-        signIn.Visibility = status.State == CliState.SignedOut ? Visibility.Visible : Visibility.Collapsed;
-    }
-
-    private async Task DetectToolsAsync()
-    {
-        var claude = ShowToolAsync("claude-cli", "claude");
-        var codex = ShowToolAsync("codex-cli", "codex");
-        await claude;
-        await codex;
-        summaryStatus["ollama"].Text = await OllamaStatusAsync();
-    }
-
-    private async Task<string> OllamaStatusAsync()
-    {
-        var url = runtime.Settings.Summary.OllamaBaseUrl.TrimEnd('/');
-        try
-        {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            using var response = await runtime.Http.GetAsync(url + "/api/tags", timeout.Token);
-            var remote = Uri.TryCreate(url, UriKind.Absolute, out var uri) && !KeyRouting.IsLocal(uri);
-            return T("running", "работает") + (remote ? T(" · remote", " · удалённо") : "");
-        }
-        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException)
-        {
-            return T("not running here", "здесь не запущена");
-        }
-    }
 
     // MARK: refresh
 
@@ -794,41 +587,14 @@ internal sealed class SetupForm
             keepAudio.IsChecked = settings.KeepAudio;
 
             summaries.IsChecked = settings.Summary.Enabled;
-            var backend = settings.Summary.Backend;
-            var chosen = backend is "anthropic-api" or "openai-api" ? "api-key" : backend;
-            foreach (var (id, item) in summaryCards)
+            var route = MeetingEgress.Effective(settings);
+            summaryChoice.Text = route.Preference switch
             {
-                item.IsChecked = id == chosen;
-                item.IsEnabled = settings.Summary.Enabled;
-            }
-            // "auto" is no card: it is the whole row, in order. Said, so that no
-            // card being picked does not read as summaries going nowhere.
-            summaryAuto.Text = backend switch
-            {
-                "auto" => T("No card chosen: the first that works of Claude Code, an Anthropic key, Codex, an OpenAI key and Ollama writes the summary. Pick a card to keep to one.",
-                    "Карточка не выбрана: саммари пишет первое, что работает, из Claude Code, ключа Anthropic, Codex, ключа OpenAI и Ollama. Выберите карточку, чтобы держаться одного."),
+                "" => T("Choose…", "Выберите…"),
                 "none" => T("Summaries are skipped (backend none in Advanced).", "Саммари пропускаются (в «Дополнительно» выбрано none)."),
-                _ => "",
+                _ => string.Join(" · ", new[] { route.Preference, route.Model, route.Effort, route.Speed }
+                    .Where(value => !string.IsNullOrEmpty(value))),
             };
-            summaryAuto.Visibility = summaryAuto.Text.Length > 0 && settings.Summary.Enabled ? Visibility.Visible : Visibility.Collapsed;
-            if (backend is "anthropic-api" or "openai-api")
-                keyProvider.SelectedIndex = backend == "anthropic-api" ? 1 : settings.Summary.UsesCompatibleOpenAi ? 2 : 0;
-            else keyProvider.SelectedIndex = keyProvider.SelectedIndex < 0 ? 1 : keyProvider.SelectedIndex;
-            var openAi = SelectedKeyBackend == "openai-api";
-            openAiOptions.Visibility = openAi ? Visibility.Visible : Visibility.Collapsed;
-            if (openAiBaseRow is not null) openAiBaseRow.Visibility = keyProvider.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
-            if (summaryKeyLink is not null)
-            {
-                summaryKeyLink.Visibility = keyProvider.SelectedIndex == 2 ? Visibility.Collapsed : Visibility.Visible;
-                if (summaryKeyLink.Inlines.OfType<System.Windows.Documents.Hyperlink>().FirstOrDefault() is { } keyLink)
-                    keyLink.NavigateUri = new Uri(openAi ? "https://platform.openai.com/api-keys" : "https://console.anthropic.com/settings/keys");
-            }
-            summaryKeyStatus.Text = HasKey(SummaryKeySlot) ? T("key saved", "ключ сохранён") : T("no key yet", "ключа ещё нет");
-            summaryKeyStatus.SetResourceReference(TextBlock.ForegroundProperty, HasKey(SummaryKeySlot) ? Ui.Good : Ui.Secondary);
-            if (!openAiBaseUrl.IsKeyboardFocused) openAiBaseUrl.Text = settings.Summary.OpenAiBaseUrl == new SummarySettings().OpenAiBaseUrl ? "" : settings.Summary.OpenAiBaseUrl;
-            if (!openAiModel.IsKeyboardFocused) openAiModel.Text = settings.Summary.OpenAiModel == new SummarySettings().OpenAiModel ? "" : settings.Summary.OpenAiModel;
-            if (!ollamaBaseUrl.IsKeyboardFocused) ollamaBaseUrl.Text = settings.Summary.OllamaBaseUrl == new SummarySettings().OllamaBaseUrl ? "" : settings.Summary.OllamaBaseUrl;
-            if (!ollamaModel.IsKeyboardFocused) ollamaModel.Text = settings.Summary.OllamaModel == new SummarySettings().OllamaModel ? "" : settings.Summary.OllamaModel;
 
             tray.IsChecked = settings.TrayIcon;
             taskbar.IsChecked = settings.TaskbarIcon;
@@ -871,7 +637,7 @@ internal sealed class SetupForm
             left.Add(T("the live transcription model", "потоковая модель расшифровки"));
         if (firstRun && !settings.LiveTranscription.Enabled)
             left.Add(T("enable live transcription", "включить расшифровку звонка"));
-        if (!firstRun && settings.Summary.Enabled && settings.Summary.Backend != "none" && runtime.LanguageModels.For(EgressPurpose.Summary).Count == 0)
+        if (!firstRun && MeetingEgress.Route(EgressPurpose.Summary, settings) is not null && runtime.LanguageModels.For(EgressPurpose.Summary).Count == 0)
             left.Add(T("a model for summaries", "модель для саммари"));
         return left;
     }

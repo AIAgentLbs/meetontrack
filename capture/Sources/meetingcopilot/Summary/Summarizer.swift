@@ -34,7 +34,7 @@ enum Summarizer {
         }
 
         let backend: LLMBackend
-        switch LLMBackend.resolve() {
+        switch LLMBackend.resolve(task: "summary") {
         case .ready(let chosen): backend = chosen
         case let other:
             // Not a failure of this meeting: once an AI is chosen, the next
@@ -139,21 +139,43 @@ enum Summarizer {
     ) async throws -> LLMReply {
         let system = systemPrompt(language: language)
         let measure = backend.measure
-        let limit = chunkLimit(
-            backendLimit: try await backend.inputLimit(),
-            overhead: measure(system + header + chunkInstructions + mergeInstructions
-                + summaryInstructions) + 64)
+        let backendLimit = try await backend.inputLimit()
+        let overhead = measure(system + header + chunkInstructions + mergeInstructions + summaryInstructions) + 64
+        let capacity = chunkLimit(backendLimit: backendLimit ?? maxCharsPerCall, overhead: overhead)
+        var body = body, hint = ""
+        // Leave a fitting transcript intact, or room for the longest line when splitting.
+        let hintTokens = backendLimit.map { budget in
+            let size = measure(body)
+            let reserve = size <= capacity ? size : (body.split(separator: "\n").map { measure(String($0)) }.max() ?? 0)
+            return max(0, min(capacity, budget - overhead) - reserve)
+        }
+        let separator = "\n\n---\n"
+        try backend.checkRoute()
+        if let prepare = backend.prepare,
+           let prepared = try? await prepare(system, separator + body, hintTokens).text,
+           let split = prepared.range(of: separator) {
+            hint = String(prepared[..<split.lowerBound])
+            body = String(prepared[split.upperBound...])
+        }
+        if measure(hint) > (hintTokens ?? capacity) { hint = "" } // Older servers ignore hint_tokens.
+        let limit = capacity - measure(hint)
+        func ask(_ prompt: String, merge: Bool = false) async throws -> LLMReply {
+            try backend.checkRoute()
+            let call = merge ? (backend.merge ?? backend.call) : backend.call
+            // A corrected line or a single note may be larger than the split target.
+            if let backendLimit, measure(system + "\n\n" + hint + prompt) > backendLimit {
+                return try await call(system, prompt)
+            }
+            return try await call(system, hint + prompt)
+        }
         if measure(body) <= limit {
-            return try await backend.call(
-                system, "\(header)\n\(summaryInstructions)\n\n---\n\(body)"
-            )
+            return try await ask("\(header)\n\(summaryInstructions)\n\n---\n\(body)")
         }
 
         let chunks = split(body, limit: limit, measure: measure)
         var notes: [String] = []
         for (index, chunk) in chunks.enumerated() {
-            notes.append(try await backend.call(
-                system,
+            notes.append(try await ask(
                 "\(header)Part \(index + 1) of \(chunks.count).\n\(chunkInstructions)\n\n---\n\(chunk)"
             ).text)
         }
@@ -161,21 +183,22 @@ enum Summarizer {
         // round after round, until they fit (or no batch can shrink them, and
         // the backend's own "too long" error says so).
         while measure(notes.joined(separator: noteSeparator)) > limit {
-            let batches = mergeBatches(notes, limit: limit, measure: measure)
+            var batches = mergeBatches(notes, limit: limit, measure: measure)
+            if batches.count == notes.count && !hint.isEmpty {
+                batches = mergeBatches(notes, limit: capacity, measure: measure)
+            }
             guard batches.count < notes.count else { break }
             var combined: [String] = []
             for batch in batches {
-                combined.append(batch.count == 1 ? batch[0] : try await backend.call(
-                    system,
-                    "\(header)\n\(mergeInstructions)\n\n---\n" + batch.joined(separator: noteSeparator)
+                combined.append(batch.count == 1 ? batch[0] : try await ask(
+                    "\(header)\n\(mergeInstructions)\n\n---\n" + batch.joined(separator: noteSeparator), merge: true
                 ).text)
             }
             notes = combined
         }
-        return try await backend.call(
-            system,
+        return try await ask(
             "\(header)\n\(mergeInstructions)\n\(summaryInstructions)\n\n---\n"
-                + notes.joined(separator: noteSeparator)
+                + notes.joined(separator: noteSeparator), merge: true
         )
     }
 

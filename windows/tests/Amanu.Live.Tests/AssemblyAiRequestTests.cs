@@ -8,6 +8,49 @@ namespace Amanu.Live.Tests;
 
 public sealed class AssemblyAiRequestTests
 {
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task Dropped_upload_reopens_the_file_and_retries_only_once(int drops)
+    {
+        var source = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllTextAsync(source, "fixture bytes");
+            var uploader = new Uploader(drops);
+            using var client = new HttpClient(uploader);
+            var engine = new AssemblyAiTranscriptionEngine(client, "fixture", [], null);
+            Task<string> Submit() => engine.SubmitAsync(source, false, Path.GetDirectoryName(source)!, null, CancellationToken.None);
+            if (drops == 1)
+                Assert.Equal("job", await Submit());
+            else
+                Assert.True((await Assert.ThrowsAsync<ProcessingFailure>(Submit)).Unreachable);
+            Assert.Equal(2, uploader.Uploads);
+            Assert.Equal(drops == 1 ? 1 : 0, uploader.Jobs);
+        }
+        finally { File.Delete(source); }
+    }
+
+    private sealed class Uploader(int drops) : HttpMessageHandler
+    {
+        public int Uploads { get; private set; }
+        public int Jobs { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = await request.Content!.ReadAsStringAsync(cancellationToken);
+            if (request.RequestUri!.AbsolutePath.EndsWith("/upload", StringComparison.Ordinal))
+            {
+                Assert.Equal("fixture bytes", body);
+                if (++Uploads <= drops) throw new HttpRequestException("dropped");
+                return new() { Content = new StringContent("""{"upload_url":"fixture-upload"}""") };
+            }
+            Assert.Contains("fixture-upload", body);
+            Jobs++;
+            return new() { Content = new StringContent("""{"id":"job"}""") };
+        }
+    }
+
     [Fact]
     public void The_app_token_is_bound_to_the_connected_account_and_the_cache_to_the_service()
     {

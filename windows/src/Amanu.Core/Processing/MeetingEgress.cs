@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Amanu.Core.Configuration;
 
 namespace Amanu.Core.Processing;
@@ -8,32 +9,69 @@ public enum EgressPurpose
     SpeakerNames,
 }
 
-/// <summary>Where one pass may go: a backend preference and the Anthropic model somebody chose.</summary>
-public sealed record EgressRoute(string Preference, string? AnthropicModel);
+public sealed record EgressRoute(string Preference, string? Model, string Effort = "", string Speed = "",
+    bool Shared = false, string? OllamaBaseUrl = null);
 
-/// <summary>
-/// Where the words of a meeting may be sent, decided in one place for every pass
-/// that hands them to a language model.
-/// </summary>
-/// <remarks>
-/// The summary goes where <c>summary.backend</c> says, and nowhere when summaries
-/// are off or the backend is <c>none</c>. Naming always goes with the summary: the
-/// AI is chosen once, and with summaries off naming asks no model at all. An old
-/// <c>speaker_names.backend</c> or <c>speaker_names.model</c> in the file is not
-/// read (MEETONTRACK-83). Anything new that wants to show a model a transcript asks here.
-/// </remarks>
+/// <summary>Setup, summaries and speaker names all use the same effective choice (MEETONTRACK-259).</summary>
 public static class MeetingEgress
 {
     public static EgressRoute? Route(EgressPurpose purpose, AppSettings settings)
     {
-        var summary = settings.Summary;
-        var summaryRoute = summary.Enabled && summary.Backend != "none"
-            ? new EgressRoute(summary.Backend, summary.Model)
-            : null;
-        if (purpose == EgressPurpose.Summary) return summaryRoute;
-
-        return settings.SpeakerNames.Enabled ? summaryRoute : null;
+        if (!settings.Summary.Enabled || (purpose == EgressPurpose.SpeakerNames && !settings.SpeakerNames.Enabled))
+            return null;
+        var route = Effective(settings);
+        return route.Preference == "none" ? null : route;
     }
+
+    public static void SetSummariesEnabled(AppSettings settings, bool enabled)
+    {
+        var summary = settings.Summary;
+        // Keep "none" until a choice exists. Removing it would enable the legacy auto chain.
+        summary.WindowsUseChoice = enabled && summary.Backend == "none";
+        summary.Enabled = enabled;
+    }
+
+    public static EgressRoute Effective(AppSettings settings, string? ollamaHost = null)
+    {
+        var summary = settings.Summary;
+        var legacy = Legacy(summary);
+        if (settings.Unknown?.GetValueOrDefault("ai") is not { ValueKind: JsonValueKind.Object } ai ||
+            !ai.TryGetProperty("choice", out var choice)) return legacy;
+        string? Field(string key) => choice.ValueKind == JsonValueKind.Object &&
+            choice.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()?.Trim() : null;
+        // Migration can write just provider and model. Only an explicit old route remains usable.
+        if (Field("provider") is not { Length: > 0 } provider || Field("model") is not { Length: > 0 } model ||
+            Field("effort") is not { } effort || Field("speed") is not { } speed)
+            return legacy.Preference == "auto" ? new("", null) : legacy;
+        var host = provider == "ollama" ? OllamaHost(ollamaHost ?? Environment.GetEnvironmentVariable("OLLAMA_HOST")) : null;
+        if (!ai.TryGetProperty("windows_choice_confirmed", out var saved) || saved.ValueKind != JsonValueKind.True)
+        {
+            if (legacy.Preference == "none" && !summary.WindowsUseChoice) return legacy;
+            if (legacy.Preference == "ollama" && (host is null || IsLocal(summary.OllamaBaseUrl) && !IsLocal(host)))
+                return legacy;
+        }
+        return new(provider, model, effort, speed, Shared: true, OllamaBaseUrl: host);
+
+        static bool IsLocal(string url) => Uri.TryCreate(url, UriKind.Absolute, out var uri) && KeyRouting.IsLocal(uri);
+    }
+
+    public static string OllamaHost(string? host)
+    {
+        host = (string.IsNullOrEmpty(host) ? new SummarySettings().OllamaBaseUrl : host).TrimEnd('/');
+        return host.Contains("://", StringComparison.Ordinal) ? host : "http://" + host;
+    }
+
+    public static EgressRoute Legacy(SummarySettings summary, string? backend = null) =>
+        new(backend ?? summary.Backend, (backend ?? summary.Backend) switch
+        {
+            "ollama" => summary.OllamaModel,
+            "anthropic-api" => summary.AnthropicModel,
+            "claude-cli" => summary.Model,
+            "openai-api" => summary.OpenAiModel,
+            "codex-cli" when summary.OpenAiModel != new SummarySettings().OpenAiModel => summary.OpenAiModel,
+            _ => null,
+        });
 }
 
 /// <summary>

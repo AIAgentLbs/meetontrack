@@ -126,6 +126,18 @@ public sealed class EgressTests
 public sealed class CliArgumentsTests
 {
     [Fact]
+    public void Shared_effort_and_speed_reach_the_cli()
+    {
+        Assert.Equal(["--effort", "deep", "--settings", """{"fastMode":true}"""],
+            CliArguments.Claude("rules", "fixture", "deep", "fastMode").TakeLast(4));
+        var codex = CliArguments.Codex("fixture", "out", [], "deep", "quick");
+        Assert.Contains("model_reasoning_effort=\"deep\"", codex);
+        Assert.Contains("service_tier=\"quick\"", codex);
+        Assert.DoesNotContain(CliArguments.Codex("fixture", "out", [], "", "standard"),
+            arg => arg.StartsWith("service_tier=", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void Claude_is_asked_with_no_tools_settings_mcp_or_history()
     {
         var arguments = CliArguments.Claude("C:\\t\\system.txt", null);

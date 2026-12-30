@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import server
 from calendar_meetings import CalendarMeetings
@@ -42,16 +42,145 @@ def request(method, path, disconnect=None):
 
 
 class PollTests(unittest.TestCase):
+    def test_windows_setup_saves_only_the_explicit_shared_choice(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "config.json"
+        original = {"summary": {"backend": "ollama", "ollama_model": "local"}, "ai": {"live_effort": "x"}}
+        path.write_text(json.dumps(original))
+        from test_ai_providers import FakeAdapter
+        choice = dict(provider="fake", model="m2", effort="", speed="")
+        ai = server.AIService(path, {}, adapters=[FakeAdapter()])
+        with patch.object(server, "AI", ai):
+            def save(**fields):
+                return response("POST", "/api/ai/choice", body={"choice": choice, **fields}).splitlines()[0]
+            self.assertIn(b" 200 ", save())
+            original["ai"]["choice"] = choice
+            self.assertEqual(json.loads(path.read_text()), original)
+            choice["model"] = "missing"
+            self.assertIn(b" 400 ", save(windows_recorder=True))
+            choice["model"] = "m2"
+            self.assertEqual(json.loads(path.read_text()), original)
+            self.assertIn(b" 200 ", save(windows_recorder=True))
+            original["ai"]["windows_choice_confirmed"] = True
+            self.assertEqual(json.loads(path.read_text()), original)
+
+    def test_recorder_refuses_changed_provider_or_model_before_dispatch(self):
+        payload = dict(task="speaker_names", system="rules", prompt="speech", provider="fixture", model="demo")
+        ticket = SimpleNamespace(state="ready", choice={"provider": "fixture", "model": "demo"})
+        with patch.object(server.AI, "resolve", return_value=ticket), \
+                patch.dict(server.AI.adapters, {"fixture": Mock(spec=server.ApiKeyAdapter)}), \
+                patch.object(server.AI, "run", return_value=SimpleNamespace(text="ok", model="demo")) as run:
+            for change in ({"provider": "other"}, {"model": "other"}, {"model": None}):
+                result = response("POST", "/api/ai/recorder", body={**payload, **change})
+                self.assertIn(b" 409 ", result.splitlines()[0])
+                run.assert_not_called()
+            for body in (payload, dict(system="rules", prompt="speech")):
+                self.assertIn(b" 200 ", response("POST", "/api/ai/recorder", body=body).splitlines()[0])
+                self.assertIs(run.call_args.args[2], ticket)
+
+    def test_recorder_pins_custom_endpoint_through_dispatch(self):
+        from ai_providers import CustomApiAdapter
+        from test_ai_providers import MemoryStore
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "config.json"
+        local, remote = "http://localhost:9000/v1", "https://other.invalid/v1"
+        custom = CustomApiAdapter(MemoryStore(), path)
+        service = server.AIService(path, {}, adapters=[custom])
+        service.settings.set_choice(dict(provider="custom", model="demo", effort="", speed=""))
+        custom.set_base_url(remote)
+        payload = dict(task="speaker_names", system="rules", prompt="speech", provider="custom", model="demo")
+        route = "/api/ai/recorder"
+        def reply(request, **kwargs):
+            return io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')
+
+        with patch.object(server, "AI", service), patch.object(custom, "discover", return_value={
+                "state": "available", "models": [{"id": "demo", "efforts": [], "speeds": []}]}), \
+                patch("urllib.request.urlopen", side_effect=reply) as send:
+            for expected in (local, None, ""):
+                result = response("POST", route, body={**payload, "custom_base_url": expected})
+                self.assertIn(b" 409 ", result.splitlines()[0])
+                send.assert_not_called()
+            self.assertIn(b" 200 ", response("POST", route, body=payload).splitlines()[0])
+            self.assertEqual(send.call_args.args[0].full_url, remote + "/chat/completions")
+            custom.set_base_url(local)
+            run = service.run
+            def change_after_check(*args, **kwargs):
+                custom.set_base_url(remote)
+                return run(*args, **kwargs)
+            with patch.object(service, "run", side_effect=change_after_check):
+                result = response("POST", route, body={**payload, "custom_base_url": local + "/"})
+            self.assertIn(b" 200 ", result.splitlines()[0])
+            self.assertEqual(send.call_args.args[0].full_url, local + "/chat/completions")
+
+    def test_recorder_fits_whole_names_in_hint_token_budget(self):
+        glossary = [{"name": "ゼルマップ", "mishearings": ["xel"]}, {"name": "ヌヴォロ"}]
+        body = "\n\n---\nme: xel"
+        first = server.glossary_hint(glossary[:1])
+        with patch.object(server, "ARCHIVE", SimpleNamespace(glossary=glossary)):
+            for budget, expected in ((len(first.encode()), first), (len(first.encode()) - 1, ""), (0, "")):
+                payload = dict(task="summary", system="rules", prompt=body, phase="before_split", hint_tokens=str(budget))
+                result = response("POST", "/api/ai/recorder/prepare", body=payload)
+                self.assertEqual(json.loads(result.split(b"\r\n\r\n")[1])["text"],
+                                 expected + body.replace("xel", "ゼルマップ"))
+
+    def test_prepared_chunks_and_merges_keep_one_hint_and_one_correction(self):
+        glossary = [{"name": "Zelmap", "mishearings": ["xel"]}, {"name": "Zelmora", "mishearings": ["Zelmap"]}]
+        hint = server.glossary_hint(glossary)
+        with patch.object(server, "ARCHIVE", SimpleNamespace(glossary=glossary)), \
+                patch.object(server.AI, "resolve"), \
+                patch.object(server.AI, "run", return_value=SimpleNamespace(text="ok", model="fixture")) as run:
+            for prompt in ("Transcript:\n**[0:12] them:** xel", "\n\n---\nme: xel"):
+                payload = dict(task="summary", system="rules", prompt=prompt, phase="before_split")
+                raw = response("POST", "/api/ai/recorder/prepare", body=payload)
+                prepared = json.loads(raw.split(b"\r\n\r\n")[1])["text"]
+                self.assertEqual(prepared, hint + prompt.replace("xel", "Zelmap"))
+                for phase in ("transcript", "merge"):
+                    response("POST", "/api/ai/recorder", body={**payload, "phase": phase, "prepared": "true", "prompt": prepared})
+                    self.assertEqual(run.call_args.args[1], prepared)
+
+    def test_recorder_prepares_seeded_glossary_until_cleared(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
+        (root / "active-repos.json").write_text('{"repositories":[{"name":"Zelmap"}]}')
+        with patch.object(server, "ARCHIVE", archive):
+            def prepared():
+                return response("POST", "/api/ai/recorder/prepare",
+                                body=dict(task="summary", system="rules", prompt="Transcript:\nspeech"))
+            self.assertIn(b"Zelmap", prepared())
+            server.save_preferences(root / "config.json", {"glossary": []})
+            self.assertNotIn(b"Zelmap", prepared())
+
+    def test_recorder_keeps_expanded_lines_and_merges_notes_verbatim(self):
+        glossary = [{"name": "Zelmap", "mishearings": ["xel"]}, {"name": "Zelmora", "mishearings": ["Zelmap"]}]
+        line = "**[0:12] them:** xel\r\n"
+        transcript = "Transcript:\n" + line * (60000 // len(line))
+        notes = "Owner: Zelmap\n\n---\n\nOwner: Zelmap"
+        with patch.object(server, "ARCHIVE", SimpleNamespace(glossary=glossary)), \
+                patch.object(server.AI, "resolve"), \
+                patch.object(server.AI, "run", return_value=SimpleNamespace(text="ok", model="fixture")) as run:
+            for prompt, fields, expected in ((transcript, {}, transcript.replace("xel", "Zelmap")),
+                                             (transcript, {"phase": "before_split"},
+                                              server.glossary_hint(glossary) + transcript.replace("xel", "Zelmap")),
+                                             (notes, {"phase": "merge"}, server.glossary_hint(glossary) + notes)):
+                with self.subTest(phase=fields):
+                    payload = dict(task="summary", system="rules", prompt=prompt, **fields)
+                    result = response("POST", "/api/ai/recorder/prepare", body=payload)
+                    self.assertEqual(json.loads(result.split(b"\r\n\r\n")[1])["text"], expected)
+                    response("POST", "/api/ai/recorder", body=payload)
+                    self.assertEqual(run.call_args.args[1], expected)
+
     def test_recorder_summary_has_spelling_hints_but_speaker_identification_is_unchanged(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
         system = "You are taking notes on a meeting from its transcript."
         prompt = "Meeting notes\n\n---\nme: Xelmap arrived."
-        with patch.object(server, "ARCHIVE", archive), patch.object(server.AI, "resolve"), \
+        with patch.object(server, "ARCHIVE", archive), patch.object(server.AI, "resolve") as resolve, \
                 patch.object(server.AI, "run", return_value=SimpleNamespace(text="ok", model="fixture")) as run:
-            def sent(rules):
-                result = response("POST", "/api/ai/recorder", body={"system": rules, "prompt": prompt})
+            def sent(rules, **fields):
+                result = response("POST", "/api/ai/recorder", body={"system": rules, "prompt": prompt, **fields})
                 self.assertIn(b" 200 ", result.splitlines()[0])
+                if fields:
+                    resolve.assert_called_with(fields["task"])
+                    self.assertEqual(run.call_args.args[0], fields["task"])
                 self.assertEqual(run.call_args.kwargs["rules"], rules)
                 return run.call_args.args[1]
 
@@ -62,11 +191,39 @@ class PollTests(unittest.TestCase):
             self.assertIn("Names that may appear", summary)
             self.assertIn("Nuvoro", summary)
             self.assertIn("me: Zelmap arrived.", summary)
+            self.assertEqual(sent("Revised instructions", task="summary"), summary)
+            self.assertEqual(sent(system, task="speaker_names"), prompt)
             prompt = "Meeting notes\n\n---\nNadia Vell: Xelmap arrived."
             self.assertIn("Nadia Vell: Zelmap arrived.", sent(system))
             self.assertEqual(sent("You are identifying who spoke in a meeting transcript."), prompt)
             prompt = "Meeting notes\n\n---\nme: " + "x" * 59996
             self.assertEqual(sent(system), prompt)
+
+    def test_windows_summary_and_local_preparation_correct_only_speech(self):
+        markdown = ("Transcript:\n# Xelmap\r\n\r\nengine: Xelmap (demo)\r\nspeakers: them → Xelmap\r\n\r\n"
+                    "**[1:02:03] Xelmap:** Xelmap arrived.\r\n\r\n")
+        payload = {"task": "summary", "system": "Fixture template", "prompt": markdown}
+        glossary = [{"name": "Zelmap", "mishearings": ["xelmap"]}]
+        with patch.object(server, "ARCHIVE", SimpleNamespace(glossary=glossary)), \
+                patch.object(server.AI, "resolve") as resolve, \
+                patch.object(server.AI, "run", return_value=SimpleNamespace(text="ok", model="fixture")) as run:
+            path = "/api/ai/recorder"
+            for prompt in (markdown, "Transcript:\n**[0:12] them:** Xelmap arrived.\r\n",
+                           "Instructions\n\n---\nme: Xelmap arrived."):
+                payload["prompt"] = prompt
+                expected = server.glossary_hint(glossary) + prompt.replace("Xelmap arrived", "Zelmap arrived")
+                result = response("POST", path + "/prepare", body=payload)
+                self.assertIn(b" 200 ", result.splitlines()[0])
+                self.assertEqual(json.loads(result.split(b"\r\n\r\n")[1])["text"], expected)
+                resolve.assert_not_called()
+                run.assert_not_called()
+                self.assertIn(b" 200 ", response("POST", path, body=payload).splitlines()[0])
+                self.assertEqual(run.call_args.args[1], expected)
+                run.reset_mock()
+                resolve.reset_mock()
+            for task in ("other", [], None):
+                self.assertIn(b" 400 ", response("POST", path, body={**payload, "task": task}).splitlines()[0])
+            run.assert_not_called()
 
     def test_live_glossary_changes_the_view_and_analysis_but_not_the_recording(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

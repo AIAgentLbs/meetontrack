@@ -495,6 +495,16 @@ class MemoryStore:
 
 class ApiKeyTests(unittest.TestCase):
     """MEETONTRACK-7: OpenAI-compatible providers, models read with the person's key."""
+    def test_windows_recorder_can_use_key_and_custom_adapters(self):
+        import runpy
+        from types import SimpleNamespace
+
+        # The platform flag is evaluated when the adapter class is defined.
+        with patch.dict(sys.modules, os=SimpleNamespace(name="nt")):
+            windows = runpy.run_path(ai_providers.__file__)
+        self.assertTrue(windows["ApiKeyAdapter"].recorder)
+        self.assertTrue(windows["CustomApiAdapter"].recorder)
+
     def test_key_models_chat_and_a_kept_conversation(self):
         seen = []
 

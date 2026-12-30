@@ -67,7 +67,8 @@ from teams_participants import teams_one_to_one_name, teams_participant_labels
 from zoom_participants import (SHARING, ZOOM_OCR_SPEAKERS, is_zoom_meeting, label_frames, shared_frame, shared_screen_speaker,
                                legacy_zoom_names, zoom_name, zoom_segments, zoom_tiles)
 from first_run import AIReadiness
-from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, SignIns, _file_lock
+from ai_providers import (AIChoiceError, AIService, ApiKeyAdapter, CustomApiAdapter, NO_CHOICE, OllamaAdapter,
+                          RECORDER_TASKS, SignIns, _file_lock)
 import contact_cards
 import memo_check
 from fact_check import (FactChecks, extraction_rules, fetch_text, official_site, parse_claims, strip_claims,
@@ -3994,7 +3995,8 @@ class Handler(BaseHTTPRequestHandler):
     def _body(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
         # A whole transcript reaches /api/ai/recorder in one prompt (MEETONTRACK-252).
-        limit = {"/api/meeting-chat/import": 2_500_000, "/api/ai/recorder": 8_000_000}.get(urlparse(self.path).path, 50000)
+        limit = {"/api/meeting-chat/import": 2_500_000, "/api/ai/recorder": 8_000_000,
+                 "/api/ai/recorder/prepare": 8_000_000}.get(urlparse(self.path).path, 50000)
         if length <= 0 or length > limit:
             raise ValueError("Invalid request body")
         return json.loads(self.rfile.read(length).decode("utf-8"))
@@ -4227,7 +4229,8 @@ class Handler(BaseHTTPRequestHandler):
                 REBUILDS.wake.set()  # retry lost analyses now; a still-failing AI only backs off again
                 self._json({"ok": True, "ai": ready})
             elif path == "/api/ai/choice":
-                self._json({"ok": True, "status": AI.save(payload.get("choice"))})
+                status = AI.save(payload.get("choice"), windows_recorder=payload.get("windows_recorder") is True)
+                self._json({"ok": True, "status": status})
             elif path == "/api/ai/key":
                 # An API-key provider's key (MEETONTRACK-7): kept in the Keychain / DPAPI, never in config or logs.
                 key, base_url = payload.get("key"), payload.get("base_url")
@@ -4236,29 +4239,62 @@ class Handler(BaseHTTPRequestHandler):
                 if base_url is not None and (not isinstance(base_url, str) or len(base_url) > 500):
                     raise ValueError("Enter the base URL")
                 self._json({"ok": True, "options": AI.set_key(str(payload.get("provider") or ""), key, base_url)})
-            elif path == "/api/ai/recorder":
-                # The Mac recorder's summary and speaker names with an API-key provider (MEETONTRACK-252):
-                # the key stays here, the recorder sends its system and user prompts.
+            elif path in ("/api/ai/recorder", "/api/ai/recorder/prepare"):
                 system, prompt = payload.get("system"), payload.get("prompt")
                 if not isinstance(system, str) or not isinstance(prompt, str) or not prompt.strip():
                     raise ValueError("Send system and prompt")
-                ticket = AI.resolve("summary")
-                if ticket.state == "ready" and not isinstance(AI.adapters[ticket.choice["provider"]], ApiKeyAdapter):
-                    raise ValueError("The recorder runs this provider itself")
-                # shortcut: the recorder supplies no task id. Match Summarizer.swift until the protocol carries one.
-                if system.startswith("You are taking notes on a meeting from its transcript.") and (glossary := ARCHIVE.glossary):
-                    header, separator, body = prompt.partition("\n\n---\n")
-                    limit = 60_000  # Summarizer.maxCharsPerCall
+                task = payload.get("task", "summary")
+                if not isinstance(task, str) or task not in RECORDER_TASKS:
+                    raise ValueError("Invalid request body")
+                # Only older Swift recorders need the prompt match (MEETONTRACK-318).
+                summary = task == "summary" and ("task" in payload or system.startswith(
+                    "You are taking notes on a meeting from its transcript."))
+                # New recorders prepare once before splitting. Applying aliases twice can change a corrected name.
+                glossary = ARCHIVE.glossary if summary and payload.get("prepared") != "true" else None
+                if glossary and payload.get("phase") == "merge":
+                    prompt = glossary_hint(glossary) + prompt
+                elif glossary:
+                    if prompt.startswith("Transcript:\n"):  # TranscriptWriter.RenderMarkdown, including later chunks
+                        header, separator, body = prompt.partition("\n")
+                        label = r"\*\*\[\d+:\d\d(?::\d\d)?\] .+?:\*\* "
+                    else:
+                        header, separator, body = prompt.partition("\n\n---\n")
+                        label = r"[^:\n]{1,80}: "
+                    limit = 60_000  # Summarizer.maxCharsPerCall and SummaryChunker.Split
                     lines = body.split("\n")
                     speech = [{"index": i, "label": m[0], "text": line[m.end():]} for i, line in enumerate(lines)
-                              if (m := re.match(r"[^:\n]{1,80}: ", line))]
+                              if (m := re.match(label, line))]
                     for line in respell_segments(None, speech, glossary):
                         lines[line["index"]] = line["label"] + line["text"]
-                    corrected = "\n".join(lines)
-                    if len(corrected) <= limit:
-                        body = corrected
-                    prompt = glossary_hint(glossary, limit - len(body)) + header + separator + body
-                reply = AI.run("summary", prompt, ticket, rules=system, timeout=1800)
+                    body = "\n".join(lines)
+                    if payload.get("phase") == "before_split" and "hint_tokens" in payload:
+                        budget = payload["hint_tokens"]
+                        if not isinstance(budget, str) or not budget.isdecimal() or len(budget) > 10:
+                            raise ValueError("Invalid request body")
+                        hint = glossary_hint(glossary, int(budget), measure=OllamaAdapter.tokens)
+                    else:
+                        room = limit if payload.get("phase") == "before_split" else limit - len(body)
+                        hint = glossary_hint(glossary, room)
+                    prompt = hint + header + separator + body
+                # A separate path cannot accidentally run a provider on an older server.
+                if path.endswith("/prepare"):
+                    return self._json({"ok": True, "text": prompt})
+                ticket = AI.resolve(task)
+                if any(key in payload and payload[key] != (ticket.choice or {}).get(key)
+                       for key in ("provider", "model")):
+                    return self._json({"ok": False, "error": NO_CHOICE}, HTTPStatus.CONFLICT)
+                adapter = AI.adapters.get((ticket.choice or {}).get("provider"))
+                options = {}
+                if "custom_base_url" in payload:
+                    expected = payload["custom_base_url"]
+                    base = adapter.base if isinstance(adapter, CustomApiAdapter) else None
+                    if not base or not isinstance(expected, str) or base != expected.rstrip("/"):
+                        return self._json({"ok": False, "error": NO_CHOICE}, HTTPStatus.CONFLICT)
+                    # Use this validated address even if the config changes again during dispatch.
+                    options["base_url"] = base
+                if ticket.state == "ready" and not isinstance(adapter, ApiKeyAdapter):
+                    raise ValueError("The recorder runs this provider itself")
+                reply = AI.run(task, prompt, ticket, rules=system, timeout=1800, **options)
                 self._json({"ok": True, "text": reply.text, "model": reply.model})
             elif path == "/api/ai/live_effort":
                 # Live tasks (the teleprompter) run the chosen model at this effort; '' means low (MEETONTRACK-234).
