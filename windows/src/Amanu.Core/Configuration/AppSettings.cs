@@ -214,6 +214,10 @@ public sealed class SummarySettings
     [JsonPropertyName("backend")]
     public string Backend { get; set; } = "auto";
 
+    [JsonPropertyName("windows_use_choice")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool WindowsUseChoice { get; set; }
+
     [JsonPropertyName("language")]
     public string? Language { get; set; }
 

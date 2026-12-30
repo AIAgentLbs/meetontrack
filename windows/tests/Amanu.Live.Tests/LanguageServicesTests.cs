@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Amanu.App;
 using Amanu.Core.Configuration;
 using Amanu.Core.Processing;
@@ -96,6 +97,42 @@ public sealed class LanguageServicesTests
         if (complete) Assert.Equal("fixture-api", route?.Preference);
         else Assert.Null(route);
         Assert.False(settings.Unknown!["ai"].TryGetProperty("windows_choice_confirmed", out _));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Summary_opt_in_survives_restart_until_choice_or_withdrawal(bool withdraw)
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var store = new AppSettingsStore(Path.Combine(directory.FullName, "config.json"), directory.FullName);
+            File.WriteAllText(store.ConfigPath, """{"summary":{"enabled":false,"backend":"none","extra":1},"ai":{"extra":2}}""");
+            void Toggle(bool enabled)
+            {
+                var previous = store.Load().Settings;
+                var next = previous.Clone();
+                MeetingEgress.SetSummariesEnabled(next, enabled);
+                store.Save(next, previous);
+            }
+            Toggle(true);
+            var pending = store.Load().Settings;
+            Assert.False(pending.Unknown!["ai"].TryGetProperty("choice", out _));
+            Assert.Null(MeetingEgress.Route(EgressPurpose.Summary, pending));
+            if (withdraw) Toggle(false);
+
+            // An older picker writes only ai.choice.
+            var json = JsonNode.Parse(File.ReadAllText(store.ConfigPath))!;
+            Assert.Equal(1, json["summary"]!["extra"]!.GetValue<int>());
+            Assert.Equal(2, json["ai"]!["extra"]!.GetValue<int>());
+            json["ai"]!["choice"] = JsonSerializer.SerializeToNode(Settings("fixture-api").Unknown!["ai"].GetProperty("choice"));
+            File.WriteAllText(store.ConfigPath, json.ToJsonString());
+            var saved = store.Load().Settings;
+            Assert.Equal(!withdraw, MeetingEgress.Effective(saved).Shared);
+            Assert.Equal(withdraw ? null : "fixture-api", MeetingEgress.Route(EgressPurpose.Summary, saved)?.Preference);
+        }
+        finally { directory.Delete(true); }
     }
 
     [Fact]
@@ -251,6 +288,53 @@ public sealed class LanguageServicesTests
             });
             Assert.Equal(corrected, string.Concat(prompts.Take(2).Select(prompt => prompt[header.Length..])));
             Assert.StartsWith("hint\nreply", prompts.Last());
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData("summary.enabled", false, 1, null)]
+    [InlineData("ai.choice.provider", "ollama", 2, null)]
+    [InlineData("ai.choice.model", "other", 1, null)]
+    [InlineData("ai.custom_base_url", "http://localhost:9000", 1, null)]
+    [InlineData("summary.ollama_base_url", "http://localhost:9000", 2, null)]
+    [InlineData("summary.enabled", false, 1, "AI_UNAVAILABLE: key")]
+    public async Task Route_change_stops_before_next_chunk_merge_or_retry(string change, object value, int after, string? error)
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var settings = Settings("custom");
+            settings.Unknown!["glossary"] = JsonSerializer.SerializeToElement(Array.Empty<string>());
+            var choice = settings.Unknown!["ai"].GetProperty("choice");
+            settings.Unknown!["ai"] = JsonSerializer.SerializeToElement(new { choice, custom_base_url = "https://first.invalid/v1" });
+            if (change == "summary.ollama_base_url")
+            {
+                settings.Unknown!.Remove("ai");
+                settings.Summary.Backend = "ollama";
+                settings.Summary.OllamaBaseUrl = "https://first.invalid";
+            }
+            if (error is not null)
+            {
+                settings.Summary.Backend = "openai-api";
+                settings.Summary.OpenAiModel = "fixture";
+                settings.Summary.OpenAiBaseUrl = "https://first.invalid/v1";
+            }
+            var changed = SettingsDocument.With(settings, change, JsonSerializer.SerializeToNode(value), directory.FullName);
+            var handler = new Handler(error: error);
+            AppSettings Read() => handler.Posts.Count >= after ? changed : settings;
+            using var http = new HttpClient(handler);
+            var models = new LanguageModels(http, new SecretStore(), Read)
+                { Assistant = http, AssistantPort = () => "4567", LegacyKey = _ => "legacy" };
+            var transcript = new string('x', SummaryChunker.MaximumCharacters + 1);
+            var path = Path.Combine(directory.FullName, "transcript.md");
+            await File.WriteAllTextAsync(path, transcript);
+            var failure = await Assert.ThrowsAsync<ProcessingFailure>(() =>
+                new SummaryService(models, Read).GenerateAsync(directory.FullName, transcript, CancellationToken.None));
+            Assert.Equal(FailureKind.Environmental, failure.Kind);
+            Assert.Equal(after, handler.Posts.Count);
+            Assert.Equal(transcript, await File.ReadAllTextAsync(path));
+            Assert.False(File.Exists(Path.Combine(directory.FullName, "summary.md")));
         }
         finally { directory.Delete(true); }
     }

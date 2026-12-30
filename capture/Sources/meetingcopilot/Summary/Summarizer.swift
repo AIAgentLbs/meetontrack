@@ -150,6 +150,7 @@ enum Summarizer {
             return max(0, min(capacity, budget - overhead) - reserve)
         }
         let separator = "\n\n---\n"
+        try backend.checkRoute()
         if let prepare = backend.prepare,
            let prepared = try? await prepare(system, separator + body, hintTokens).text,
            let split = prepared.range(of: separator) {
@@ -159,6 +160,7 @@ enum Summarizer {
         if measure(hint) > (hintTokens ?? capacity) { hint = "" } // Older servers ignore hint_tokens.
         let limit = capacity - measure(hint)
         func ask(_ prompt: String, merge: Bool = false) async throws -> LLMReply {
+            try backend.checkRoute()
             let call = merge ? (backend.merge ?? backend.call) : backend.call
             // A corrected line or a single note may be larger than the split target.
             if let backendLimit, measure(system + "\n\n" + hint + prompt) > backendLimit {

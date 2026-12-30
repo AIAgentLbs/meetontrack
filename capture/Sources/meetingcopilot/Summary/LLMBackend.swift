@@ -22,6 +22,7 @@ struct LLMBackend {
     let call: (String, String) async throws -> LLMReply
     var prepare: ((String, String, Int?) async throws -> LLMReply)?
     var merge: ((String, String) async throws -> LLMReply)?
+    var checkRoute: () throws -> Void = {}
     /// The most prompt units (see `measure`) one call may carry, when the provider has a
     /// limit worth sizing to (Ollama's context window); nil means no such limit.
     var inputLimit: () async throws -> Int? = { nil }
@@ -34,7 +35,7 @@ struct LLMBackend {
     static func resolve(task: String = "summary") -> LLMBackendResolution {
         Config.migrateLegacyAIChoices()
         if let problem = Config.loadProblem() { return .unavailable(problem) }
-        return resolve(config: Config.current(), tool: cliPath, task: task)
+        return resolve(config: Config.current(), tool: cliPath, task: task, currentConfig: Config.current)
     }
 
     static func resolve(
@@ -42,23 +43,39 @@ struct LLMBackend {
         tool: (String) -> String?,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         task: String = "summary",
-        recorder: @escaping (AIChoice, [String: String], Bool) async throws -> LLMReply = recorderPost
+        currentConfig: (() -> [String: Any]?)? = nil,
+        recorder: ((AIChoice, [String: String], Bool) async throws -> LLMReply)? = nil
     ) -> LLMBackendResolution {
         switch AIChoice.resolve(in: config) {
         case .needsChoice: return .needsChoice
         case .unavailable(let reason): return .unavailable(reason)
         case .ready(let choice):
             let served = AIChoice.served.contains(choice.provider)
-            let customURL = (config?["ai"] as? [String: Any])?["custom_base_url"] as? String ?? ""
+            func customURL(_ settings: [String: Any]?) -> String {
+                (settings?["ai"] as? [String: Any])?["custom_base_url"] as? String ?? ""
+            }
+            let address = customURL(config)
+            let ollamaURL = ollamaChatURL(environment: environment)
+            func checkRoute() throws {
+                guard task == "summary", let currentConfig else { return }
+                guard var current = currentConfig() else { throw LLMError.choiceChanged }
+                AIChoice.migrateLegacy(&current)
+                guard (current["summary"] as? [String: Any])?["enabled"] as? Bool != false,
+                      AIChoice.resolve(in: current) == .ready(choice),
+                      choice.provider != "custom" || customURL(current) == address,
+                      choice.provider != "ollama" || ollamaChatURL(environment: ProcessInfo.processInfo.environment) == ollamaURL
+                else { throw LLMError.choiceChanged }
+            }
             func post(_ system: String, _ prompt: String, phase: String? = nil, hintTokens: Int? = nil) async throws -> LLMReply {
                 var body = ["task": task, "system": system, "prompt": prompt,
                             "provider": choice.provider, "model": choice.model]
-                if choice.provider == "custom" { body["custom_base_url"] = customURL }
+                if choice.provider == "custom" { body["custom_base_url"] = address }
                 body["phase"] = phase
                 let preparing = phase == "before_split"
                 if let hintTokens { body["hint_tokens"] = String(hintTokens) }
                 if !preparing, task == "summary" { body["prepared"] = "true" }
-                return try await recorder(choice, body, preparing)
+                if let recorder { return try await recorder(choice, body, preparing) }
+                return try await recorderPost(choice, body, preparing, checkRoute: checkRoute)
             }
             var backend: LLMBackend
             switch choice.provider {
@@ -82,8 +99,9 @@ struct LLMBackend {
                 }
                 backend = antigravity(path: path, choice: choice, environment: environment)
             default:
-                backend = ollama(choice: choice, url: ollamaChatURL(environment: environment))
+                backend = ollama(choice: choice, url: ollamaURL, checkRoute: checkRoute)
             }
+            backend.checkRoute = checkRoute
             // A missing glossary can still have repository seeds (MEETONTRACK-318).
             if task == "summary", (config?["glossary"] as? [Any])?.isEmpty != true {
                 backend.prepare = { try await post($0, $1, phase: "before_split", hintTokens: $2) }
@@ -399,11 +417,13 @@ struct LLMBackend {
 
     /// The key stays with the server that saved it: the recorder never reads it, so
     /// no Keychain prompt, and the server runs the same chat call as the app does.
-    private static func recorderPost(_ choice: AIChoice, _ body: [String: String], _ prepareOnly: Bool) async throws -> LLMReply {
+    private static func recorderPost(_ choice: AIChoice, _ body: [String: String], _ prepareOnly: Bool,
+                                     checkRoute: () throws -> Void) async throws -> LLMReply {
         let url = try servedURL()
         guard let port = url.port, await LocalServer.health(port: port) != nil else {
             throw URLError(.cannotConnectToHost)
         }
+        try checkRoute()
         let json = try await ollamaPost(prepareOnly ? url.appendingPathComponent("prepare") : url,
                                         body, timeout: prepareOnly ? 5 : 1920, label: choice.provider)
         guard let text = json["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -412,7 +432,7 @@ struct LLMBackend {
         return LLMReply(text: text, model: json["model"] as? String ?? choice.model)
     }
 
-    private static func ollama(choice: AIChoice, url: URL) -> LLMBackend {
+    private static func ollama(choice: AIChoice, url: URL, checkRoute: @escaping () throws -> Void) -> LLMBackend {
         let showURL = url.deletingLastPathComponent().appendingPathComponent("show")
         let contextLength: @Sendable () async throws -> Int = {
             let show = try await ollamaPost(showURL, ["model": choice.model], timeout: 30)
@@ -424,6 +444,7 @@ struct LLMBackend {
         var backend = LLMBackend(name: "ollama", model: choice.model) { system, prompt in
             let body = try ollamaBody(
                 choice, prompt: "\(system)\n\n\(prompt)", contextLength: try await contextLength())
+            try checkRoute()
             let json = try await ollamaPost(url, body, timeout: 1800)
             guard var content = (json["message"] as? [String: Any])?["content"] as? String
             else { throw LLMError.malformedResponse("ollama") }
@@ -525,6 +546,7 @@ enum LLMBackendResolution {
 }
 
 enum LLMError: Error, CustomStringConvertible {
+    case choiceChanged
     case emptyResponse(String)
     case malformedResponse(String)
     case http(Int, String)
@@ -536,6 +558,7 @@ enum LLMError: Error, CustomStringConvertible {
 
     var description: String {
         switch self {
+        case .choiceChanged: return AIChoice.needsChoiceMessage
         case .tooLong(let backend, let model, let length):
             return "\(backend): the text is longer than \(model)'s context of \(length) tokens; choose a model with a longer context"
         case .unknownContext(let backend, let model):
@@ -572,6 +595,7 @@ enum LLMError: Error, CustomStringConvertible {
     /// counts as transient: it comes back.
     var isTransient: Bool {
         switch self {
+        case .choiceChanged: return true
         case .http(let code, _):
             return code == 409 || code == 429 || code >= 500
         case .exit(_, let output):

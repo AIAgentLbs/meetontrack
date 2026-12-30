@@ -686,6 +686,35 @@ struct AIChoiceTests {
         #expect(lines == 7000)
     }
 
+    @Test("Changing summary consent or destination stops the next part or merge")
+    func summaryRouteChanged() async throws {
+        let body = String(repeating: "me: speech\n", count: 6000)
+        for change in ["disabled", "local", "model", "url"] {
+            func settings(_ changed: Bool) -> [String: Any] {
+                let choice = ["provider": changed && change == "local" ? "ollama" : "custom",
+                              "model": changed && change == "model" ? "other" : "fixture", "effort": "", "speed": ""]
+                let url = changed && change == "url" ? "https://second.invalid" : "https://first.invalid"
+                return ["summary": ["enabled": !(changed && change == "disabled")], "glossary": [],
+                        "ai": ["choice": choice, "custom_base_url": url] as [String: Any]]
+            }
+            var sent = 0
+            let after = change == "local" ? 2 : 1
+            let backend = try ready(LLMBackend.resolve(
+                config: settings(false), tool: { _ in nil }, currentConfig: { settings(sent >= after) },
+                recorder: { _, _, _ in
+                    sent += 1
+                    return LLMReply(text: "notes", model: "fixture")
+                }))
+            do {
+                _ = try await Summarizer.produce(body: body, header: "", language: nil, backend: backend)
+                Issue.record("Expected the summary to be deferred")
+            } catch {
+                #expect(LLMError.isTransient(error))
+            }
+            #expect(sent == after)
+        }
+    }
+
     @Test("An API-key provider runs through the app's server, found by its port file")
     func apiKeyProviderIsServed() throws {
         let backend = try ready(LLMBackend.resolve(

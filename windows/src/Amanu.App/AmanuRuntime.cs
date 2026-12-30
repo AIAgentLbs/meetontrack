@@ -75,7 +75,9 @@ public sealed class AmanuRuntime : IAsyncDisposable
         httpClient.DefaultRequestHeaders.UserAgent.ParseAdd($"MeetOnTrack-Windows/{AppVersion}");
         secrets = new SecretStore();
         models = new ModelManager(dataDirectory, httpClient);
-        processing = new ProcessingCoordinator(() => Settings, () => !ConfigUnreadable, secrets, models, httpClient);
+        // A model dispatch cannot wait for the file watcher's debounced reload.
+        processing = new ProcessingCoordinator(() => Settings, () => !ConfigUnreadable, secrets, models, httpClient,
+            dispatchSettings: () => store.Load().Settings);
         liveTranscription = new LiveTranscriptionCoordinator(capture, models, () => Settings);
 
         coordinator.StateChanged += (_, state) =>

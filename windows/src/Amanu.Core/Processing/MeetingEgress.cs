@@ -26,13 +26,12 @@ public static class MeetingEgress
     public static void SetSummariesEnabled(AppSettings settings, bool enabled)
     {
         var summary = settings.Summary;
-        // Retire the installer’s disabled selector only when the user turns on a complete choice.
-        if (enabled && !summary.Enabled && summary.Backend == "none" && Effective(settings, enabling: true).Shared)
-            summary.Backend = new SummarySettings().Backend;
+        // Keep "none" until a choice exists. Removing it would enable the legacy auto chain.
+        summary.WindowsUseChoice = enabled && summary.Backend == "none";
         summary.Enabled = enabled;
     }
 
-    public static EgressRoute Effective(AppSettings settings, string? ollamaHost = null, bool enabling = false)
+    public static EgressRoute Effective(AppSettings settings, string? ollamaHost = null)
     {
         var summary = settings.Summary;
         var legacy = Legacy(summary);
@@ -48,7 +47,7 @@ public static class MeetingEgress
         var host = provider == "ollama" ? OllamaHost(ollamaHost ?? Environment.GetEnvironmentVariable("OLLAMA_HOST")) : null;
         if (!ai.TryGetProperty("windows_choice_confirmed", out var saved) || saved.ValueKind != JsonValueKind.True)
         {
-            if (legacy.Preference == "none" && !enabling) return legacy;
+            if (legacy.Preference == "none" && !summary.WindowsUseChoice) return legacy;
             if (legacy.Preference == "ollama" && (host is null || IsLocal(summary.OllamaBaseUrl) && !IsLocal(host)))
                 return legacy;
         }

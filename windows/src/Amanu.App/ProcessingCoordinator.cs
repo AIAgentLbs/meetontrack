@@ -61,7 +61,8 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
         SecretStore secrets,
         ModelManager models,
         HttpClient httpClient,
-        Func<string, AppSettings, ITranscriptionEngine>? localEngineFactory = null)
+        Func<string, AppSettings, ITranscriptionEngine>? localEngineFactory = null,
+        Func<AppSettings>? dispatchSettings = null)
     {
         this.settings = settings;
         this.configReadable = configReadable;
@@ -69,7 +70,7 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
         this.models = models;
         this.httpClient = httpClient;
         this.localEngineFactory = localEngineFactory;
-        languageModels = new LanguageModels(httpClient, secrets, settings);
+        languageModels = new LanguageModels(httpClient, secrets, dispatchSettings ?? settings);
     }
 
     public event EventHandler<ProcessingStatus>? StatusChanged;
@@ -635,7 +636,9 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
     private async Task<bool> SummarizeAsync(string directory, CancellationToken cancellationToken)
     {
         var current = settings();
-        if (MeetingEgress.Route(EgressPurpose.Summary, current) is null)
+        // A pending opt-in must defer like any missing model, never leave a permanent summary.off.
+        if (MeetingEgress.Route(EgressPurpose.Summary, current) is null &&
+            !(current.Summary.Enabled && current.Summary.WindowsUseChoice))
         {
             if (!Has(directory, "summary.md"))
                 await AtomicFiles.WriteTextAsync(Path.Combine(directory, "summary.off"), "disabled", cancellationToken).ConfigureAwait(false);
