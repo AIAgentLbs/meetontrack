@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -126,7 +127,9 @@ public sealed partial class SessionStore(string rootDirectory, int processId)
                 continue;
             }
 
-            if (marker is null || processIsAlive(marker.Pid))
+            if (marker is null || (processIsAlive(marker.Pid) &&
+                (marker.PidStarted is not double recorded || ProcessStarted(marker.Pid) is not double actual ||
+                 Math.Abs(actual - recorded) < 1)))
             {
                 continue;
             }
@@ -156,9 +159,23 @@ public sealed partial class SessionStore(string rootDirectory, int processId)
         return candidate;
     }
 
+    private static double? ProcessStarted(int pid)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            return (process.StartTime.ToUniversalTime() - DateTime.UnixEpoch).TotalSeconds;
+        }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return null;
+        }
+    }
+
     private object Marker(SessionHandle session) => new Dictionary<string, object?>
     {
         ["pid"] = processId,
+        ["pid_started"] = ProcessStarted(processId),
         ["started"] = session.StartedAt,
         ["title"] = session.Title,
         ["trigger"] = TriggerName(session.Trigger),
@@ -260,7 +277,8 @@ public sealed partial class SessionStore(string rootDirectory, int processId)
         string? Title,
         string Trigger,
         string? ProcessFamily,
-        TrackFiles Files);
+        TrackFiles Files,
+        double? PidStarted = null);
 
     private sealed record TrackFiles(string Mic, string System);
 }

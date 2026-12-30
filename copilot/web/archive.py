@@ -1389,10 +1389,12 @@ class MeetingArchive:
         if (not failure and meta.get("meeting_id") and snapshot.get("recording_dir")
                 and _empty_final(Path(snapshot["recording_dir"]), meta["meeting_id"])):
             return None
+        if (os.name == "nt" and snapshot.get("recording_dir")
+                and (Path(snapshot["recording_dir"]) / "transcribe.off").is_file()):
+            return None
         if waited < FINAL_WAIT_ATTENTION_SECONDS:
             return {"state": "waiting", "reason": "final_transcript"}
-        # The Windows recorder has no `process` command yet: nothing retries there.
-        if os.name != "nt" and not self._final_retries_spent(retries, datetime.now().astimezone()):
+        if not self._final_retries_spent(retries, datetime.now().astimezone()):
             return {"state": "retrying", "reason": "final_transcript"}
         deferred = meta.get("transcription_deferred")
         if isinstance(deferred, dict) and deferred.get("kind") == "needs_choice":
@@ -1426,11 +1428,11 @@ class MeetingArchive:
     def final_retries_due(self) -> list[tuple[str, Path]]:
         """(meeting id, recording folder) whose final transcript should be made again now.
 
-        The caller runs the recorder's `process --again` on the folder, the same
-        as the command line, and calls `note_final_retry` once it has started.
+        The caller requests a retry from the recorder and calls `note_final_retry`
+        once it has started.
         Never during a recording: the transcription would compete with it.
         """
-        if os.name == "nt" or self._capture_active():
+        if self._capture_active():
             return []
         now = datetime.now().astimezone()
         due = []
@@ -1697,6 +1699,8 @@ class MeetingArchive:
             canonical["remote_attendees"] = list(dict.fromkeys(
                 name for item in chain for name in item.get("remote_attendees") or []))
             canonical["capture_warnings"] = [w for item in chain for w in item.get("capture_warnings") or []]
+            canonical["capture_problems"] = list(dict.fromkeys(
+                code for item in chain for code in item.get("capture_problems") or [] if isinstance(code, str)))
             canonical["recording_dirs"] = [item.get("recording_dir") for item in chain]
         canonical["source_meeting_ids"] = [item["meeting_id"] for item in chain]
         # Read with the very text above: a final import racing this read cannot
@@ -2712,6 +2716,8 @@ class MeetingArchive:
             material["after"] = detail["after_edits"]
         if detail.get("remote_attendees"):  # the roster shows invitees (MEETONTRACK-197); absent keeps old signatures
             material["remote_attendees"] = detail["remote_attendees"]
+        if detail.get("capture_problems"):
+            material["capture_problems"] = detail["capture_problems"]
 
         return _digest(material)
 

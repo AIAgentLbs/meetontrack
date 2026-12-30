@@ -171,6 +171,29 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
         return namesPending || summaryPending || !ReadLedger(directory).HookRan;
     }
 
+    internal bool RetryFinal(string directory)
+    {
+        var current = settings();
+        if (!configReadable() || !current.Transcription.Enabled || !Path.IsPathFullyQualified(directory)) return false;
+        directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(current.RecordingsDirectory));
+        if (!string.Equals(Path.GetDirectoryName(directory), root, StringComparison.OrdinalIgnoreCase)
+            || Path.GetFileName(directory).StartsWith('.') || !Has(directory, "meta.json")
+            || File.GetAttributes(directory).HasFlag(FileAttributes.ReparsePoint)) return false;
+
+        lock (queueLock)
+        {
+            if (closed || preparing.Contains(directory) || queued.Contains(directory)
+                || Has(directory, ".recording.json") || Has(directory, "transcript.json") || Has(directory, "transcribe.off"))
+                return false;
+            // One more pass, preserving the attempt ledger, speech choice and hook state.
+            File.Delete(Path.Combine(directory, "transcribe.failed"));
+            queued.Add(directory);
+        }
+        Announce(directory);
+        return true;
+    }
+
     public void Enqueue(string sessionDirectory)
     {
         var directory = Path.GetFullPath(sessionDirectory).TrimEnd(Path.DirectorySeparatorChar);

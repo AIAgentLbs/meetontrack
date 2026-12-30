@@ -3843,9 +3843,16 @@ def delivery_loop() -> None:
                         # The exact folder meeting.json names, not a namesake in another root.
                         if folder.name in running or STT.session_dir(folder.name).resolve() != folder.resolve():
                             continue
-                        STT.retranscribe(folder.name)
+                        if STT.windows:
+                            # The running recorder owns the Windows queue (MEETONTRACK-190).
+                            run = subprocess.run([str(STT.binary), "record", "retry-final", str(folder)],
+                                                 capture_output=True, timeout=15)
+                            if run.returncode:
+                                continue
+                        else:
+                            STT.retranscribe(folder.name)
                         ARCHIVE.note_final_retry(meeting_id)  # Counted only once it really started.
-                    except ValueError as exc:
+                    except (ValueError, OSError, subprocess.SubprocessError) as exc:
                         print(f"final transcript retry for {folder.name} not started: {exc}", flush=True)
         except Exception as exc:
             print(f"meeting delivery retry failed: {exc}", flush=True)

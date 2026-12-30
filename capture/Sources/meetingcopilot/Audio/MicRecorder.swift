@@ -298,14 +298,6 @@ final class MicRecorder: @unchecked Sendable {
             throw error
         }
         isRecording = true
-        defer {
-            // A silent voice-processing route found while this (background)
-            // start was still running was held back; run it now, or the mic
-            // stays silent for the rest of the call.
-            if startGate.finishStart() {
-                DispatchQueue.main.async { [weak self] in self?.fallBackToRaw() }
-            }
-        }
         inputDevice = AudioDevices.name(of: boundDevice) ?? AudioDevices.defaultInputName()
         outputDevice = AudioDevices.defaultOutputName()
         initialVoiceProcessing = engine.inputNode.isVoiceProcessingEnabled
@@ -317,6 +309,8 @@ final class MicRecorder: @unchecked Sendable {
             captureChannels = Int(format.channelCount)
             captureSampleFormat = Self.name(of: format.commonFormat)
         }
+        // Finish on the start worker before main-thread observers can touch the engine.
+        startGate.finishStart(fallback: fallBackToRaw)
         // A call app (FaceTime, Zoom) grabbing the mic reconfigures the input
         // device and stops the engine mid-session; without this observer the
         // track just ends there (2026.07.28: 1.7s mic on a 19min call).
@@ -544,8 +538,8 @@ final class MicRecorder: @unchecked Sendable {
                 if self.livenessFrames >= checkFrames {
                     self.livenessSettled = true
                     if self.livenessPeak == 0 {
-                        DispatchQueue.main.async {
-                            if !self.startGate.deferFallback() { self.fallBackToRaw() }
+                        if !self.startGate.deferFallback() {
+                            DispatchQueue.main.async { self.fallBackToRaw() }
                         }
                         return
                     }
@@ -940,6 +934,7 @@ final class MicRecorder: @unchecked Sendable {
         engine.stop()
         engine.inputNode.removeTap(onBus: 0)
 
+        guard !state.withLock({ $0.sealed }) else { return }
         if attachedReusingFile {
             // Mid-session the "silent prefix" is a meeting. Keep the file and
             // the wall clock; give up only the cancellation.
@@ -977,7 +972,7 @@ final class MicRecorder: @unchecked Sendable {
 
 /// `start` runs off main while the voice tap can already ask main to fall
 /// back to raw capture. A fallback asked for during the start is held and
-/// handed back by `finishStart`, so it is neither lost nor run against a
+/// run by `finishStart`, so it is neither lost nor run against a
 /// half-built engine.
 final class MicStartGate: Sendable {
     private struct State { var starting = false; var pending = false }
@@ -995,12 +990,12 @@ final class MicStartGate: Sendable {
         }
     }
 
-    /// True once when a fallback was held during this start.
-    func finishStart() -> Bool {
-        state.withLock {
+    func finishStart(fallback: () -> Void) {
+        let pending = state.withLock {
             let pending = $0.starting && $0.pending
             $0 = State()
             return pending
         }
+        if pending { fallback() }
     }
 }

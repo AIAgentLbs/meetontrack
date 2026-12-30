@@ -318,6 +318,7 @@ actor TranscriptionCoordinator {
 
         if gaveUp {
             fields[SessionState.Key.transcriptionFailed] = "\(error)"
+            fields.updateValue(nil, forKey: SessionState.Key.transcriptionDeferred)
             SessionState.update(dir, with: fields)
             log(dir, permanent
                 ? "giving up: \(error) — retrying cannot change this"
@@ -408,11 +409,11 @@ actor TranscriptionCoordinator {
     private func runEngine(_ dir: URL, override: STTChoice?) async throws -> Bool {
         var meta = try SessionMeta.read(from: dir)
         let originals = meta.tracks.map { dir.appendingPathComponent($0.file) }
-        let (engine, choice) = try await preparedEngine(override: override)
-        // Before any audio goes to the engine: zeros are a capture failure.
+        // A silent capture cannot be fixed by choosing a speech model.
         if Self.capturedNothing(originals) {
             throw NoAudioCaptured()
         }
+        let (engine, choice) = try await preparedEngine(override: override)
 
         var audioDirectory = dir
         var cleaned: OfflineEchoAudio.Result?

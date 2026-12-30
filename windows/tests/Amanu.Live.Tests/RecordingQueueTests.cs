@@ -75,6 +75,32 @@ public sealed class RecordingQueueTests
     }
 
     [Fact]
+    public async Task Final_retry_queues_only_an_idle_finished_recording_without_a_transcript()
+    {
+        await using var fixture = await QueueFixture.CreateAsync();
+        var processor = fixture.Processor;
+        var failed = Path.Combine(fixture.First, "transcribe.failed");
+        await File.WriteAllTextAsync(failed, "Failed recording");
+        Assert.False(processor.RetryFinal(fixture.Second));
+        Assert.False(processor.RetryFinal(Path.GetDirectoryName(fixture.First)!));
+        foreach (var name in new[] { ".recording.json", "transcribe.off" })
+        {
+            var path = Path.Combine(fixture.First, name);
+            await File.WriteAllTextAsync(path, "{}");
+            Assert.False(processor.RetryFinal(fixture.First));
+            Assert.True(File.Exists(failed));
+            File.Delete(path);
+        }
+        processor.Start();
+        Assert.True(processor.RetryFinal(fixture.First));
+        await fixture.Engine.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(processor.RetryFinal(fixture.First));
+        Assert.False(File.Exists(failed));
+        Assert.Equal(2, ProcessingCoordinator.Ledger(fixture.First).TranscribeAttempts);
+        Assert.True(ProcessingCoordinator.Ledger(fixture.First).HookRan);
+    }
+
+    [Fact]
     public async Task A_completed_second_recording_can_be_retranscribed_while_the_first_is_active()
     {
         await using var fixture = await QueueFixture.CreateAsync();

@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Testing
 
@@ -8,13 +9,25 @@ import Testing
 /// raw capture; if that request lands before `start` finishes, it was dropped
 /// and the microphone stayed silent for the rest of the call.
 struct MicStartGateTests {
-    @Test("A fallback asked for while the start is running runs once the start finishes")
-    func fallbackDuringStartIsKept() {
+    @Test("A deferred fallback runs once on the background start thread before handoff")
+    @MainActor
+    func fallbackDuringStartIsKept() async {
         let gate = MicStartGate()
-        gate.beginStart()
-        #expect(gate.deferFallback(), "held while starting")
-        #expect(gate.finishStart(), "handed back to run")
-        #expect(!gate.finishStart(), "only once")
+        let ran = Counter()
+        let result = await RecordingSession.startMicrophone(
+            status: .authorized, requestAccess: { true }, timeout: 2,
+            start: {
+                gate.beginStart()
+                #expect(gate.deferFallback())
+                gate.finishStart {
+                    #expect(!Thread.isMainThread)
+                    ran.bump()
+                }
+                #expect(ran.count == 1)
+                gate.finishStart { ran.bump() }
+            }, late: { _ in })
+        #expect(result == .started)
+        #expect(ran.count == 1)
     }
 
     @Test("Outside a start the fallback runs at once, and a failed start forgets it")
@@ -26,7 +39,7 @@ struct MicStartGateTests {
         gate.abandonStart()
         #expect(!gate.deferFallback())
         gate.beginStart()
-        #expect(!gate.finishStart())
+        gate.finishStart { Issue.record("abandoned fallback ran") }
     }
 
     @Test("Racing a fallback against the end of a start never loses it")
@@ -36,7 +49,7 @@ struct MicStartGateTests {
             gate.beginStart()
             let ran = Counter()
             await withTaskGroup(of: Void.self) { group in
-                group.addTask { if gate.finishStart() { ran.bump() } }
+                group.addTask { gate.finishStart { ran.bump() } }
                 group.addTask { if !gate.deferFallback() { ran.bump() } }
             }
             #expect(ran.count == 1)

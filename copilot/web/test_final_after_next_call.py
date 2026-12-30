@@ -552,6 +552,37 @@ class FinalOnlyDeliveryTests(unittest.TestCase):
         self.assertEqual((wait["state"], wait["reason"]), ("missing", "final_transcript"))
         self.assertNotIn("minutes", wait, "elapsed minutes are never shown")
 
+    def test_windows_only_counts_a_retry_accepted_by_the_recorder(self):
+        import server
+        import stt
+
+        binary = self.root / "capture.exe"
+        with patch.object(stt, "WINDOWS", True):
+            service = stt.STTService(self.config / "config.json", binary, self.first.parent)
+        with patch("archive.os", wraps=archive.os) as platform, patch.object(server, "STT", service), \
+                patch.object(server, "ARCHIVE") as store, patch.object(server, "DELIVERY_WAKE"), \
+                patch.object(server.TRANSCRIPT, "stop") as stop, patch.object(server, "knowledge_roots"), \
+                patch.object(server.subprocess, "run") as run:
+            platform.name = "nt"
+            store.final_retries_due.side_effect = self.archive.final_retries_due
+            store.note_final_retry.side_effect = self.archive.note_final_retry
+            disabled = self.first / "transcribe.off"
+            disabled.touch()
+            self.assertEqual(self.archive.final_retries_due(), [])
+            disabled.unlink()
+            self.assertEqual(self.archive.final_retries_due(), [("FIRST-CALL", self.first)])
+            stop.is_set.side_effect = [False, True] * 3
+            run.return_value.returncode = 1
+            server.delivery_loop()
+            store.note_final_retry.assert_not_called()
+            run.return_value.returncode = 0
+            server.delivery_loop()
+            server.delivery_loop()  # Backoff after the acknowledged request.
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args.args[0], [str(binary), "record", "retry-final", str(self.first)])
+            store.note_final_retry.assert_called_once_with("FIRST-CALL")
+            self.assertEqual(service.jobs(), [])
+
     def test_a_transcript_not_yet_imported_is_never_made_again(self):
         """Review: `process --again` would clear a transcript the archive has not imported yet."""
         self.finalize()
@@ -607,6 +638,10 @@ class FinalOnlyDeliveryTests(unittest.TestCase):
     def test_a_merged_report_waits_for_the_final_transcript_of_every_chunk(self):
         early = self.start - timedelta(minutes=30)
         chunk = self.recording("2026.10.22-1530 Google Chrome Helper (Ap", early, self.start - timedelta(seconds=30))
+        for folder, problems in [(chunk, ["mic_not_recorded", "far_end_not_recorded"]),
+                                 (self.first, ["far_end_not_recorded"])]:
+            path = folder / "meta.json"
+            path.write_text(json.dumps({**json.loads(path.read_text()), "capture_problems": problems}))
         self.archive.sync_transcript({**self.live, "meeting": "Synthetic sync"})  # Same title: one call.
         self.archive.sync_transcript({**self.live, "meeting": "Synthetic sync", "meeting_id": "EARLY-CHUNK", "started_at": iso(early),
                                       "updated_at": iso(self.start - timedelta(seconds=30)), "capture_warnings": [],
@@ -619,7 +654,11 @@ class FinalOnlyDeliveryTests(unittest.TestCase):
             {"speaker": "them", "start_ms": 1000, "end_ms": 3000, "text": "Earlier chunk final"}]}))
         self.finalize()
         self.assertEqual(self.sent, ["FIRST-CALL"])
-        texts = [item["text"] for item in self.archive.report_detail("FIRST-CALL")["transcript"]]
+        detail = self.archive.report_detail("FIRST-CALL")
+        self.assertEqual(detail["capture_problems"], ["mic_not_recorded", "far_end_not_recorded"])
+        self.assertNotEqual(self.archive.source_signature(detail), self.archive.source_signature(
+            {**detail, "capture_problems": ["far_end_not_recorded"]}))
+        texts = [item["text"] for item in detail["transcript"]]
         self.assertIn("Earlier chunk final", texts)
         self.assertNotIn("Live chunk", texts)
 

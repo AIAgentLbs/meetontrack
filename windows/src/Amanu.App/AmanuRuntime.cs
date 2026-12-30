@@ -518,6 +518,8 @@ public sealed class AmanuRuntime : IAsyncDisposable
 
     public void FinishProcessing(string directory) => processing.Finish(directory);
 
+    internal bool RetryFinal(string directory) => !State.IsRecording && processing.RetryFinal(directory);
+
     public Task RetranscribeAsync(string directory, string? engine) => AdmitAsync(() => processing.RetranscribeAsync(directory, engine));
 
     public ProcessingStatus? ProcessingStatusFor(string directory) => processing.StatusFor(directory);

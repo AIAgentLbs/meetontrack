@@ -77,8 +77,14 @@ def locations() -> RecordingLocations:
 
 
 def auto_record(key: str, default: float) -> float:
-    value = read(CONFIG).get("auto_record", {}).get(key, default)
-    return float(value) if isinstance(value, (int, float)) else default
+    settings = read(CONFIG).get("auto_record")
+    if not isinstance(settings, dict):
+        return default
+    if key == "silence_stop_seconds" and key not in settings:
+        minutes = settings.get("silence_stop_minutes")
+        return minutes * 60 if type(minutes) in (int, float) else default
+    value = settings.get(key)
+    return float(value) if type(value) in (int, float) else default
 
 
 def start_delay() -> float:
@@ -159,6 +165,9 @@ def step2() -> None:
 
 
 def step3() -> None:
+    if auto_record("silence_stop_seconds", 300) != 60:
+        result(False, "3 no-call-audio veto", "silence_stop_seconds: 60")
+        sys.exit(1)
     session = Path(state().get("recording", ""))
     speaker = say_for(180)
     try:
