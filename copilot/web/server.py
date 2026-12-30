@@ -1537,6 +1537,11 @@ def image_libraries_problem() -> str:
     return ""
 
 
+def meet_window(window: dict, observations: list[dict]) -> bool:
+    return window_key(window)[2].casefold().startswith("meet -") or any(
+        float(row.get("y", 0)) >= .85 and "meet.google.com" in row["text"].casefold() for row in observations)
+
+
 class MeetingFrames:
     """Private Zoom-window frames plus conservative visual speaker attribution."""
 
@@ -1799,8 +1804,7 @@ class MeetingFrames:
     def _people_from_frame(self, path: Path, window: dict, observations: list[dict], transcript=None):
         left, _, _ = _zoom_chat_panel(observations)
         observations = [row for row in observations if float(row.get("x", 0)) < left]
-        is_meet = window_key(window)[2].casefold().startswith("meet -") or any(
-            float(row.get("y", 0)) >= .85 and "meet.google.com" in row["text"].casefold() for row in observations)
+        is_meet = meet_window(window, observations)
         known = lambda name: shared_screen_speaker(name, transcript,
                                                    self._poll_frames(transcript.get("meeting_id", "")), observations) if transcript else ""
         if any(SHARING.search(row["text"]) for row in observations):
@@ -2031,7 +2035,7 @@ class MeetingFrames:
                                        if confidence in {"visual-active-speaker", "meet-active-tile"} else "")
                     if not item["speaker"]:
                         item["speaker_confidence"] = ""
-                if not item["speaker"]:
+                if not item["speaker"] and not meet_window(window, observations):
                     name, how = self._speaker_from_frame(path, observations)
                     if how == "visual-active-speaker":
                         item["speaker_candidate"] = name  # Trusted once it recurs (MEETONTRACK-320).

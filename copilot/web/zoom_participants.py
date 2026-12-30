@@ -96,14 +96,17 @@ def recurring_tiles(frames):
     """
     everywhere, shared = Counter(), Counter()
     for frame in frames:
+        if not frame.get("speaker_candidate") and frame.get("speaker_confidence") not in ZOOM_OCR_SPEAKERS:
+            continue
         name = zoom_name(frame.get("speaker") or frame.get("speaker_candidate") or "")
         everywhere[name] += 1
-        if (frame.get("speaker_candidate") or frame.get("speaker_confidence") == "visual-active-speaker") and shared_frame(frame):
+        if (frame.get("speaker_candidate") or frame["speaker_confidence"] == "visual-active-speaker") and shared_frame(frame):
             shared[name] += 1
+    frequent = [name for name, count in everywhere.items() if count >= 3]
     people = {}
     for name, count in shared.items():
         word = re.match(r"[^\W\d_]{3,}", name)
-        full = [n for n in everywhere if everywhere[n] >= max(3, 5 * everywhere[name]) and _end_variant(name, n)]
+        full = [n for n in frequent if everywhere[n] >= 5 * everywhere[name] and _end_variant(name, n)]
         if word and word[0].istitle() and (full or count >= 3):
             people[name] = max(full, key=everywhere.get, default=name)
     return people
@@ -207,7 +210,8 @@ def legacy_zoom_names(frames):
             row.add(frame["speaker"])
         rows.append(frozenset(row))
     seen = set().union(*rows)
-    return {n: zoom_name(snap_zoom_label(n, rows) or n) if n in seen else "" for n in speakers}
+    recurring = recurring_tiles(frames)
+    return {n: zoom_name(snap_zoom_label(n, rows) or n) if n in seen else recurring.get(zoom_name(n), "") for n in speakers}
 
 
 def tile_names(frames, trusted=(), segments=()):
@@ -225,6 +229,9 @@ def tile_names(frames, trusted=(), segments=()):
         if frame.get("participant_platform") == "zoom" or frame.get("speaker_confidence") in ZOOM_OCR_SPEAKERS:
             zoom.update(names)
         if shared_frame(frame):
+            if not speaker and (speaker := frame.get("speaker_candidate")):
+                names.add(speaker)
+                raw.add(speaker)
             blocked.update(names)
             if spoken and "participant_labels" not in frame:
                 blocked.update(str(frame.get("visual_text") or "").splitlines())
@@ -257,7 +264,11 @@ def tile_names(frames, trusted=(), segments=()):
     aliases = dict(snapped_labels(frozenset(cleaned[n] for n in raw - legacy.keys()) - blocked - {""}, tuple(rows), known,
                                   frozenset((cleaned[n], voice) for n, voice in voices if n)))
     aliases.update({cleaned[n]: cleaned[n] if multiple else name for n, name in legacy.items() if cleaned[n] not in blocked})
-    aliases.update({n: aliases.get(person, person) for n, person in recurring.items() if n not in aliases})
+    for n, person in recurring.items():
+        mine, theirs = ({voice for name, voice in voices if name == who} for who in (n, person))
+        if n != person and mine and theirs and mine != theirs:
+            person = n  # Two voices are two people, however close the names.
+        aliases[n] = aliases.get(n) or aliases.get(person, person)
     for n in unmapped:
         if cleaned[n] in aliases:
             aliases[cleaned[n]] = cleaned[n]
@@ -269,6 +280,8 @@ def label_frames(frames, aliases):
     for frame in frames:
         if frame.get("speaker"):
             frame["speaker"] = aliases.get(frame["speaker"], "")
+        elif name := aliases.get(frame.get("speaker_candidate")):
+            frame.update(speaker=name, speaker_confidence="visual-active-speaker")
         if frame.get("participant_labels"):
             frame["participant_labels"] = [] if shared_frame(frame) else list(dict.fromkeys(
                 aliases[name] for name in frame["participant_labels"] if isinstance(name, str) and aliases.get(name)))

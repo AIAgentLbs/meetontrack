@@ -59,10 +59,22 @@ class ZoomParticipantTests(unittest.TestCase):
                  {"source": "system", "speaker": "Vera Orlova", "speaker_confidence": "spoken-nearest-voice"}]
         self.assertEqual({s["speaker"] for s in zoom_participants.zoom_segments(lines, frames)}, {"Vera Orlova"})
 
+        near = [shared("Alex Brown")] * 15 + [shared("Alex Browne")] * 3
+        heard = [{"source": "system", "speaker": n, "voice_id": v, "speaker_confidence": "visual-voice-map"}
+                 for n, v in (("Alex Brown", "remote-1"), ("Alex Browne", "remote-2"))]
+        self.assertEqual(set(zoom_participants.tile_names(near, segments=heard).values()), {"Alex Brown", "Alex Browne"})
+        slide = [shared("Project Plan", "meet-active-tile")] * 5 + [shared("Project Plana")]
+        self.assertEqual(set(zoom_participants.tile_names(slide).values()), {""})
+        old = [{k: v for k, v in shared("Vera Orlova").items() if k != "participant_labels"} for _ in range(3)]
+        self.assertEqual(zoom_participants.tile_names(old), {"Vera Orlova": "Vera Orlova"})
+
     def test_a_new_recording_learns_a_name_from_its_recurring_tile(self):
         candidate = {"shared_screen": True, "speaker": "", "speaker_confidence": "", "speaker_candidate": "Vera Orlova"}
         learn = lambda n: zoom_participants.shared_screen_speaker("Vera Orlova", {}, [candidate] * n)
         self.assertEqual((learn(2), learn(3)), ("", "Vera Orlova"))
+        frames = [dict(candidate) for _ in range(3)] + [dict(candidate, speaker_candidate="Quarterly Plan")]
+        zoom_participants.label_frames(frames, zoom_participants.tile_names(frames))
+        self.assertEqual([f["speaker"] for f in frames], ["Vera Orlova"] * 3 + [""])
 
     def test_desktop_gallery(self):
         observations = TOOLBAR + [chip(OWNER, .04, .51), chip("🔇 " + GUEST, .52, .514),

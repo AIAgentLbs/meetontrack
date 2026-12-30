@@ -292,7 +292,10 @@ class FrameRelevanceTests(unittest.TestCase):
         self.ai.run.return_value.text = '{"kind":"shared","shared_screen":true,"reason":"diagram"}'
         with patch.object(self.frames, "_speaker_from_frame", return_value=("Vera Orlova", "visual-active-speaker")):
             item = self.capture()
-        self.assertEqual((item["speaker"], item["speaker_candidate"]), ("", "Vera Orlova"))
+            self.assertEqual((item["speaker"], item["speaker_candidate"]), ("", "Vera Orlova"))
+            self.window = CHROME
+            self.observations.append({"text": "meet.google.com/abc", "y": .92})
+            self.assertNotIn("speaker_candidate", self.capture())
 
     def test_shared_meet_outline_is_not_evidence_of_a_person(self):
         from PIL import Image, ImageDraw
