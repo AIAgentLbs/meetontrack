@@ -192,7 +192,8 @@ setInterval(() => document.body.dataset.view === "after" && void afterFetch(), A
 
 // The server's codes are not for people: busy and a Hold that came too late have their own lines, any other refusal
 // is the generic one.
-const afterFailed = error => (error.message === "busy" ? t("after.busy") : error.message === "sending" ? t("after.sending")
+const afterFailed = error => (error.message === "meeting_changed" ? t("status.error.meeting_changed")
+  : error.message === "busy" ? t("after.busy") : error.message === "sending" ? t("after.sending")
   : error.status ? t("error.generic") : plainError(error));
 
 // Send again and Retry run as one delivery job: wait for it, as the archive's resend does, and say why it did not go.
@@ -205,6 +206,7 @@ async function afterJob(job) {
   if (job?.request_id !== id) return "";
   if (job.report?.twenty_status === "failed") return t("after.ch.failed_plain", { channel: t("after.channel.twenty") });
   if (!job.error) return "";
+  if (job.error === "meeting_changed") return t("status.error.meeting_changed");
   return t(job.error === "report_not_ready" ? "after.not_ready" : "error.generic");
 }
 
@@ -393,8 +395,14 @@ function afterSendBlock(after, send) {
     }
     if (action === "retry") {
       // Retry resends only what failed (ruling C9).
-      const channels = after.send.channels.filter(item => AFTER_RETRY.has(item.status) && afterCanResend(item)).map(item => item.channel);
-      row.append(afterButton(t("after.retry"), "", "retry", () => void afterPost("retry", "/api/after/send-again", { channels }, true)),
+      const retry = channels.filter(item => AFTER_RETRY.has(item.status) && afterCanResend(item));
+      const destinations = after.send.destinations;
+      const targets = retry.filter(item => destinations?.[item.channel]).map(item => item.channel === "telegram" && !item.to
+        ? t("after.to.telegram_me") : t(`after.to.${item.channel}`, { to: item.to }));
+      // The recipients line above names them already until something went.
+      if (targets.length && afterWent(after)) nodes.push(textNode("p", "to", t("after.to", { list: targets.join(", ") })));
+      const body = { channels: retry.map(item => item.channel), destinations };
+      row.append(afterButton(t("after.retry"), "", "retry", () => void afterPost("retry", "/api/after/send-again", body, true)),
         afterButton(t("after.channel_settings"), "ql", "settings", openDeliverySettings));
     }
   }

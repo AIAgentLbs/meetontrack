@@ -38,7 +38,7 @@ from canonical_transcript import canonical_segments, guard_lost_audio, recorder_
 from meeting_boundaries import interval_contains
 from meeting_titles import default_app
 from live_translation import echoes
-from after_state import AfterState, UPDATE_STATUS
+from after_state import AfterState, UPDATE_STATUS, retry_destination
 from calendar_meetings import CalendarUnavailable, _guests
 from interface_preferences import interface_preferences
 from respell import original_segments, respell_segments
@@ -2255,14 +2255,14 @@ class MeetingArchive:
             "raw_signature": detail.get("raw_signature"),
             "generated_while_recording": not self._ready_for_delivery(detail),
         }
-        # A new edit goes to every original recipient. An uncertain email still needs explicit Retry.
+        # A new edit goes to every original recipient. An uncertain message still needs explicit Retry.
         if previous_report.get("source_signature") != source_signature and any(k in meta for k in UPDATE_STATUS.values()):
             after = self.after.read(detail["meeting_id"])
             attempted = meta.get("update_attempted_at") or after["resent_at"]
-            if attempted and after["changed_at"] and after["changed_at"] > attempted:
-                meta.pop("twenty_update_status", None)
-                if meta.get("mail_update_status") != "unknown":
-                    meta.pop("mail_update_status", None)
+            if (attempted and after["changed_at"] and after["changed_at"] > attempted
+                    and "unknown" not in (meta.get("mail_update_status"), meta.get("telegram_update_status"))):
+                for key in UPDATE_STATUS.values():
+                    meta.pop(key, None)
         # Past the delivery window nothing is sent on its own, also after a
         # later refresh that sends nothing; the person's button sends it.
         if on_request or (not deliver and previous_report.get("delivery_on_request")):
@@ -3045,8 +3045,10 @@ class MeetingArchive:
         # Unreadable receipts may hide a send, including a background CRM match.
         return {"mail_status": "unknown", "telegram_status": "unknown", "twenty_status": "unknown"} if path.exists() else {}
 
-    def deliver(self, detail: dict, report: dict, *, previous: dict | None = None, channels: set[str] | None = None, manual: bool = False) -> dict:
-        settings = _json(self.config_root / "delivery.json", {})
+    def deliver(self, detail: dict, report: dict, *, previous: dict | None = None, channels: set[str] | None = None,
+                manual: bool = False, settings: dict | None = None) -> dict:
+        if settings is None:
+            settings = _json(self.config_root / "delivery.json", {})
         previous = previous or {}
         def allowed(channel):
             if channels is not None and channel not in channels:
@@ -3081,13 +3083,19 @@ class MeetingArchive:
             if not source.is_dir():
                 return
             field = next(iter(values))
-            if manual and field == "mail_status" and report.get(field) == "sent" and values[field] != "sent":
+            if manual and field in UPDATE_STATUS and report.get(field) == "sent" and values[field] != "sent":
                 return  # The job records the resend attempt separately from the original acknowledgement.
             if before:
                 held[field] = {key: receipts.get(key) for key in values}
                 receipts[field] = "unknown"
             elif values[field] in {"sent", "unknown", "uploaded"} or values.get("drive_error"):
                 receipts.update({key: value for key, value in values.items() if value is not None})
+                if manual and values[field] == "sent" and report.get("last_delivery_request"):
+                    receipts[field + "_request"] = report["last_delivery_request"]
+                    if field == "mail_status":
+                        receipts["mail_to"] = recipient
+                    elif field == "telegram_status":
+                        receipts["telegram_to"] = retry_destination(settings, "telegram")[0]
             elif (held.get(field) or {}).get(field) == "sent":
                 # A confirmed resend failed: the earlier delivery still stands.
                 receipts.update({key: value for key, value in held[field].items() if value is not None})
@@ -3368,7 +3376,7 @@ class MeetingArchive:
             receipt({"telegram_status": telegram_status,
                      "telegram_message_id": telegram_message_id if telegram_status == "sent" else None})
             if telegram_status == "sent":
-                telegram_to = "@" + str(settings["telegram_bot"])
+                telegram_to = receipts.get("telegram_to") if manual else "@" + str(settings["telegram_bot"])
         elif (allowed("telegram") and telegram_status not in {"sent", "unknown"} and telegram_account
                 and telegram_config.is_file()):
             command = [

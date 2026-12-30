@@ -34,7 +34,7 @@ from urllib.parse import urldefrag, urlparse, urlsplit, urlunsplit, parse_qs
 
 import hidden_consoles
 hidden_consoles.install()  # before any helper starts: no console windows on Windows
-from after_state import after_payload
+from after_state import after_payload, check_retry_destinations
 from archive import MeetingArchive, _atomic_json, _json as archive_json, _safe as archive_safe
 from permissions import RecorderProbe, open_settings
 from skip_recording import SkipRecording
@@ -3770,10 +3770,9 @@ def after_post(path: str, payload: dict) -> tuple[dict, int]:
         finally:
             ARCHIVE.lock.release()
     except ValueError as error:
-        if str(error) != "sending":
+        if str(error) not in {"sending", "meeting_changed"}:
             raise
-        # The report is going out right now: a Hold can no longer stop it, and says so.
-        return {"ok": False, "error": "sending"}, HTTPStatus.CONFLICT
+        return {"ok": False, "error": str(error)}, HTTPStatus.CONFLICT
 
 
 def after_action(path: str, identity: str, payload: dict, ticket: int | None = None) -> dict:
@@ -3808,11 +3807,13 @@ def after_action(path: str, identity: str, payload: dict, ticket: int | None = N
             if not isinstance(asked, list) or any(name not in channels for name in asked):
                 raise ValueError("invalid_retry_channels")
             channels = [name for name in channels if name in asked]
+            if "destinations" in payload:
+                check_retry_destinations(settings, channels, payload["destinations"])
         # The job records resent_at itself, only once the report went out. Retry rechecks the
         # channels under the delivery lock: one sent since the page showed it is not sent again.
         return {"job": DELIVERY_RETRY.submit({"meeting_id": identity, "request_id": uuid.uuid4().hex,
                                               "channels": channels, "confirm": True, "after": True,
-                                              "retry": retry})}
+                                              "retry": retry, "destinations": payload.get("destinations")})}
     return {}
 
 

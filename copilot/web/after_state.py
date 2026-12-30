@@ -198,11 +198,32 @@ class AfterState:
 # report.json status field of each channel, in the order the screen lists them.
 CHANNELS = (("email", "mail_status"), ("telegram", "telegram_status"),
             ("twenty", "twenty_status"), ("drive", "drive_status"))
-UPDATE_STATUS = {"mail_status": "mail_update_status", "twenty_status": "twenty_update_status"}
+UPDATE_STATUS = {"mail_status": "mail_update_status", "telegram_status": "telegram_update_status",
+                 "twenty_status": "twenty_update_status"}
 
 
 def channel_status(report, field):
     return report.get(UPDATE_STATUS.get(field)) or report.get(field)
+
+
+def retry_destination(settings, channel):
+    """The address to show and the identity to recheck, even for two chats with the same name."""
+    from archive import _digest
+    if channel == "email":
+        address = str(settings.get("email_to") or "").strip()
+        return address, address
+    bot, chat = settings.get("telegram_bot"), settings.get("telegram_chat_id")
+    if bot and isinstance(chat, int):
+        label = settings.get("telegram_chat_name") or str(chat)
+        return f"@{bot} → {label}", _digest([bot, chat, label])
+    target = str(settings.get("telegram_target") or "me").strip()
+    return target, _digest([settings.get("telegram_account"), settings.get("telegram_config"), target])
+
+
+def check_retry_destinations(settings, channels, shown):
+    for channel in {"email", "telegram"}.intersection(channels):
+        if not isinstance(shown, dict) or shown.get(channel) != retry_destination(settings, channel)[1]:
+            raise ValueError("meeting_changed")
 
 
 def _iso(epoch: float | None) -> str | None:
@@ -234,6 +255,7 @@ def after_payload(archive, meeting_id: str, settings: dict, now: float) -> dict 
     retrying = bool(window) and (datetime.now().astimezone() - window).total_seconds() \
         <= archive.delivery_retry_days * 86400
     channels = []
+    destinations = {}
     failed_update = False
     for name, field in CHANNELS:
         status = channel_status(report, field)
@@ -257,11 +279,15 @@ def after_payload(archive, meeting_id: str, settings: dict, now: float) -> dict 
         elif status != "auth_required" and retrying and not saved_note and not went:
             row["retry_at"] = report.get("delivery_retry_at") or None
         # A delivered row names where it went (recorded then); older deliveries recorded none.
-        if name == "email":
-            row["to"] = str((report.get("mail_to") if went else settings.get("email_to")) or "")
-        elif name == "telegram":
-            target = str((report.get("telegram_to") if went else settings.get("telegram_target")) or "")
-            row["to"] = "" if target == "me" else target
+        if name in {"email", "telegram"}:
+            if status == "sent":
+                row["to"] = str(report.get("mail_to" if name == "email" else "telegram_to") or "")
+            else:
+                row["to"], destination = retry_destination(settings, name)
+                if row["status"] in {"failed", "unknown"}:
+                    destinations[name] = destination
+            if name == "telegram" and row["to"] == "me":
+                row["to"] = ""
         elif name == "twenty":
             # Notes from before MEETONTRACK-180 do not say which workspace they are in: never written again.
             row["can_update"] = saved_note and bool(report.get("twenty_note_workspace"))
@@ -313,7 +339,7 @@ def after_payload(archive, meeting_id: str, settings: dict, now: float) -> dict 
         # Codes the page words itself (MEETONTRACK-189 P1-10): "far_end_not_recorded".
         "capture_problems": list(detail.get("capture_problems") or []),
         "send": {"state": state, "send_at": _iso(gate["send_at"]), "send_now": after["send_now_at"] is not None,
-                 "channels": channels},
+                 "channels": channels, "destinations": destinations},
         "summary": {"lines": archive.report_summary(detail), "edited": after["summary"] is not None, "final": ready},
         "next_steps": {"lines": archive.report_next_steps(detail), "edited": after["next_steps"] is not None,
                        "final": ready},
