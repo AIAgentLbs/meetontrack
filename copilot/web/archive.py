@@ -2509,6 +2509,8 @@ class MeetingArchive:
             snapshot.update(capture, meeting_id=identity, report=report)
             wait = self._final_wait(snapshot, capture["ended_at"], report, (recording or {}).get("meta"),
                                     _json(path.parent / FINAL_RETRIES, {}))
+            if snapshot["recording_discarded"] and not snapshot["recording_trigger"]:
+                snapshot["recording_trigger"] = "mic-activity"  # Only automatic recordings are thrown away as too short.
             if not wait or wait["state"] != "missing" or self._short_automatic(snapshot):
                 continue
             health["undelivered"].append({"meeting_id": path.parent.name, "channels": [], "uncertain": False,
