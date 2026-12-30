@@ -1,6 +1,7 @@
 @preconcurrency import AVFoundation
 import Darwin
 import Foundation
+import os.lock
 
 /// A session that is being recorded, as far as the filesystem can tell: the
 /// folder, the process that claimed it, and when it started. `ownerIsAlive`
@@ -313,19 +314,23 @@ final class RecordingSession {
         start: @escaping @Sendable () throws -> Void,
         late: @escaping @Sendable (Error?) -> Void
     ) async -> MicStart {
-        await CaptureStart.bounded(timeout: timeout, late: { (result: MicStart) in
+        let prompting = OSAllocatedUnfairLock(initialState: false)
+        return await CaptureStart.bounded(timeout: timeout, late: { (result: MicStart) in
             if result == .started { late(nil) }
         }) {
             switch await CaptureStart.blocking(status) {
             case .authorized: break
-            case .notDetermined: guard await requestAccess() else { return .denied }
+            case .notDetermined:
+                prompting.withLock { $0 = true }
+                guard await requestAccess() else { return .denied }
+                prompting.withLock { $0 = false }
             default: return .denied
             }
             return await CaptureStart.blocking {
                 do { try start(); return .started }
                 catch { return .failed(String(describing: error)) }
             }
-        } ?? .timedOut
+        } ?? (prompting.withLock { $0 } ? .denied : .timedOut)
     }
 
     /// Delete a session folder whose tracks hold nothing beyond their headers
@@ -808,7 +813,6 @@ final class RecordingSession {
         // hour is not.
         if case .running = micState {
             mic.follow(callApps: tapFamilies)
-            mic.checkRoute()
         }
 
         // Refresh the manifest once both first buffers have landed, so a crash

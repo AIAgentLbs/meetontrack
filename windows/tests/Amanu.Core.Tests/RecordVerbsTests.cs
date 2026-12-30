@@ -27,6 +27,7 @@ public sealed class RecordVerbsTests
     [Theory]
     [InlineData(new[] { "stop" }, "stop")]
     [InlineData(new[] { "stop", "--session", "A1" }, "stop A1")]
+    [InlineData(new[] { "retry-final", @"C:\Meetings\Sample call" }, @"retry-final C:\Meetings\Sample call")]
     public void Command_line_carries_the_session(string[] arguments, string line)
     {
         Assert.Equal(line, RecordVerbs.PipeLine(arguments));
@@ -37,11 +38,13 @@ public sealed class RecordVerbsTests
     {
         Assert.Null(RecordVerbs.PipeLine(new[] { "stop", "--session" }));
         Assert.Null(RecordVerbs.PipeLine(new[] { "stop", "--other", "A1" }));
+        Assert.Null(RecordVerbs.PipeLine(new[] { "retry-final", "folder\nstop" }));
     }
 
     [Theory]
     [InlineData("stop", "stop", null)]
     [InlineData("stop A1", "stop", "A1")]
+    [InlineData(@"retry-final C:\Meetings\Sample call", "retry-final", @"C:\Meetings\Sample call")]
     public void Pipe_line_is_read_back(string line, string verb, string? session)
     {
         Assert.Equal((verb, session), RecordVerbs.Parse(line));

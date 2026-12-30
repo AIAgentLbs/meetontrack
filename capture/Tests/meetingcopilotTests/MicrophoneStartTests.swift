@@ -125,14 +125,15 @@ struct MicrophoneStartTests {
             expectsFarEnd: true, micHeard: false, farEnd: nil, systemFailed: true) == ["far_end_not_recorded"])
     }
 
-    @Test("An unanswered microphone prompt is inside the deadline")
+    @Test("An unanswered microphone prompt raises the missing-permission warning")
     func unansweredPrompt() async {
         let calls = Counter()
         let result = await RecordingSession.startMicrophone(
             status: .notDetermined,
             requestAccess: { try? await Task.sleep(for: .seconds(2)); return false },
             timeout: 0.1, start: { calls.bump() }, late: { _ in })
-        #expect(result == .timedOut)
+        #expect(result == .denied)
+        #expect(RecordingSession.describe(result) == "denied")
         #expect(calls.count == 0)
     }
 

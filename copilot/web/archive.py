@@ -122,8 +122,8 @@ CAPTURE_PROBLEM_TEXT = {
 
 
 def capture_problem_lines(detail: dict) -> list[str]:
-    return [CAPTURE_PROBLEM_TEXT[code] for code in detail.get("capture_problems") or []
-            if code in CAPTURE_PROBLEM_TEXT]
+    codes = detail.get("whole_call_capture_problems", detail.get("capture_problems"))
+    return [CAPTURE_PROBLEM_TEXT[code] for code in codes or [] if code in CAPTURE_PROBLEM_TEXT]
 
 
 def _went(report: dict) -> bool:
@@ -376,6 +376,8 @@ class MeetingArchive:
         self.memo_checker: Callable[[dict], dict | None] | None = None
         # meeting_id -> (meeting.json, report.json) versions already found up to date.
         self._history_checked: dict[str, tuple] = {}
+        self._final_retry_settings = None
+        self._final_refused_until: dict[str, float] = {}
         # Recorded at start, before any meeting is checked (MEETONTRACK-118): a lazy first use could
         # come after a meeting already waited past the window and misread it as history.
         self._final_wait_since = self.delivery_monitor.first_seen("final_wait_since")
@@ -863,6 +865,20 @@ class MeetingArchive:
         failed = _date(str(failure.get("failed_at") or "")) if isinstance(failure, dict) else None
         return bool(failed and (datetime.now().astimezone() - failed).total_seconds() < 1800)
 
+    def _final_header(self, path: Path) -> dict:
+        header = self._meeting_header(path)
+        # Older Windows exports lost the default recording folder during archive sync.
+        if (os.name == "nt" and header and not header["recording_dir"] and not header["final_transcript"]
+                and (recording := self._meeting_recording(header, path.parent.name))
+                and (header["status"] == "finished" or _date(recording["ended_at"]))):
+            with self.speaker_edits.lock:
+                saved = _json(path, {})
+                if saved and self._meeting_header(path) == header:
+                    saved["recording_dir"] = recording["dir"]
+                    _atomic_json(path, saved)
+            return self._meeting_header(path)
+        return header
+
     @_shared_indexes
     def finalize_history(self) -> None:
         """Bring finished meetings up to date after they stopped being the current call."""
@@ -871,7 +887,7 @@ class MeetingArchive:
         # while a later chunk of the same call still holds live text.
         for path in sorted(self._meeting_paths()):
             try:
-                header = self._meeting_header(path)
+                header = self._final_header(path)
                 if header.get("status") == "finished":
                     directory = header["recording_dir"]
                     if (header.get("trash_state") == "moving" and directory and Path(directory).parent.is_dir()
@@ -1183,7 +1199,7 @@ class MeetingArchive:
             if not isinstance(snapshot, dict):
                 return {}
             header = {key: str(snapshot.get(key) or "") for key in
-                      ("started_at", "ended_at", "latest_at", "updated_at", "status", "recording_dir",
+                      ("started_at", "physical_started_at", "ended_at", "latest_at", "updated_at", "status", "recording_dir",
                        "recording_trigger", "stop_reason", "meeting")}
             if self._is_generic_title(header["meeting"]) and not default_app(header["meeting"]):
                 header["speaker_title"] = self._speaker_title(snapshot)
@@ -1219,6 +1235,20 @@ class MeetingArchive:
             if folder not in values:
                 values[folder] = self._recording(folder / "meta.json")
             return values[folder]
+        if os.name == "nt" and snapshot:
+            # Never import or retry a neighbouring recording based on the display heuristic.
+            def exact_start(value):
+                # datetime truncates the seventh fractional digit written by DateTimeOffset.
+                if moment := _date(value):
+                    tick = re.search(r"\.\d{6}(\d)", str(value))
+                    return moment, tick[1] if tick else "0"
+
+            started = exact_start(snapshot.get("physical_started_at") or snapshot.get("started_at"))
+            if not started:
+                return None
+            matches = [item for item in self._recordings() if exact_start(item["started_at"]) == started
+                       and Path(item["dir"]).resolve() == Path(item["dir"])]
+            return matches[0] if len(matches) == 1 else None
         if not self._recordings():
             return None
         times = [stamp for field in ("journal", "frames", "meeting_chat")
@@ -1250,6 +1280,7 @@ class MeetingArchive:
             "recording_trigger": (recording or {}).get("meta", {}).get("trigger") or snapshot.get("recording_trigger", ""),
             "stop_reason": (recording or {}).get("meta", {}).get("stop_reason", ""),
             "capture_problems": list((recording or {}).get("meta", {}).get("capture_problems") or []),
+            "recording_dir": (recording or {}).get("dir") or str(snapshot.get("recording_dir") or ""),
             "recording_discarded": bool(snapshot.get("recording_dir") and not Path(snapshot["recording_dir"]).exists()),
         }
 
@@ -1298,7 +1329,6 @@ class MeetingArchive:
                 })
             return None
         recording = self._meeting_recording(snapshot, meeting_id)
-        capture_directory = str(snapshot.get("recording_dir") or "")
         title = self._best_title(snapshot, frames, recording)
         # A stored "translation" repeating its own source is dropped on read (MEETONTRACK-64).
         segments = [{key: value for key, value in segment.items() if key != "translation_en"}
@@ -1313,7 +1343,6 @@ class MeetingArchive:
             "title": title,
             "status": str(snapshot.get("status") or "finished"),
             **self._capture_fields(snapshot, recording),
-            "recording_dir": (recording or {}).get("dir") or capture_directory,
             "audio_file": self._audio_file(recording),
             "transcript": segments,
             "speaker_names": snapshot.get("speaker_names", {}),
@@ -1389,14 +1418,23 @@ class MeetingArchive:
         if (not failure and meta.get("meeting_id") and snapshot.get("recording_dir")
                 and _empty_final(Path(snapshot["recording_dir"]), meta["meeting_id"])):
             return None
+        if (os.name == "nt" and snapshot.get("recording_dir")
+                and (Path(snapshot["recording_dir"]) / "transcribe.off").is_file()):
+            return None
         if waited < FINAL_WAIT_ATTENTION_SECONDS:
             return {"state": "waiting", "reason": "final_transcript"}
-        # The Windows recorder has no `process` command yet: nothing retries there.
-        if os.name != "nt" and not self._final_retries_spent(retries, datetime.now().astimezone()):
-            return {"state": "retrying", "reason": "final_transcript"}
+        if os.name == "nt":
+            folder = Path(snapshot.get("recording_dir") or "")
+            root = self.recording_locations.roots()[0] if self.recording_locations else self.recordings_root
+            if (not meta or folder.parent != root or folder.resolve() != folder or folder.name.startswith((".", "-"))
+                    or (folder / "transcript.json").exists()):
+                return {"state": "missing", "reason": "final_transcript"}
+        spent = self._final_retries_spent(retries, datetime.now().astimezone())
         deferred = meta.get("transcription_deferred")
-        if isinstance(deferred, dict) and deferred.get("kind") == "needs_choice":
+        if (os.name == "nt" or spent) and isinstance(deferred, dict) and deferred.get("kind") == "needs_choice":
             return {"state": "missing", "reason": "needs_choice"}
+        if not spent:
+            return {"state": "retrying", "reason": "final_transcript"}
         return {"state": "missing", "reason": "final_transcript"}
 
     @staticmethod
@@ -1423,19 +1461,36 @@ class MeetingArchive:
         return attempts >= AUTO_ATTEMPTS and (
             not last or now >= last + timedelta(minutes=FINAL_RETRY_BACKOFF_MINUTES[AUTO_ATTEMPTS - 1]))
 
+    @_shared_indexes
     def final_retries_due(self) -> list[tuple[str, Path]]:
         """(meeting id, recording folder) whose final transcript should be made again now.
 
-        The caller runs the recorder's `process --again` on the folder, the same
-        as the command line, and calls `note_final_retry` once it has started.
+        The caller records whether the recorder accepted the request.
         Never during a recording: the transcription would compete with it.
         """
-        if os.name == "nt" or self._capture_active():
+        if self._capture_active():
             return []
+        if os.name == "nt":
+            config = _json(self.config_root / "config.json", {})
+            if isinstance(config, dict):
+                stt = config.get("stt")
+                settings = _digest([stt.get("choice") if isinstance(stt, dict) else None,
+                                    config.get("transcription"), config.get("cloud_account")])
+                if settings != self._final_retry_settings:
+                    self._final_refused_until.clear()
+                    self._final_retry_settings = settings
+            clock = time.monotonic()
+            self._final_refused_until = {mid: until for mid, until in self._final_refused_until.items() if until > clock}
         now = datetime.now().astimezone()
         due = []
         for path in sorted(self._meeting_paths()):
-            snapshot = self._meeting_header(path)
+            if path.parent.name in self._final_refused_until:
+                continue
+            try:
+                snapshot = self._final_header(path)
+            except Exception as exc:
+                print(f"recording folder recovery failed for {path.parent.name}: {type(exc).__name__}", flush=True)
+                continue
             if (snapshot.get("final_transcript")
                     or snapshot.get("status") != "finished" or not snapshot.get("recording_dir")):
                 continue  # Cheap checks first: the full detail reads every index.
@@ -1449,13 +1504,16 @@ class MeetingArchive:
             if (folder / "transcript.json").exists() or not (folder / "meta.json").is_file():
                 continue
             wait = (self.detail(path.parent.name) or {}).get("final_wait") or {}
-            if wait.get("state") != "retrying":
-                continue
-            due.append((path.parent.name, folder))
+            # Windows rechecks the plan without charging an attempt until it is usable.
+            if wait.get("state") == "retrying" or (os.name == "nt" and wait.get("reason") == "needs_choice"):
+                due.append((path.parent.name, folder))
         return due
 
-    def note_final_retry(self, meeting_id: str) -> None:
-        """One automatic re-transcription started for this meeting."""
+    def note_final_retry(self, meeting_id: str, *, accepted: bool = True) -> None:
+        """Only a started transcription spends an attempt."""
+        if not accepted:
+            self._final_refused_until[meeting_id] = time.monotonic() + 30 * 60
+            return
         path = self.archive_root / _safe(meeting_id) / FINAL_RETRIES
         retries = _json(path, {})
         _atomic_json(path, {"attempts": int((retries if isinstance(retries, dict) else {}).get("attempts") or 0) + 1,
@@ -1697,6 +1755,12 @@ class MeetingArchive:
             canonical["remote_attendees"] = list(dict.fromkeys(
                 name for item in chain for name in item.get("remote_attendees") or []))
             canonical["capture_warnings"] = [w for item in chain for w in item.get("capture_warnings") or []]
+            canonical["capture_problems"] = list(dict.fromkeys(
+                code for item in chain for code in item.get("capture_problems") or [] if isinstance(code, str)))
+            # The existing warnings say a track was absent for the entire call.
+            canonical["whole_call_capture_problems"] = [
+                code for code in canonical["capture_problems"]
+                if all(code in (item.get("capture_problems") or []) for item in chain)]
             canonical["recording_dirs"] = [item.get("recording_dir") for item in chain]
         canonical["source_meeting_ids"] = [item["meeting_id"] for item in chain]
         # Read with the very text above: a final import racing this read cannot

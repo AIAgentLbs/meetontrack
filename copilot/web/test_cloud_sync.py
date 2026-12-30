@@ -324,6 +324,20 @@ class UploadTest(unittest.TestCase):
         self.cloud.sync(self.mid)
         self.send.assert_called_once()
 
+    def test_capture_diagnostics_keep_the_saved_report_rewrite_and_pending_upload(self):
+        rewrite = {"source_signature": self.archive.source_signature(self.archive.detail(self.mid)),
+                   "points": ["Saved rewrite"]}
+        (self.archive.archive_root / self.mid / "library.json").write_text(json.dumps({"rewrite": rewrite}))
+        path = self.case.first / "meta.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "capture_problems": ["mic_not_recorded"]}))
+        detail = self.archive.report_detail(self.mid)
+        self.assertEqual(detail["capture_problems"], ["mic_not_recorded"])
+        detail["report"]["mail_status"] = "failed"
+        self.assertFalse(self.archive.needs_report(self.mid, detail))
+        self.assertEqual(self.archive.detail(self.mid)["overview"]["points"], rewrite["points"])
+        self.cloud.sync(self.mid)
+        self.send.assert_called_once()
+
     def test_legacy_html_is_never_uploaded_with_different_speaker_names(self):
         frames = [{"meeting_id": self.mid, "id": str(i), "participant_platform": "zoom",
                    "participant_labels": ["Lina Mossvale."]} for i in range(2)]

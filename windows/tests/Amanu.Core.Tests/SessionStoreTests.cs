@@ -30,6 +30,26 @@ public sealed class SessionStoreTests
     }
 
     [Fact]
+    public void Marker_identifies_the_process_even_after_twelve_hours_and_pid_reuse()
+    {
+        using var root = new TemporaryDirectory();
+        using var owner = System.Diagnostics.Process.GetCurrentProcess();
+        var store = new SessionStore(root.Path, owner.Id);
+        var session = store.Start(Started, null, SessionTrigger.Manual, null);
+        var path = Path.Combine(session.Directory, ".recording.json");
+        var marker = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!;
+        var started = (owner.StartTime.ToUniversalTime() - DateTime.UnixEpoch).TotalSeconds;
+        Assert.Equal(started, marker["pid_started"]!.GetValue<double>(), 3);
+        Assert.Empty(store.RecoverInterrupted(Started.AddHours(13), _ => true));
+        marker.AsObject().Remove("pid_started");
+        File.WriteAllText(path, marker.ToJsonString());
+        Assert.Empty(store.RecoverInterrupted(Started.AddHours(13), _ => true));
+        marker["pid_started"] = started - 3600;
+        File.WriteAllText(path, marker.ToJsonString());
+        Assert.Single(store.RecoverInterrupted(Started.AddHours(13), _ => true));
+    }
+
+    [Fact]
     public void Completing_a_session_publishes_meta_before_removing_the_crash_marker()
     {
         using var root = new TemporaryDirectory();
