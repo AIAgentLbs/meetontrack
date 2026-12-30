@@ -293,6 +293,10 @@ class FrameRelevanceTests(unittest.TestCase):
         with patch.object(self.frames, "_speaker_from_frame", return_value=("Vera Orlova", "visual-active-speaker")):
             item = self.capture()
             self.assertEqual((item["speaker"], item["speaker_candidate"]), ("", "Vera Orlova"))
+            with patch.object(server, "_zoom_chat_panel", return_value=(.6, [], [])):
+                self.observations.append({"text": "Looks Good", "x": .7, "y": .7})
+                self.capture()
+            self.assertNotIn("Looks Good", [r["text"] for r in self.frames._speaker_from_frame.call_args.args[1]])
             self.window = CHROME
             self.observations.append({"text": "meet.google.com/abc", "y": .92})
             self.assertNotIn("speaker_candidate", self.capture())

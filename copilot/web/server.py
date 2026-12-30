@@ -2036,7 +2036,8 @@ class MeetingFrames:
                     if not item["speaker"]:
                         item["speaker_confidence"] = ""
                 if not item["speaker"] and not meet_window(window, observations):
-                    name, how = self._speaker_from_frame(path, observations)
+                    chat, _, _ = _zoom_chat_panel(observations)
+                    name, how = self._speaker_from_frame(path, [r for r in observations if float(r.get("x", 0)) < chat])
                     if how == "visual-active-speaker":
                         item["speaker_candidate"] = name  # Trusted once it recurs (MEETONTRACK-320).
             item["relevance"] = reason
