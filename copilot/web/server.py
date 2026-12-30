@@ -3848,6 +3848,7 @@ def delivery_loop() -> None:
                             run = subprocess.run([str(STT.binary), "record", "retry-final", str(folder)],
                                                  capture_output=True, timeout=15)
                             if run.returncode:
+                                ARCHIVE.note_final_retry(meeting_id, accepted=False)
                                 continue
                         else:
                             STT.retranscribe(folder.name)

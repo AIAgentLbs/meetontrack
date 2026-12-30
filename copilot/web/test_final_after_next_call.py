@@ -629,7 +629,7 @@ class FinalOnlyDeliveryTests(unittest.TestCase):
         with patch("archive.os", wraps=archive.os) as platform, patch.object(server, "STT", service), \
                 patch.object(server, "ARCHIVE") as store, patch.object(server, "DELIVERY_WAKE"), \
                 patch.object(server.TRANSCRIPT, "stop") as stop, patch.object(server, "knowledge_roots"), \
-                patch.object(server.subprocess, "run") as run:
+                patch.object(server.subprocess, "run") as run, patch.object(time, "monotonic", return_value=0) as clock:
             platform.name = "nt"
             store.final_retries_due.side_effect = self.archive.final_retries_due
             store.note_final_retry.side_effect = self.archive.note_final_retry
@@ -638,24 +638,35 @@ class FinalOnlyDeliveryTests(unittest.TestCase):
             self.assertEqual(self.archive.final_retries_due(), [])
             disabled.unlink()
             self.assertEqual(self.archive.final_retries_due(), [("FIRST-CALL", self.first)])
-            stop.is_set.side_effect = [False, True] * 3
+            stop.is_set.side_effect = [False, True] * 6
             meta = self.first / "meta.json"
             original = meta.read_text()
             meta.write_text(json.dumps({**json.loads(original), "transcription_deferred": {"kind": "needs_choice"}}))
             run.return_value.returncode = 1
             server.delivery_loop()
-            store.note_final_retry.assert_not_called()
+            retries = self.root / "archive/FIRST-CALL/final-retry.json"
             wait = {"state": "missing", "reason": "needs_choice"}
             self.assertEqual(self.archive.detail("FIRST-CALL")["final_wait"], wait)
             self.assertEqual(self.archive.delivery_health()["undelivered"][0]["final_wait"], wait)
-            self.assertEqual(self.archive.final_retries_due(), [("FIRST-CALL", self.first)])
+            service.config_path.write_text('{"interface_language":"en"}')
+            clock.return_value = 1799
+            server.delivery_loop()
+            self.assertEqual(run.call_count, 1)
+            clock.return_value = 1800
+            server.delivery_loop()
+            self.assertEqual(run.call_count, 2)
+            service.config_path.write_text('{"stt":{"choice":{"model":"fixture-a"}}}')
+            server.delivery_loop()
+            self.assertEqual(run.call_count, 3)
+            self.assertFalse(retries.exists())
+            service.config_path.write_text('{"stt":{"choice":{"model":"fixture-a"}},"transcription":{"engine":"fixture-b"}}')
             meta.write_text(original)
             run.return_value.returncode = 0
             server.delivery_loop()
             server.delivery_loop()  # Backoff after the acknowledged request.
-            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_count, 4)
             self.assertEqual(run.call_args.args[0], [str(binary), "record", "retry-final", str(self.first)])
-            store.note_final_retry.assert_called_once_with("FIRST-CALL")
+            self.assertEqual(json.loads(retries.read_text())["attempts"], 1)
             self.assertEqual(service.jobs(), [])
 
     def test_a_transcript_not_yet_imported_is_never_made_again(self):

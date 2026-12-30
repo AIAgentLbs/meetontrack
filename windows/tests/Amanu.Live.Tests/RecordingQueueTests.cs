@@ -96,6 +96,24 @@ public sealed class RecordingQueueTests
     }
 
     [Fact]
+    public async Task Final_retry_starts_when_the_old_choice_marker_is_read_only()
+    {
+        await using var fixture = await QueueFixture.CreateAsync(modelReady: false);
+        await File.WriteAllTextAsync(Path.Combine(fixture.First, "transcribe.failed"), "Failed recording");
+        Assert.False(fixture.Processor.RetryFinal(fixture.First));
+        await File.WriteAllBytesAsync(fixture.ModelPath, []);
+        var meta = new FileInfo(Path.Combine(fixture.First, "meta.json")) { IsReadOnly = true };
+        try
+        {
+            fixture.Processor.Start();
+            Assert.True(fixture.Processor.RetryFinal(fixture.First));
+            await fixture.Engine.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Contains("transcription_deferred", await File.ReadAllTextAsync(Path.Combine(fixture.First, "transcribe.log")));
+        }
+        finally { meta.IsReadOnly = false; }
+    }
+
+    [Fact]
     public async Task Final_retry_queues_only_an_idle_finished_recording_without_a_transcript()
     {
         await using var fixture = await QueueFixture.CreateAsync();

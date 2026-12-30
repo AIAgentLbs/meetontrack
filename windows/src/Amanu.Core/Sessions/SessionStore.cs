@@ -221,21 +221,36 @@ public sealed partial class SessionStore(string rootDirectory, int processId)
     public static void SetTranscriptionDeferred(string directory, string? reason)
     {
         const string key = "transcription_deferred";
-        var path = Path.Combine(directory, MetaName);
-        if (JsonNode.Parse(File.ReadAllText(path)) is not JsonObject meta) return;
-        var previous = meta[key] as JsonObject;
-        var needsChoice = previous?["kind"]?.ToString() == "needs_choice";
-        if (reason is null)
+        try
         {
-            if (!needsChoice) return;
-            meta.Remove(key);
+            var path = Path.Combine(directory, MetaName);
+            if (JsonNode.Parse(File.ReadAllText(path)) is not JsonObject meta) return;
+            var previous = meta[key] as JsonObject;
+            var needsChoice = previous?["kind"]?.ToString() == "needs_choice";
+            if (reason is null)
+            {
+                if (!needsChoice) return;
+                meta.Remove(key);
+            }
+            else
+            {
+                if (needsChoice && previous?["reason"]?.ToString() == reason) return;
+                meta[key] = JsonSerializer.SerializeToNode(new { kind = "needs_choice", reason, at = DateTimeOffset.UtcNow });
+            }
+            WriteJsonAtomically(path, meta);
         }
-        else
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
         {
-            if (needsChoice && previous?["reason"]?.ToString() == reason) return;
-            meta[key] = JsonSerializer.SerializeToNode(new { kind = "needs_choice", reason, at = DateTimeOffset.UtcNow });
+            try
+            {
+                File.AppendAllText(Path.Combine(directory, "transcribe.log"),
+                    $"{DateTimeOffset.UtcNow:O} {key}: {error.Message}{Environment.NewLine}");
+            }
+            catch (Exception logging) when (logging is IOException or UnauthorizedAccessException)
+            {
+                Trace.TraceWarning("{0}: {1}", key, error.Message);
+            }
         }
-        WriteJsonAtomically(path, meta);
     }
 
     private static void WriteJsonAtomically(string path, object value)

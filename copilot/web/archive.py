@@ -376,6 +376,8 @@ class MeetingArchive:
         self.memo_checker: Callable[[dict], dict | None] | None = None
         # meeting_id -> (meeting.json, report.json) versions already found up to date.
         self._history_checked: dict[str, tuple] = {}
+        self._final_retry_settings = None
+        self._final_refused_until: dict[str, float] = {}
         # Recorded at start, before any meeting is checked (MEETONTRACK-118): a lazy first use could
         # come after a meeting already waited past the window and misread it as history.
         self._final_wait_since = self.delivery_monitor.first_seen("final_wait_since")
@@ -1463,15 +1465,27 @@ class MeetingArchive:
     def final_retries_due(self) -> list[tuple[str, Path]]:
         """(meeting id, recording folder) whose final transcript should be made again now.
 
-        The caller requests a retry from the recorder and calls `note_final_retry`
-        once it has started.
+        The caller records whether the recorder accepted the request.
         Never during a recording: the transcription would compete with it.
         """
         if self._capture_active():
             return []
+        if os.name == "nt":
+            config = _json(self.config_root / "config.json", {})
+            if isinstance(config, dict):
+                stt = config.get("stt")
+                settings = _digest([stt.get("choice") if isinstance(stt, dict) else None,
+                                    config.get("transcription"), config.get("cloud_account")])
+                if settings != self._final_retry_settings:
+                    self._final_refused_until.clear()
+                    self._final_retry_settings = settings
+            clock = time.monotonic()
+            self._final_refused_until = {mid: until for mid, until in self._final_refused_until.items() if until > clock}
         now = datetime.now().astimezone()
         due = []
         for path in sorted(self._meeting_paths()):
+            if path.parent.name in self._final_refused_until:
+                continue
             try:
                 snapshot = self._final_header(path)
             except Exception as exc:
@@ -1495,8 +1509,11 @@ class MeetingArchive:
                 due.append((path.parent.name, folder))
         return due
 
-    def note_final_retry(self, meeting_id: str) -> None:
-        """One automatic re-transcription started for this meeting."""
+    def note_final_retry(self, meeting_id: str, *, accepted: bool = True) -> None:
+        """Only a started transcription spends an attempt."""
+        if not accepted:
+            self._final_refused_until[meeting_id] = time.monotonic() + 30 * 60
+            return
         path = self.archive_root / _safe(meeting_id) / FINAL_RETRIES
         retries = _json(path, {})
         _atomic_json(path, {"attempts": int((retries if isinstance(retries, dict) else {}).get("attempts") or 0) + 1,
