@@ -10,7 +10,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import archive
 from archive import MeetingArchive
@@ -76,6 +76,165 @@ class AfterArchiveTests(unittest.TestCase):
 
     def due_retry(self) -> None:
         self.archive.retry_pending_deliveries(meeting_ids=self.archive.after.due())
+
+    def test_calendar_names_reach_past_reports_without_a_matching_title(self):
+        from memo_writer import past_reports
+        path = self.archive.archive_root / "m1/meeting.json"
+        meeting = json.loads(path.read_text())
+        self.archive.sync_transcript({**meeting, "remote_attendees": ["Tavi Quill", " Tavi Quill ", ""]})
+        self.archive.call_events = lambda _: [{"attendees": [{"name": "Tavi Quill"}, {"name": " Tavi Quill "}]}]
+        self.archive.create_due_report("m1")
+        self.assertEqual(self.archive.detail("m1")["participants"], [{"name": "Tavi Quill"}])
+        words = {"names": ["Tavi Quill"], "company": "", "title": []}
+        self.assertTrue(past_reports(self.archive, words, datetime.now(timezone.utc)))
+        self.archive.sync_transcript({**meeting, "remote_attendees": ["Other guest"]})
+        self.assertEqual(self.archive.detail("m1")["participants"], [{"name": "Tavi Quill"}])
+
+    def test_calendar_answer_after_capture_reaches_the_first_report_without_crm(self):
+        self.archive.call_events = lambda _: [{"note": True}, {"attendees": [
+            {"self": True, "name": "Owner"}, {"name": "Lumi Finch", "email": "lumi@example.test"}]}]
+        self.assertTrue(self.archive.create_due_report("m1"))
+        self.assertEqual(self.archive.detail("m1")["participants"], [{"name": "Lumi Finch", "email": "lumi@example.test"}])
+        self.assertIn("Lumi Finch", self.page())
+
+    def test_live_guests_replace_backfill_before_first_report(self):
+        detail = self.archive.report_detail("m1")
+        calendar = Mock()
+        calendar.for_day.return_value = [{"id": "e1", "start": detail["started_at"], "end": detail["ended_at"],
+                                         "attendees": [{"name": "Tavi Quill"}]}]
+        self.archive.backfill_participants(calendar)
+        path = self.archive.archive_root / "m1/participants.json"
+        self.assertEqual(json.loads(path.read_text())["source"], "calendar_backfill")
+        self.archive.call_events = lambda _: [{"attendees": [{"name": "Lumi Finch"}]}]
+        self.assertTrue(self.archive.create_due_report("m1"))
+        self.assertEqual(json.loads(path.read_text())["source"], "calendar")
+        self.assertIn("Lumi Finch", self.page())
+        self.assertNotIn("Tavi Quill", self.page())
+
+    def test_recorder_guests_reach_memos_offline(self):
+        from memo_writer import past_reports
+        path = self.archive.archive_root / "m1/meeting.json"
+        meeting = json.loads(path.read_text())
+        self.archive.sync_transcript({**meeting, "remote_attendees": [" Tavi Quill ", "Tavi Quill", "tavi@example.test"]})
+        self.archive.create_due_report("m1")
+        words = {"names": ["Tavi Quill"], "company": "", "title": []}
+        self.assertTrue(past_reports(self.archive, words, datetime.now(timezone.utc)))
+        listed = path.with_name("participants.json")
+        self.assertEqual(json.loads(listed.read_text())["participants"], [{"name": "Tavi Quill"}, {"email": "tavi@example.test"}])
+        listed.unlink()  # An older recording with only meeting.json.
+        self.archive.backfill_participants(None)
+        self.assertTrue(past_reports(self.archive, words, datetime.now(timezone.utc)))
+        self.assertFalse(self.archive.needs_report("m1"))
+
+    def test_participant_backfill_only_one_overlap_in_90_days_no_redelivery(self):
+        root = self.archive.archive_root
+        path = root / "m1/meeting.json"
+        meeting = json.loads(path.read_text())
+        self.archive.after.send_now("m1")
+        self.archive.generate_report("m1")
+        self.assertEqual(self.sent, 1)
+        event = {"id": "e1", "start": meeting["started_at"], "end": meeting["updated_at"], "attendees": [
+            {"self": True, "name": "Owner"}, {"resource": True, "name": "Room"},
+            {"name": "Tavi Quill", "email": "tavi@example.test", "responseStatus": "accepted"}]}
+        calendar = Mock()
+        days = {}
+        for identity, age in (("old", 91), ("ambiguous", 89), ("recent", 88), ("kept", 87), ("live", 86)):
+            started = datetime.now(timezone.utc) - timedelta(days=age)
+            ended = started + timedelta(minutes=10)
+            archive._atomic_json(root / identity / "meeting.json", dict(meeting, meeting_id=identity,
+                started_at=iso(started), updated_at=iso(ended), latest_at=iso(ended),
+                status="recording" if identity == "live" else "finished"))
+            call = dict(event, start=iso(started + timedelta(minutes=1)), end=iso(ended))
+            days[started.astimezone().date()] = [call, dict(call, id="e2")] if identity == "ambiguous" else [call]
+        archive._atomic_json(root / "kept/participants.json", {"participants": [{"name": "Original"}]})
+        calendar.for_day.side_effect = lambda day: days.get(day, [event, dict(event, id="e2", start=event["end"])])
+        self.archive.backfill_participants(calendar)
+        for identity in ("old", "ambiguous", "live"):
+            self.assertFalse((root / identity / "participants.json").exists())
+        for identity in ("m1", "recent"):
+            self.assertTrue(self.archive._library_matches(self.archive.detail(identity), "tavi quill"))
+        self.assertEqual(self.archive.detail("kept")["participants"], [{"name": "Original"}])
+        self.assertFalse(self.archive.needs_report("m1"))
+        self.assertEqual(self.sent, 1)
+        calendar.for_day.reset_mock()
+        self.archive.backfill_participants(calendar)
+        calendar.for_day.assert_not_called()
+
+    def test_backfill_is_display_only(self):
+        from memo_writer import past_reports
+        self.archive.generate_report("m1", on_request=True)
+        before = self.archive.report_detail("m1")
+        calendar = Mock()
+        calendar.for_day.return_value = [{"id": "e1", "start": before["started_at"], "end": before["ended_at"],
+                                         "attendees": [{"name": "Lumi Finch"}]}]
+        self.archive.backfill_participants(calendar)
+        self.assertEqual(before, self.archive.report_detail("m1"))
+        self.assertFalse(self.archive.needs_report("m1"))
+        self.assertFalse(self.archive.create_due_report("m1"))
+        self.assertTrue(self.archive._library_matches(self.archive.detail("m1"), "lumi finch"))
+        words = {"names": ["Lumi Finch"], "company": "", "title": []}
+        self.assertTrue(past_reports(self.archive, words, datetime.now(timezone.utc)))
+        self.archive.deliver.assert_not_called()
+
+    def test_calendar_overlap_across_midnight(self):
+        start = (datetime.now().astimezone() - timedelta(days=2)).replace(hour=23, minute=50, second=0, microsecond=0)
+        end = start + timedelta(minutes=20)
+        def event(identity, left, right):
+            return {"id": identity, "start": left.isoformat(), "end": right.isoformat(),
+                    "attendees": [{"name": identity}]}
+        early = event("Early", start, start + timedelta(minutes=10))
+        late = event("Late", start + timedelta(minutes=10), end)
+        short = event("Brief", end - timedelta(seconds=1), end + timedelta(hours=1))
+        main = event("Main", start, end)
+        calendar = Mock()
+        detail = {"started_at": start.isoformat(), "ended_at": end.isoformat()}
+        for first, second, expected in (([short], [], None), ([early], [late], None), ([main], [main, late], main)):
+            calendar.for_day.side_effect = lambda day: first if day == start.date() else second
+            self.assertEqual(archive.recording_event(calendar, *detail.values()), expected)
+        path = self.archive.archive_root / "m1/meeting.json"
+        calendar.for_day.side_effect = lambda day: [early] if day == start.date() else [late]
+        archive._atomic_json(path, dict(json.loads(path.read_text()), **detail))
+        self.archive.backfill_participants(calendar)
+        self.assertFalse(path.with_name("participants.json").exists())
+
+    def test_rematch_respects_saved_outcomes(self):
+        self.archive.generate_report("m1", deliver=False)
+        path = self.reports / "m1/report.json"
+        meta = dict(self.report(), twenty_status="needs_choice", twenty_rematch=archive.TWENTY_REMATCH)
+        archive._atomic_json(path, meta)
+        self.archive.generate_report("m1", deliver=False)
+        self.assertEqual(self.report().get("twenty_rematch"), archive.TWENTY_REMATCH)
+        meta.pop("twenty_rematch")
+        archive._atomic_json(path, dict(meta, kb_status="too_old"))
+        self.archive.after.send_now("m1")
+        settings = {"twenty_enabled": True, "twenty_key_saved": True, "twenty_url": "https://crm.example.test"}
+        with patch.object(self.archive.delivery_settings, "read", return_value=settings):
+            for receipt in ({"twenty_note_id": "n1"}, {"twenty_status": "sent"}, {"twenty_status": "unknown"}):
+                archive._atomic_json(path.with_name("delivery-receipts.json"), receipt)
+                self.archive.sync_call_outcomes([], push=False)
+                self.archive.deliver.assert_not_called()
+            path.with_name("delivery-receipts.json").write_text('{"twenty_status":')
+            self.archive.sync_call_outcomes([], push=False)
+            self.archive.deliver.assert_not_called()
+
+    def test_active_window_survives_regeneration(self):
+        self.archive.generate_report("m1", deliver=False)
+        path = self.reports / "m1/report.json"
+        now = datetime.now(timezone.utc)
+        meta = dict(self.report(), mail_status="failed", delivery_started_at=iso(now - timedelta(minutes=2)),
+                    delivery_retry_at=iso(now + timedelta(minutes=13)), delivery_attempts=1)
+        archive._atomic_json(path, meta)
+        meeting = self.archive.archive_root / "m1/meeting.json"
+        old = now - timedelta(days=20)
+        archive._atomic_json(meeting, dict(json.loads(meeting.read_text()), meeting="Revised synthetic call", started_at=iso(old - timedelta(minutes=20)),
+                                           updated_at=iso(old), latest_at=iso(old)))
+        self.assertTrue(self.archive.create_due_report("m1"))
+        self.assertFalse(self.report().get("delivery_on_request"))
+        for field in ("delivery_started_at", "delivery_retry_at", "delivery_attempts"):
+            self.assertEqual(self.report()[field], meta[field])
+        self.archive.deliver.assert_not_called()
+        self.now += 60
+        self.assertTrue(self.archive._retry_report(path, {"email_enabled": True}, now + timedelta(minutes=13)))
 
     def test_glossary_does_not_rebuild_pending_or_delivered_reports(self):
         meeting = self.archive.archive_root / "m1/meeting.json"
@@ -207,6 +366,66 @@ class AfterArchiveTests(unittest.TestCase):
         self.now = start + 31
         self.due_retry()
         self.assertEqual(self.sent, 1)
+
+    def test_one_fast_retry_then_original_backoff_even_across_rebuild_and_restart(self):
+        self.archive.deliver.side_effect = None
+        self.archive.deliver.return_value = {"mail_status": "failed", "telegram_status": "sent"}
+        self.archive.generate_report("m1")
+        self.now += 31
+        self.due_retry()  # The first send usually happens in the retry loop.
+        path = self.reports / "m1/report.json"
+        first = self.report()
+        self.archive.generate_report("m1")
+        self.assertEqual(self.archive.deliver.call_count, 1)
+        self.assertEqual(self.report()["delivery_retry_at"], first["delivery_retry_at"])
+        root = self.reports.parent
+        restarted = MeetingArchive(root / "recordings", root / "archive", self.reports, root / "config")
+        restarted.after.clock = lambda: self.now
+        with patch.object(restarted, "deliver", return_value={"mail_status": "failed"}) as send:
+            for delay in (1, 15, 30, 60):
+                meta = self.report()
+                due = datetime.fromisoformat(meta["delivery_checked_at"]) + timedelta(minutes=delay)
+                self.assertEqual(datetime.fromisoformat(meta["delivery_retry_at"]), due)
+                for early in (due - timedelta(seconds=1), due - timedelta(microseconds=1)):
+                    self.assertFalse(restarted._retry_report(path, {"email_enabled": True}, early))
+                self.assertTrue(restarted._retry_report(path, {"email_enabled": True}, due))
+                self.assertEqual(send.call_args.kwargs["previous"]["telegram_status"], "sent")
+            self.assertNotIn("delivery_retry_at", self.report())
+            self.assertFalse(restarted._retry_report(path, {"email_enabled": True}, due + timedelta(hours=2)))
+            self.assertEqual(send.call_count, 4)
+
+    def test_immediate_send_and_exception_use_the_same_schedule(self):
+        self.archive.after.send_now("m1")
+        self.archive.deliver.side_effect = None
+        self.archive.deliver.return_value = {"mail_status": "failed"}
+        self.archive.generate_report("m1")
+        first = self.report()
+        due = datetime.fromisoformat(first["delivery_checked_at"]) + timedelta(minutes=1)
+        self.assertEqual(datetime.fromisoformat(first["delivery_retry_at"]), due)
+        with patch("archive.traceback.print_exc"):
+            self.archive._record_retry_error(self.reports / "m1/report.json", due, RuntimeError("offline"))
+        self.assertEqual(datetime.fromisoformat(self.report()["delivery_retry_at"]), due + timedelta(minutes=15))
+
+    def test_throw_on_initial_delivery_does_not_allow_an_immediate_retry(self):
+        self.archive.after.send_now("m1")
+        self.archive.deliver.side_effect = RuntimeError("offline")
+        with patch("archive.traceback.print_exc"), self.assertRaises(RuntimeError):
+            self.archive.generate_report("m1")
+        self.assertEqual(self.archive.retry_pending_deliveries(), 0)
+        self.archive.deliver.assert_called_once()
+        meta = self.report()
+        self.assertEqual(datetime.fromisoformat(meta["delivery_retry_at"]) - datetime.fromisoformat(meta["delivery_checked_at"]),
+                         timedelta(minutes=1))
+
+    def test_legacy_deadline_is_honoured_without_an_extra_fast_retry(self):
+        self.archive.generate_report("m1")
+        self.now += 31
+        path = self.reports / "m1/report.json"
+        due = datetime.now().astimezone() + timedelta(minutes=12)
+        archive._atomic_json(path, dict(self.report(), mail_status="failed", delivery_retry_at=due.isoformat()))
+        self.assertFalse(self.archive._retry_report(path, {"email_enabled": True}, due - timedelta(seconds=1)))
+        self.assertTrue(self.archive._retry_report(path, {"email_enabled": True}, due))
+        self.assertEqual(datetime.fromisoformat(self.report()["delivery_retry_at"]), due + timedelta(minutes=30))
 
     def test_held_report_never_goes(self):
         self.archive.after.hold("m1")

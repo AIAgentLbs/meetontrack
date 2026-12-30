@@ -128,9 +128,10 @@ def past_reports(archive, words: dict, before: datetime, limit: int = 3) -> list
         if when is None or when >= before:
             continue
         listed = _json(path.parent / "participants.json", None)
-        if listed is not None and names:
-            people = listed.get("participants") if isinstance(listed, dict) else None
-            hit = any(isinstance(p, dict) and _normal(str(p.get("name") or "")) in names for p in people or [])
+        people = listed.get("participants") if isinstance(listed, dict) else None
+        past_names = {_normal(str(p["name"])) for p in people or [] if isinstance(p, dict) and p.get("name")}
+        if past_names and names:
+            hit = not names.isdisjoint(past_names)
         else:
             heading = f" {_normal(title)} "
             hit = bool(company) and f" {company} " in heading or sum(f" {w} " in heading for w in words["title"]) >= 2
