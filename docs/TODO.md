@@ -65,6 +65,7 @@ Public Mac/Windows 0.1.10 packages and remaining hardware gates:
 - [ ] [MEETONTRACK-196](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-196/) (Ready to deploy, 2026-12-30): a product named on a call gets its official site, bare words on the screen no longer become links, private names stay out of the search. Check on a real call with a real AI.
 - [ ] [MEETONTRACK-180](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-180/) (Ready to deploy, 2026-12-30): After delivery: participants.json with a 90-day backfill, CRM note update on Send again, and a 1-minute first retry.
 - [ ] [MEETONTRACK-190](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-190/) (Ready to deploy, 2026-12-30): after-call reliability gaps from the 189 package, branch meetontrack-190-after-call.
+- [ ] [MEETONTRACK-326](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-326/) (high): call window screenshots were never saved on the Mac in the 0.1.55 candidate; fixed, awaiting a check on the Mac.
 - [ ] [MEETONTRACK-324](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-324/): Past calls shows "no summary yet" for a call whose sent report has one; it should fall back to the report summary.
 - [ ] [MEETONTRACK-323](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-323/): Home still says the report will be sent after a short automatic recording was discarded.
 - [ ] [MEETONTRACK-322](https://tasks.aiagentlbs.com/sg/browse/MEETONTRACK-322/) (Ready to deploy): a short automatic recording the recorder discarded no longer raises a red delivery alert.

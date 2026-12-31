@@ -20,6 +20,7 @@ import re
 import signal
 import subprocess
 import sys
+import shutil
 import tempfile
 import threading
 import time
@@ -1967,10 +1968,15 @@ class MeetingFrames:
             except FileExistsError:
                 return self._discard(meeting_id, "filename-in-use", captured_at)
             path = partial
-            shot = subprocess.run(
-                ["/usr/sbin/screencapture", "-x", "-t", "jpg", "-l", str(window["id"]), str(path)],
-                text=True, capture_output=True, timeout=12, check=False,
-            )
+            # screencapture loses a picture asked for under a dot name: it moves its own dot file onto itself.
+            with tempfile.TemporaryDirectory() as taken:
+                picture = Path(taken) / "frame.jpg"
+                shot = subprocess.run(
+                    ["/usr/sbin/screencapture", "-x", "-t", "jpg", "-l", str(window["id"]), str(picture)],
+                    text=True, capture_output=True, timeout=12, check=False,
+                )
+                if picture.is_file():
+                    shutil.move(picture, path)
             if shot.returncode != 0 or not path.is_file() or path.stat().st_size < 10000:
                 raise RuntimeError(
                     "Не удалось снять окно Zoom/Meet; проверь Screen Recording для Python"

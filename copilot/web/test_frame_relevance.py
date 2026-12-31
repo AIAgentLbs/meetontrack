@@ -38,6 +38,9 @@ class FrameRelevanceTests(unittest.TestCase):
 
     def helper(self, command, **kwargs):
         if command[0] == "/usr/sbin/screencapture":
+            if Path(command[-1]).name.startswith("."):  # As macOS 26 does: the picture is lost.
+                Path(command[-1]).unlink(missing_ok=True)
+                return subprocess.CompletedProcess(command, 0, "")
             Path(command[-1]).write_bytes(b"x" * 11000)
         data = self.window if len(command) == 1 else self.observations
         return subprocess.CompletedProcess(command, 0, json.dumps(data))
