@@ -58,13 +58,15 @@ actor AssemblyAIEngine: TranscriptionEngine {
         }
     }
 
-    private static let base = URL(string: "https://api.assemblyai.com/v2")!
+    private let base: URL
+    private let cloud: CloudSpeech?
+    private var session: URLSession { cloud == nil ? .shared : CloudSpeech.session }
     /// The provider's own pricing page; the app shows no prices itself.
     static let pricingURL = "https://www.assemblyai.com/pricing"
     private static let pollInterval: TimeInterval = 10
     private static let pollTimeout: TimeInterval = 3 * 3600
 
-    nonisolated let name = "assemblyai"
+    nonisolated let name: String
     /// The model asked for. What actually ran is `modelUsed()`.
     nonisolated let model: String
     nonisolated let input: TranscriptionInput = .multichannel
@@ -76,9 +78,18 @@ actor AssemblyAIEngine: TranscriptionEngine {
 
     /// Throws rather than failing at transcribe time — a missing key should
     /// show up in the log the moment the engine is picked, not an upload later.
-    init(model: String, language: String) throws {
-        guard let key = Config.assemblyAIKey() else { throw EngineError.noAPIKey }
-        apiKey = key
+    init(model: String, language: String, cloud: CloudSpeech? = nil) throws {
+        self.cloud = cloud
+        if let cloud {
+            name = CloudSpeech.id
+            base = cloud.origin.appendingPathComponent("stt/v2")
+            apiKey = cloud.authorization
+        } else {
+            guard let key = Config.assemblyAIKey() else { throw EngineError.noAPIKey }
+            name = "assemblyai"
+            base = URL(string: "https://api.assemblyai.com/v2")!
+            apiKey = key
+        }
         self.model = model
         self.language = language
     }
@@ -89,8 +100,18 @@ actor AssemblyAIEngine: TranscriptionEngine {
     func release() async {}
 
     func transcribe(_ audio: URL) async throws -> [TranscriptSegment] {
+        do {
+            return try await recognize(audio)
+        } catch let deferred as TranscriptionDeferred {
+            throw deferred
+        } catch where cloud != nil {
+            throw TranscriptionDeferred(kind: .unavailable, reason: CloudSpeech.unavailable)
+        }
+    }
+
+    private func recognize(_ audio: URL) async throws -> [TranscriptSegment] {
         let audioDuration = try await Self.audioDuration(of: audio)
-        let cache = Self.cacheURL(for: audio, model: model, language: language)
+        let cache = Self.cacheURL(for: audio, model: model, language: language, engine: name)
 
         let response: TranscriptResponse
         if let cached = try? Data(contentsOf: cache),
@@ -99,6 +120,10 @@ actor AssemblyAIEngine: TranscriptionEngine {
             note("reusing cached \(cache.lastPathComponent)")
             response = decoded
         } else {
+            if let cloud {
+                let reason = await cloud.reason()
+                if !reason.isEmpty { throw TranscriptionDeferred(kind: .unavailable, reason: reason) }
+            }
             let uploadURL = try await upload(audio)
             let id = try await submit(audioURL: uploadURL)
             note("submitted \(id)")
@@ -158,10 +183,10 @@ actor AssemblyAIEngine: TranscriptionEngine {
         return duration
     }
 
-    static func cacheURL(for audio: URL, model: String, language: String) -> URL {
+    static func cacheURL(for audio: URL, model: String, language: String, engine: String = "assemblyai") -> URL {
         let key = STTChoice.cacheKey(model: model, language: language)
         return audio.deletingLastPathComponent()
-            .appendingPathComponent("transcript.assemblyai.multichannel.\(key).json")
+            .appendingPathComponent("transcript.\(engine).multichannel.\(key).json")
     }
 
     // MARK: - API
@@ -169,48 +194,48 @@ actor AssemblyAIEngine: TranscriptionEngine {
     /// Push the file to AssemblyAI's own storage and get back the URL to
     /// transcribe. Streaming from disk keeps a long meeting off the heap.
     private func upload(_ audio: URL) async throws -> String {
-        var request = URLRequest(url: Self.base.appendingPathComponent("upload"))
+        var request = URLRequest(url: base.appendingPathComponent("upload"))
         request.httpMethod = "POST"
         request.setValue(apiKey, forHTTPHeaderField: "authorization")
         request.setValue("application/octet-stream", forHTTPHeaderField: "content-type")
         // Uploading an hour of AAC over a bad connection outlasts the 60s default.
         request.timeoutInterval = 900
 
-        let (data, response) = try await URLSession.shared.upload(for: request, fromFile: audio)
-        try Self.check(response, data, "upload")
+        let (data, response) = try await session.upload(for: request, fromFile: audio)
+        try check(response, data, "upload")
         struct UploadResponse: Decodable { let upload_url: String }
         return try JSONDecoder().decode(UploadResponse.self, from: data).upload_url
     }
 
     private func submit(audioURL: String) async throws -> String {
-        let body = Self.requestBody(audioURL: audioURL, model: model, language: language)
+        let body = Self.requestBody(audioURL: audioURL, model: cloud == nil ? model : nil, language: language)
 
-        var request = URLRequest(url: Self.base.appendingPathComponent("transcript"))
+        var request = URLRequest(url: base.appendingPathComponent("transcript"))
         request.httpMethod = "POST"
         request.setValue(apiKey, forHTTPHeaderField: "authorization")
         request.setValue("application/json", forHTTPHeaderField: "content-type")
+        if cloud != nil { request.timeoutInterval = 900 }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
-        try Self.check(response, data, "submit")
+        let (data, response) = try await session.data(for: request)
+        try check(response, data, "submit")
         struct CreateResponse: Decodable { let id: String }
         return try JSONDecoder().decode(CreateResponse.self, from: data).id
     }
 
     /// The paid API boundary as plain JSON, kept pure so a test can pin the
     /// channel-separation contract without replacing URLSession with a mock.
-    static func requestBody(audioURL: String, model: String, language: String) -> [String: Any] {
+    static func requestBody(audioURL: String, model: String?, language: String) -> [String: Any] {
         var body: [String: Any] = [
             "audio_url": audioURL,
             "multichannel": true,
             "speaker_labels": true,
             "punctuate": true,
             "format_text": true,
-            // The person's model, and only it: no fallback model is listed.
-            "speech_models": [model],
             // speakers_expected is deliberately unset — with multichannel,
             // any hint applies independently to every channel.
         ]
+        if let model { body["speech_models"] = [model] }
         if language == STTChoice.autoLanguage {
             body["language_detection"] = true
         } else {
@@ -223,14 +248,14 @@ actor AssemblyAIEngine: TranscriptionEngine {
     /// the raw bytes, so the cache on disk stays the server's own answer
     /// rather than our re-encoding of it.
     private func poll(id: String) async throws -> (TranscriptResponse, Data) {
-        let url = Self.base.appendingPathComponent("transcript").appendingPathComponent(id)
+        let url = base.appendingPathComponent("transcript").appendingPathComponent(id)
         var request = URLRequest(url: url)
         request.setValue(apiKey, forHTTPHeaderField: "authorization")
 
         let deadline = Date().addingTimeInterval(Self.pollTimeout)
         while Date() < deadline {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            try Self.check(response, data, "poll")
+            let (data, response) = try await session.data(for: request)
+            try check(response, data, "poll")
             let decoded = try JSONDecoder().decode(TranscriptResponse.self, from: data)
             switch decoded.status {
             case "completed":
@@ -244,9 +269,15 @@ actor AssemblyAIEngine: TranscriptionEngine {
         throw EngineError.timedOut
     }
 
-    private static func check(_ response: URLResponse, _ data: Data, _ what: String) throws {
+    private func check(_ response: URLResponse, _ data: Data, _ what: String) throws {
         guard let http = response as? HTTPURLResponse else { return }
         guard (200..<300).contains(http.statusCode) else {
+            if cloud != nil {
+                let code = (try? JSONDecoder().decode([String: String].self, from: data))?["error"]
+                let reason = code == "plan_inactive" ? CloudSpeech.inactive
+                    : code == "hours_used" ? CloudSpeech.exhausted : CloudSpeech.unavailable
+                throw TranscriptionDeferred(kind: .unavailable, reason: reason)
+            }
             throw EngineError.http(
                 what,
                 http.statusCode,
@@ -258,7 +289,7 @@ actor AssemblyAIEngine: TranscriptionEngine {
     /// Progress goes to stderr; the coordinator owns transcribe.log and only
     /// hears about outcomes.
     private nonisolated func note(_ message: String) {
-        FileHandle.standardError.write(Data("assemblyai: \(message)\n".utf8))
+        FileHandle.standardError.write(Data("\(name): \(message)\n".utf8))
     }
 
     /// The slice of the API response meetingcopilot uses. Decoding is lenient about the

@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Text.Json;
 using Amanu.App;
 using Amanu.Core.Configuration;
 using Amanu.Core.Localization;
@@ -75,6 +76,70 @@ public sealed class RecordingQueueTests
     }
 
     [Fact]
+    public async Task Final_retry_rejects_a_missing_model_without_spending_an_attempt()
+    {
+        await using var fixture = await QueueFixture.CreateAsync(modelReady: false);
+        var failed = Path.Combine(fixture.First, "transcribe.failed");
+        await File.WriteAllTextAsync(failed, "Failed recording");
+        Assert.False(fixture.Processor.RetryFinal(fixture.First));
+        Assert.False(fixture.Processor.IsBusy);
+        Assert.True(File.Exists(failed));
+        Assert.Equal(2, ProcessingCoordinator.Ledger(fixture.First).TranscribeAttempts);
+        var path = Path.Combine(fixture.First, "meta.json");
+        using var waiting = JsonDocument.Parse(await File.ReadAllTextAsync(path));
+        Assert.Equal("needs_choice", waiting.RootElement.GetProperty("transcription_deferred").GetProperty("kind").GetString());
+        await File.WriteAllBytesAsync(fixture.ModelPath, []);
+        Assert.True(fixture.Processor.RetryFinal(fixture.First));
+        using var ready = JsonDocument.Parse(await File.ReadAllTextAsync(path));
+        Assert.False(ready.RootElement.TryGetProperty("transcription_deferred", out _));
+        Assert.Equal("Queue fixture", ready.RootElement.GetProperty("title").GetString());
+    }
+
+    [Fact]
+    public async Task Final_retry_starts_when_the_old_choice_marker_is_read_only()
+    {
+        await using var fixture = await QueueFixture.CreateAsync(modelReady: false);
+        await File.WriteAllTextAsync(Path.Combine(fixture.First, "transcribe.failed"), "Failed recording");
+        Assert.False(fixture.Processor.RetryFinal(fixture.First));
+        await File.WriteAllBytesAsync(fixture.ModelPath, []);
+        var meta = new FileInfo(Path.Combine(fixture.First, "meta.json")) { IsReadOnly = true };
+        try
+        {
+            fixture.Processor.Start();
+            Assert.True(fixture.Processor.RetryFinal(fixture.First));
+            await fixture.Engine.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Contains("transcription_deferred", await File.ReadAllTextAsync(Path.Combine(fixture.First, "transcribe.log")));
+        }
+        finally { meta.IsReadOnly = false; }
+    }
+
+    [Fact]
+    public async Task Final_retry_queues_only_an_idle_finished_recording_without_a_transcript()
+    {
+        await using var fixture = await QueueFixture.CreateAsync();
+        var processor = fixture.Processor;
+        var failed = Path.Combine(fixture.First, "transcribe.failed");
+        await File.WriteAllTextAsync(failed, "Failed recording");
+        Assert.False(processor.RetryFinal(fixture.Second));
+        Assert.False(processor.RetryFinal(Path.GetDirectoryName(fixture.First)!));
+        foreach (var name in new[] { ".recording.json", "transcribe.off" })
+        {
+            var path = Path.Combine(fixture.First, name);
+            await File.WriteAllTextAsync(path, "{}");
+            Assert.False(processor.RetryFinal(fixture.First));
+            Assert.True(File.Exists(failed));
+            File.Delete(path);
+        }
+        processor.Start();
+        Assert.True(processor.RetryFinal(fixture.First));
+        await fixture.Engine.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(processor.RetryFinal(fixture.First));
+        Assert.False(File.Exists(failed));
+        Assert.Equal(2, ProcessingCoordinator.Ledger(fixture.First).TranscribeAttempts);
+        Assert.True(ProcessingCoordinator.Ledger(fixture.First).HookRan);
+    }
+
+    [Fact]
     public async Task A_completed_second_recording_can_be_retranscribed_while_the_first_is_active()
     {
         await using var fixture = await QueueFixture.CreateAsync();
@@ -129,9 +194,10 @@ public sealed class RecordingQueueTests
         private readonly HttpClient http = new();
         public string First => Path.Combine(root, "recordings", "first");
         public string Second => Path.Combine(root, "recordings", "second");
+        public string ModelPath { get; private set; } = null!;
         public ControlledEngine Engine { get; } = new();
         public ProcessingCoordinator Processor { get; private set; } = null!;
-        public static async Task<QueueFixture> CreateAsync()
+        public static async Task<QueueFixture> CreateAsync(bool modelReady = true)
         {
             var fixture = new QueueFixture();
             var settings = AppSettings.CreateConservative(fixture.root);
@@ -152,7 +218,8 @@ public sealed class RecordingQueueTests
             Directory.CreateDirectory(models.ModelDirectory);
             Directory.CreateDirectory(Path.Combine(fixture.root, "local-runtime"));
             await File.WriteAllBytesAsync(Path.Combine(fixture.root, "local-runtime", "transcribe-cli.exe"), []);
-            await File.WriteAllBytesAsync(models.ModelPath("parakeet"), []);
+            fixture.ModelPath = models.ModelPath(settings.Transcription.Engine);
+            if (modelReady) await File.WriteAllBytesAsync(fixture.ModelPath, []);
             fixture.NextVersion = () => new(() => settings, () => true, new SecretStore(), models, fixture.http,
                 (_, _) => fixture.Engine);
             fixture.Processor = fixture.NextVersion();

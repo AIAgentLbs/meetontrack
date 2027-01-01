@@ -1,0 +1,5 @@
+{% extends "base.html" %}
+{% block main %}
+<h1>{{ error.name }}</h1>
+<p>{{ 'Wait a minute and try again.' if error.code == 429 else error.description }}</p>
+{% endblock %}

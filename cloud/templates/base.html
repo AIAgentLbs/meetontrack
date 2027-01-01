@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ title or 'MeetOnTrack Cloud' }}</title>
+<style>
+body { max-width: 48rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.55 system-ui; color: #192d25; background: white; overflow-wrap: anywhere }
+a,summary { color: #13563d; text-underline-offset: .18em }
+h1,h2 { line-height: 1.25; margin-bottom: .5rem }
+h2 { font-size: 1.25rem }
+section,details { border-top: 1px solid #d6e2db; margin-top: 1.5rem; padding-top: 1rem }
+label { display: grid; gap: .3rem; min-width: 0 }
+input,select,button { padding: .6rem .8rem; font: inherit; max-width: 100%; box-sizing: border-box; border: 1px solid #65796e; border-radius: 2px; background: white; color: inherit }
+input[type=number] { width: 6rem }
+button,summary { cursor: pointer }
+button { background: #13563d; color: white; border-color: #13563d }
+button:hover { background: #093524 }
+.plain { background: white; color: #13563d }
+.plain:hover { background: #edf4f0 }
+input[type=email],input[type=search] { width: 20rem }
+time,small { color: #55685f; font-size: .9rem }
+li time,li small { display: inline-block; margin-right: .75rem }
+li > a { display: block }
+:focus-visible { outline: 3px solid #1268a0; outline-offset: 3px }
+form,.row { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; margin: 1rem 0 }
+form:not(:has([type=email],[name=q],select)) { align-items: center }
+.row form,form p { margin: 0 }
+ul { padding: 0; list-style: none }
+li { padding: .65rem 0; border-bottom: 1px solid #e4ede7 }
+.invoice { display: flex; gap: .5rem 1rem; flex-wrap: wrap; justify-content: space-between }
+[role=alert] { color: #923314 }
+nav { display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; padding-bottom: 1rem; border-bottom: 1px solid #d6e2db }
+nav a:first-child { font-weight: 600; text-decoration: none }
+code { font-size: 1.05em }
+iframe,img,audio { width: 100%; border: 0 }
+iframe { height: 65vh }
+footer { margin-top: 3rem; font-size: .9rem }
+</style>
+<nav><a href="/">MeetOnTrack Cloud</a>
+{% if current_workspace %}
+<a href="/">Meetings</a><a href="/account">Account</a>
+{% if show_members %}<a href="/members">Members</a>{% endif %}
+<a href="/computers">Connected computers</a>
+{% endif %}</nav>
+{% if workspaces|length > 1 %}
+<form method="post" action="/switch-workspace">
+{% if code %}<input type="hidden" name="code" value="{{ code }}">{% endif %}
+<p>Workspace <bdi>{{ workspaces[current_workspace] }}</bdi></p>
+{% for id,owner_email in workspaces.items() if id != current_workspace %}
+<button class="plain" name="workspace" value="{{ id }}">Switch to <bdi>{{ owner_email }}</bdi></button>
+{% endfor %}
+</form>
+{% endif %}
+<main>
+{% block main %}{% endblock %}
+</main>
+{% if hosted %}
+<footer>{% if current_workspace %}<a href="https://meetontrack.com/terms.html">Terms</a>{% else %}By signing in you accept the <a href="https://meetontrack.com/terms.html">Terms</a>.{% endif %}
+<a href="https://meetontrack.com/privacy.html">Privacy</a></footer>
+{% endif %}
+</html>

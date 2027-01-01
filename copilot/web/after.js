@@ -65,7 +65,9 @@ function afterBoard(state, after) {
       // An ask that says a memo question again is that question (the board's own de-duplication in Call).
       if (open && !questions.some(question => callSame(callLine(question.text).rest, callLine(item.text).rest))) put("ask", row(key, item.text, "no_answer", extra));
     } else if (item.category === "INCOMING_QUESTION" || item.category === "OPEN_QUESTION") {
-      put("asked", row(key, item.question || item.text, open ? "no_answer" : "answered", {
+      put("asked", row(key, item.question || item.text, open ? "no_answer" : "answered", !open && item.answer_at ? {
+        quote: item.answer_quote, speaker: item.answer_speaker, at: item.answer_at,
+      } : {
         ...extra, at: item.anchor_at || item.created_at, reply: questionReply(item),
         answerQuote: !open && item.answer_quote !== item.answer ? item.answer_quote : "",
       }, true), !open);
@@ -94,14 +96,15 @@ function afterBoard(state, after) {
 
   const memoLine = !memo ? "" : memo.state === "done" ? t("after.memo_checked") : memo.state === "waiting" ? t("after.memo_waiting")
     : t("after.memo_failed", { reason: afterReason(memo.reason) });
-  return { lanes: Object.values(lanes), memoLine };
+  const sites = journal.filter(item => item.url_source === "web" && !removed.has(`journal:${item.id}`));
+  return { lanes: Object.values(lanes), memoLine, sites };
 }
 
 const AFTER_WAITS = ["draft", "preparing", "showing", "changes"]; // states in which a change still holds the report
 // Once it is being sent nothing can stop it: no Send now, no Do not send.
 const AFTER_ACTIONS = Object.fromEntries(AFTER_WAITS.map(state => [state, ["send_now", "hold"]]));
 Object.assign(AFTER_ACTIONS, { held: ["send_now"], edited: ["send_again"], failed: ["retry"] });
-const AFTER_RESEND = new Set(["email", "telegram", "drive"]); // what Send again and Retry can send; the CRM note stays
+const afterCanResend = row => ["email", "telegram", "drive"].includes(row.channel) || (row.channel === "twenty" && row.can_update);
 const AFTER_RETRY = new Set(["failed", "unknown"]); // Retry resends these; "unknown" says it may already have arrived
 
 // The send block: the headline from the server's send state (the gate), the rules, who gets it, what can be done.
@@ -109,7 +112,7 @@ function afterSend(after) {
   const send = after?.send || { state: "draft" };
   const { state } = send;
   const channels = send.channels || [];
-  const resend = channels.filter(row => AFTER_RESEND.has(row.channel));
+  const resend = channels.filter(afterCanResend);
   // Send again needs a channel it can resend (ruling C11); Retry resends only the failed ones (ruling C9).
   const stuck = state === "edited" ? !resend.length : state === "failed" && !resend.some(row => AFTER_RETRY.has(row.status));
   // The pause is over: the report goes within seconds and a Hold can no longer stop it (final review I1).
@@ -189,7 +192,8 @@ setInterval(() => document.body.dataset.view === "after" && void afterFetch(), A
 
 // The server's codes are not for people: busy and a Hold that came too late have their own lines, any other refusal
 // is the generic one.
-const afterFailed = error => (error.message === "busy" ? t("after.busy") : error.message === "sending" ? t("after.sending")
+const afterFailed = error => (error.message === "meeting_changed" ? t("status.error.meeting_changed")
+  : error.message === "busy" ? t("after.busy") : error.message === "sending" ? t("after.sending")
   : error.status ? t("error.generic") : plainError(error));
 
 // Send again and Retry run as one delivery job: wait for it, as the archive's resend does, and say why it did not go.
@@ -199,7 +203,10 @@ async function afterJob(job) {
     await new Promise(resolve => setTimeout(resolve, AFTER_JOB_MS));
     job = (await getJSON("/api/delivery/job")).job;
   }
-  if (job?.request_id !== id || !job.error) return "";
+  if (job?.request_id !== id) return "";
+  if (job.report?.twenty_status === "failed") return t("after.ch.failed_plain", { channel: t("after.channel.twenty") });
+  if (!job.error) return "";
+  if (job.error === "meeting_changed") return t("status.error.meeting_changed");
   return t(job.error === "report_not_ready" ? "after.not_ready" : "error.generic");
 }
 
@@ -381,13 +388,21 @@ function afterSendBlock(after, send) {
     if (action === "send_now") row.append(afterButton(t("after.send_now"), "", "send_now", () => void afterPost("send_now", "/api/after/send", {}, true)));
     if (action === "hold") row.append(afterButton(t("after.hold"), "ql", "hold", () => void afterPost("hold", "/api/after/hold")));
     if (action === "send_again") {
-      nodes.push(textNode("p", "after-again", t("after.send_again_note")));
+      if (channels.some(item => ["email", "telegram"].includes(item.channel))) {
+        nodes.push(textNode("p", "after-again", t("after.send_again_note")));
+      }
       row.append(afterButton(t("after.send_again"), "", "send_again", () => void afterPost("send_again", "/api/after/send-again", {}, true)));
     }
     if (action === "retry") {
       // Retry resends only what failed (ruling C9).
-      const channels = after.send.channels.filter(item => AFTER_RETRY.has(item.status) && AFTER_RESEND.has(item.channel)).map(item => item.channel);
-      row.append(afterButton(t("after.retry"), "", "retry", () => void afterPost("retry", "/api/after/send-again", { channels }, true)),
+      const retry = channels.filter(item => AFTER_RETRY.has(item.status) && afterCanResend(item));
+      const destinations = after.send.destinations;
+      const targets = retry.filter(item => destinations?.[item.channel]).map(item => item.channel === "telegram" && !item.to
+        ? t("after.to.telegram_me") : t(`after.to.${item.channel}`, { to: item.to }));
+      // The recipients line above names them already until something went.
+      if (targets.length && afterWent(after)) nodes.push(textNode("p", "to", t("after.to", { list: targets.join(", ") })));
+      const body = { channels: retry.map(item => item.channel), destinations };
+      row.append(afterButton(t("after.retry"), "", "retry", () => void afterPost("retry", "/api/after/send-again", body, true)),
         afterButton(t("after.channel_settings"), "ql", "settings", openDeliverySettings));
     }
   }
@@ -481,7 +496,7 @@ function renderAfter(state) {
   const head = textNode("h3", "", t("after.board"));
   head.id = "after-board-title";
   afterReplace($("after-board"), [head, textNode("p", "board-head", [t(note), board.memoLine].filter(Boolean).join(" ")),
-    ...board.lanes.map(afterLane)]);
+    ...productSites(board.sites), ...board.lanes.map(afterLane)]);
 }
 
 addEventListener("DOMContentLoaded", () => {

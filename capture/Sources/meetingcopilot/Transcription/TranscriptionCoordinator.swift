@@ -39,6 +39,7 @@ actor TranscriptionCoordinator {
 
     private var queue: [URL] = []
     private var draining = false
+    private var resumeAfterDrain: URL?
     private var engine: TranscriptionEngine?
     /// The choice `engine` was built for, so a changed choice gets a new one.
     private var engineChoice: STTChoice?
@@ -65,9 +66,19 @@ actor TranscriptionCoordinator {
         statusHandler = handler
     }
 
+    /// A directory scan can name the same folder through another path (/private/var, a linked root).
+    private func isQueued(_ dir: URL) -> Bool {
+        let path = dir.resolvingSymlinksInPath().path
+        return queue.contains { $0.resolvingSymlinksInPath().path == path }
+    }
+
     /// Queue a finished session. With transcription disabled in config, the
     /// on_stop hook still fires — it just gets an untranscribed folder.
     func enqueue(_ sessionDir: URL) {
+        // On wake the network's pending scan can reach the same recording first.
+        guard !isQueued(sessionDir),
+              !FileManager.default.fileExists(atPath: sessionDir.appendingPathComponent("transcript.json").path)
+        else { return }
         guard Config.transcriptionEnabled() else {
             Task(priority: .background) {
                 do { try await archiveRecordingOnly(sessionDir) }
@@ -93,8 +104,10 @@ actor TranscriptionCoordinator {
     /// oldest-first is a name sort.
     func resumePending(root: URL) {
         guard Config.transcriptionEnabled() else { return }
+        // A network return can precede the active request reporting that it was offline.
+        if draining { resumeAfterDrain = root }
         let pending = Self.pendingSessions(in: root)
-        for dir in pending where !queue.contains(dir) {
+        for dir in pending where !isQueued(dir) {
             queue.append(dir)
         }
         if !pending.isEmpty {
@@ -144,9 +157,11 @@ actor TranscriptionCoordinator {
     }
 
     private func drain() async {
-        while !queue.isEmpty {
-            let dir = queue.removeFirst()
-            publish(.transcribing(session: dir.lastPathComponent, queued: queue.count))
+        var hadDeferral = false
+        while let dir = queue.first {
+            // Keep the active folder visible to both enqueue and resumePending across awaits.
+            defer { queue.removeFirst() }
+            publish(.transcribing(session: dir.lastPathComponent, queued: queue.count - 1))
             do {
                 try await transcribeAndAnnounce(dir)
             } catch let busy as SessionClaim.Busy {
@@ -157,6 +172,7 @@ actor TranscriptionCoordinator {
                 // next `resumePending` offers it again once the owner is done.
                 log(dir, "\(busy)")
             } catch let deferred as TranscriptionDeferred {
+                hadDeferral = true
                 recordDeferred(deferred, for: dir)
             } catch {
                 log(dir, "transcription failed: \(error)")
@@ -165,8 +181,14 @@ actor TranscriptionCoordinator {
             }
         }
         await releaseEngine()
-        publish(lastFailure.map { .failed(session: $0) } ?? .idle)
         draining = false
+        let root = resumeAfterDrain
+        resumeAfterDrain = nil
+        if hadDeferral, let root {
+            resumePending(root: root)
+            if draining { return }
+        }
+        publish(lastFailure.map { .failed(session: $0) } ?? .idle)
         // An enqueue that landed between the loop exiting and the release
         // finishing would otherwise sit until the next enqueue.
         drainIfIdle()
@@ -296,6 +318,7 @@ actor TranscriptionCoordinator {
 
         if gaveUp {
             fields[SessionState.Key.transcriptionFailed] = "\(error)"
+            fields.updateValue(nil, forKey: SessionState.Key.transcriptionDeferred)
             SessionState.update(dir, with: fields)
             log(dir, permanent
                 ? "giving up: \(error) — retrying cannot change this"
@@ -370,13 +393,27 @@ actor TranscriptionCoordinator {
         try SessionClaim.acquire(dir, stage: .transcribe)
         defer { SessionClaim.release(dir) }
 
+        do {
+            return try await runEngine(dir, override: override)
+        } catch let deferred as TranscriptionDeferred {
+            let config = Config.current()
+            let selected = override?.engine ?? (STTChoice.stored(in: config)?["engine"] as? String)
+            guard selected == CloudSpeech.id, !Task.isCancelled,
+                  let local = STTChoice.localFallback(in: config), case .ready = STTRuntime.check(local)
+            else { throw deferred }
+            log(dir, "\(deferred.reason) \(CloudSpeech.id) → \(local.model)")
+            return try await runEngine(dir, override: local)
+        }
+    }
+
+    private func runEngine(_ dir: URL, override: STTChoice?) async throws -> Bool {
         var meta = try SessionMeta.read(from: dir)
         let originals = meta.tracks.map { dir.appendingPathComponent($0.file) }
-        let (engine, choice) = try await preparedEngine(override: override)
-        // Before any audio goes to the engine: zeros are a capture failure.
+        // A silent capture cannot be fixed by choosing a speech model.
         if Self.capturedNothing(originals) {
             throw NoAudioCaptured()
         }
+        let (engine, choice) = try await preparedEngine(override: override)
 
         var audioDirectory = dir
         var cleaned: OfflineEchoAudio.Result?
@@ -467,6 +504,9 @@ actor TranscriptionCoordinator {
         guard emptyTracksFor != nil || merged.contains(where: {
             !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }) else {
+            if engine.name == CloudSpeech.id {
+                throw TranscriptionDeferred(kind: .unavailable, reason: CloudSpeech.unavailable)
+            }
             throw EmptyTranscript()
         }
 
@@ -685,7 +725,7 @@ actor TranscriptionCoordinator {
         guard case .ready(let choice) = resolution else {
             throw TranscriptionDeferred(resolution)!
         }
-        if let engine, engineChoice == choice { return (engine, choice) }
+        if let engine, engineChoice == choice, choice.engine != CloudSpeech.id { return (engine, choice) }
         await releaseEngine()
         let engine = try STTRuntime.engine(for: choice)
         try await engine.prepare()

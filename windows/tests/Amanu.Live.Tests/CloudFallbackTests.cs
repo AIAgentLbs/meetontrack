@@ -5,19 +5,21 @@ using Xunit;
 
 namespace Amanu.Live.Tests;
 
-/// <summary>MEETONTRACK-254: a failed cloud says so and a stuck engine ends in a failure.</summary>
+/// <summary>MEETONTRACK-254, MEETONTRACK-260: a failed or stalled cloud can fall back to a ready local engine.</summary>
 public sealed class CloudFallbackTests
 {
-    [Fact]
-    public async Task Cloud_failure_publishes_and_logs_the_local_fallback()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Cloud_failure_publishes_and_logs_the_local_fallback(bool timeout)
     {
         await WithCoordinatorAsync(new Engine("parakeet", hang: false), async (processor, audio) =>
         {
             var statuses = new List<ProcessingStatus>();
             processor.StatusChanged += (_, status) => statuses.Add(status);
             var transcript = await processor.RunPlanAsync(new EnginePlan("assemblyai", "parakeet", null), audio,
-                _ => new Engine("assemblyai", hang: false, fail: true), AppSettings.CreateConservative(audio.Directory),
-                TimeSpan.FromMinutes(1), CancellationToken.None);
+                _ => new Engine("assemblyai", hang: timeout, fail: !timeout), AppSettings.CreateConservative(audio.Directory),
+                TimeSpan.FromMilliseconds(200), CancellationToken.None);
             Assert.Equal("parakeet", transcript.Engine);
             var fallback = Assert.Single(statuses);
             Assert.Equal("transcribing", fallback.Stage);
@@ -26,6 +28,38 @@ public sealed class CloudFallbackTests
             var log = await File.ReadAllTextAsync(Path.Combine(audio.Directory, "transcribe.log"));
             Assert.Contains("assemblyai → parakeet", log);
             Assert.Contains("transcribing on this computer", log);
+        });
+    }
+
+    [Fact]
+    public async Task Cloud_timeout_without_a_local_model_still_offers_Finish()
+    {
+        await WithCoordinatorAsync(new Engine("local", hang: false), async (processor, audio) =>
+        {
+            var stalled = await Assert.ThrowsAsync<TimeoutException>(() => processor.RunPlanAsync(
+                new EnginePlan("assemblyai", null, null), audio, name => new Engine(name, hang: true),
+                AppSettings.CreateConservative(audio.Directory), TimeSpan.FromMilliseconds(200), CancellationToken.None));
+            Assert.Contains("Press Finish", stalled.Message);
+        });
+    }
+
+    [Fact]
+    public async Task Subscriber_failures_fall_back_or_defer_without_spending_an_attempt()
+    {
+        await WithCoordinatorAsync(new Engine("whisper", hang: false), async (processor, audio) =>
+        {
+            var settings = AppSettings.CreateConservative(audio.Directory);
+            var plan = new EnginePlan(CloudSpeech.Id, "whisper", null);
+            var transcript = await processor.RunPlanAsync(plan, audio,
+                _ => throw new ProcessingFailure(FailureKind.Environmental, CloudSpeech.Exhausted),
+                settings, TimeSpan.FromMinutes(1), CancellationToken.None);
+            Assert.Equal("whisper", transcript.Engine);
+            foreach (var error in new Exception[] { new TimeoutException(), new ProcessingFailure(FailureKind.Recording, "error") })
+            {
+                var deferred = await Assert.ThrowsAsync<ProcessingFailure>(() => processor.RunPlanAsync(
+                    plan with { Local = null }, audio, _ => throw error, settings, TimeSpan.FromMinutes(1), CancellationToken.None));
+                Assert.Equal(FailureKind.Environmental, deferred.Kind);
+            }
         });
     }
 

@@ -39,6 +39,7 @@ struct STTOptions: ParsableCommand {
     @Flag(help: "Ask the model hosts again instead of using the day-old cache.") var refresh = false
 
     func run() throws {
+        InterfaceLanguage.adoptFromSystem()
         ModelHub.offlineMode = true
         let refresh = refresh
         let options = try runBlocking { await STTCatalog.options(refresh: refresh).sendable }
@@ -128,6 +129,7 @@ struct STTCheck: ParsableCommand {
     @Flag(help: "Print JSON (the only output format).") var json = false
 
     func run() throws {
+        InterfaceLanguage.adoptFromSystem()
         ModelHub.offlineMode = true
         let override = try speech.choice()
         let result = try runBlocking { await Self.check(override).sendable }
@@ -154,6 +156,15 @@ struct STTCheck: ParsableCommand {
         step("choice", true, "\(STTCatalog.engineName(choice.engine)) \(STTCatalog.displayName(choice.model, in: .english)), "
              + "language \(choice.language)")
 
+        // The account check does not spend subscriber time on a silent clip.
+        if choice.engine == CloudSpeech.id {
+            let reason = await CloudSpeech.load()?.reason() ?? CloudSpeech.unavailable
+            out["ok"] = reason.isEmpty
+            out["error"] = reason
+            out["steps"] = steps
+            out["model_used_name"] = CloudSpeech.label
+            return out
+        }
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("meetontrack-stt-check-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }

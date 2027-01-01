@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Threading.Channels;
 using Amanu.Core.Configuration;
 using Amanu.Core.Processing;
+using Amanu.Core.Sessions;
 using static Amanu.Core.Localization.Localized;
 
 namespace Amanu.App;
@@ -61,7 +62,8 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
         SecretStore secrets,
         ModelManager models,
         HttpClient httpClient,
-        Func<string, AppSettings, ITranscriptionEngine>? localEngineFactory = null)
+        Func<string, AppSettings, ITranscriptionEngine>? localEngineFactory = null,
+        Func<AppSettings>? dispatchSettings = null)
     {
         this.settings = settings;
         this.configReadable = configReadable;
@@ -69,7 +71,7 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
         this.models = models;
         this.httpClient = httpClient;
         this.localEngineFactory = localEngineFactory;
-        languageModels = new LanguageModels(httpClient, secrets, settings);
+        languageModels = new LanguageModels(httpClient, secrets, dispatchSettings ?? settings);
     }
 
     public event EventHandler<ProcessingStatus>? StatusChanged;
@@ -168,6 +170,32 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
         var summaryPending = current.Summary.Enabled && (!Has(directory, "summary.md") || Has(directory, "summary.stale"))
                              && !Has(directory, "summary.failed") && !Has(directory, "summary.off");
         return namesPending || summaryPending || !ReadLedger(directory).HookRan;
+    }
+
+    internal bool RetryFinal(string directory)
+    {
+        var current = settings();
+        if (!configReadable() || !current.Transcription.Enabled || !Path.IsPathFullyQualified(directory)) return false;
+        directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(current.RecordingsDirectory));
+        if (!string.Equals(Path.GetDirectoryName(directory), root, StringComparison.OrdinalIgnoreCase)
+            || Path.GetFileName(directory).StartsWith('.') || !Has(directory, "meta.json")
+            || File.GetAttributes(directory).HasFlag(FileAttributes.ReparsePoint)) return false;
+
+        var plan = TranscriptionPlan(directory, current);
+        lock (queueLock)
+        {
+            if (closed || preparing.Contains(directory) || queued.Contains(directory)
+                || Has(directory, ".recording.json") || Has(directory, "transcript.json") || Has(directory, "transcribe.off"))
+                return false;
+            SessionStore.SetTranscriptionDeferred(directory, plan.Missing);
+            if (!plan.Usable) return false;
+            // One more pass, preserving the attempt ledger, speech choice and hook state.
+            File.Delete(Path.Combine(directory, "transcribe.failed"));
+            queued.Add(directory);
+        }
+        Announce(directory);
+        return true;
     }
 
     public void Enqueue(string sessionDirectory)
@@ -404,6 +432,13 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
         Publish(directory, "complete", T($"Finished {title}", $"Готово: {title}"), false);
     }
 
+    private EnginePlan TranscriptionPlan(string directory, AppSettings current)
+    {
+        var engine = ReadText(directory, "transcribe.engine") ?? current.Transcription.Engine;
+        return EngineResolver.Plan(engine, current.Transcription.Cloud, current.Transcription.LocalEngine,
+            provider => provider == CloudSpeech.Id ? CloudSpeech.Connected(current) : !string.IsNullOrWhiteSpace(secrets.Get(provider)), models.IsReady);
+    }
+
     /// <returns>Whether there is now a transcript.</returns>
     private async Task<bool> TranscribeAsync(string directory, string title, ProcessingLedger ledger, CancellationToken cancellationToken)
     {
@@ -416,9 +451,8 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
             return false;
         }
 
-        var engine = ReadText(directory, "transcribe.engine") ?? current.Transcription.Engine;
-        var plan = EngineResolver.Plan(engine, current.Transcription.Cloud, current.Transcription.LocalEngine,
-            provider => !string.IsNullOrWhiteSpace(secrets.Get(provider)), models.IsReady);
+        var plan = TranscriptionPlan(directory, current);
+        SessionStore.SetTranscriptionDeferred(directory, plan.Missing);
         if (!plan.Usable)
         {
             await DeferAsync(directory, "transcribe.deferred", plan.Missing!, cancellationToken).ConfigureAwait(false);
@@ -434,6 +468,8 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
                 transcript = transcript with { Segments = TranscriptEchoFilter.Filter(transcript.Segments) };
             if (transcript.Segments.All(segment => string.IsNullOrWhiteSpace(segment.Text)))
             {
+                if (transcript.Engine == CloudSpeech.Id)
+                    throw new ProcessingFailure(FailureKind.Environmental, EngineResolver.CloudUnavailable);
                 await GiveUpAsync(directory, T("No speech was heard in this recording.", "В записи не слышно речи."), cancellationToken).ConfigureAwait(false);
                 return false;
             }
@@ -501,7 +537,7 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
 
     /// <summary>
     /// The cloud first when the plan has one, and this computer's model only when
-    /// the cloud could not be reached or was busy — for this session alone. Each
+    /// the cloud could not be reached, was busy or timed out — for this session alone. Each
     /// engine gets <paramref name="limit"/>; past it a <see cref="TimeoutException"/>
     /// says the transcription did not finish.
     /// </summary>
@@ -512,13 +548,24 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
         {
             try
             {
-                return await WatchedAsync(createCloud(cloud), audio, limit, cancellationToken).ConfigureAwait(false);
+                var result = await WatchedAsync(createCloud(cloud), audio, limit, cancellationToken).ConfigureAwait(false);
+                if (cloud == CloudSpeech.Id && result.Segments.All(segment => string.IsNullOrWhiteSpace(segment.Text)))
+                    throw new ProcessingFailure(FailureKind.Environmental, EngineResolver.CloudUnavailable);
+                return result;
             }
-            catch (ProcessingFailure failure) when (plan.Local is not null && failure.Kind != FailureKind.Recording)
+            catch (Exception failure) when (!cancellationToken.IsCancellationRequested &&
+                (cloud == CloudSpeech.Id || (plan.Local is not null &&
+                    failure is TimeoutException or ProcessingFailure { Kind: not FailureKind.Recording })))
             {
+                // A cloud failure never consumes a recording attempt, including a watchdog timeout.
+                var reason = cloud == CloudSpeech.Id && failure is not ProcessingFailure { Kind: FailureKind.Environmental }
+                    ? EngineResolver.CloudUnavailable : failure.Message;
+                if (plan.Local is null)
+                    throw new ProcessingFailure(FailureKind.Environmental, reason);
+                // shortcut: an accepted cloud job may still finish and incur a charge, reconcile its ID when job tracking is added.
                 var message = T("Cloud transcription failed, transcribing on this computer…", "Облачная расшифровка не удалась, расшифровываю на этом компьютере…");
                 await File.AppendAllTextAsync(Path.Combine(audio.Directory, "transcribe.log"),
-                    $"{DateTimeOffset.UtcNow:O} {cloud} → {plan.Local}: {failure.Message}{Environment.NewLine}" +
+                    $"{DateTimeOffset.UtcNow:O} {cloud} → {plan.Local}: {reason}{Environment.NewLine}" +
                     $"{DateTimeOffset.UtcNow:O} {message}{Environment.NewLine}", cancellationToken).ConfigureAwait(false);
                 Publish(audio.Directory, "transcribing", message, true);
             }
@@ -562,9 +609,14 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
 
     public ITranscriptionEngine CreateCloud(string provider, AppSettings current, bool cache)
     {
+        var expected = MeetingLanguages.Expected(current.Transcription.Language);
+        if (provider == CloudSpeech.Id)
+        {
+            var cloud = CloudSpeech.Load(current) ?? throw new ProcessingFailure(FailureKind.Environmental, EngineResolver.CloudUnavailable);
+            return new AssemblyAiTranscriptionEngine(cloud, expected, cache);
+        }
         var key = secrets.Get(provider) ?? throw new ProcessingFailure(FailureKind.Environmental,
             T($"{EngineResolver.DisplayName(provider)} needs a key.", $"Для {EngineResolver.DisplayName(provider)} нужен ключ."));
-        var expected = MeetingLanguages.Expected(current.Transcription.Language);
         return provider switch
         {
             "openai" => new OpenAiTranscriptionEngine(httpClient, key, current.Transcription.OpenAi.Model, MeetingLanguages.Pin(expected), cache),
@@ -617,7 +669,9 @@ public sealed class ProcessingCoordinator : IAsyncDisposable
     private async Task<bool> SummarizeAsync(string directory, CancellationToken cancellationToken)
     {
         var current = settings();
-        if (MeetingEgress.Route(EgressPurpose.Summary, current) is null)
+        // A pending opt-in must defer like any missing model, never leave a permanent summary.off.
+        if (MeetingEgress.Route(EgressPurpose.Summary, current) is null &&
+            !(current.Summary.Enabled && current.Summary.WindowsUseChoice))
         {
             if (!Has(directory, "summary.md"))
                 await AtomicFiles.WriteTextAsync(Path.Combine(directory, "summary.off"), "disabled", cancellationToken).ConfigureAwait(false);

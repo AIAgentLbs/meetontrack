@@ -1,4 +1,5 @@
 using Amanu.Core.Configuration;
+using Amanu.Core.Processing;
 
 namespace Amanu.Core.Tests;
 
@@ -27,6 +28,24 @@ public sealed class SetupChoiceTests
         var choice = SetupChoice.Read(enabled, engine, "assemblyai", "parakeet");
         Assert.Equal(cloud, choice.Cloud);
         Assert.Equal(local, choice.Local);
+    }
+
+    [Fact]
+    public void Subscriber_choice_uses_the_configured_local_model_only_when_enabled()
+    {
+        const string cloud = TranscriptionSettings.MeetOnTrackCloud;
+        var settings = new TranscriptionSettings();
+        new SetupChoice(true, true, cloud, "whisper").ApplyTo(settings);
+        var choice = SetupChoice.Read(settings.Enabled, settings.Engine, settings.Cloud, settings.LocalEngine);
+        Assert.Equal(cloud, choice.Provider);
+        Assert.Equal("MeetOnTrack Cloud", EngineResolver.DisplayName(choice.Provider));
+        Assert.Equal(new EnginePlan(cloud, "whisper", null),
+            EngineResolver.Plan(choice.Engine, choice.Provider, choice.LocalEngine, _ => true, _ => true));
+        Assert.Equal(new EnginePlan(null, "whisper", null),
+            EngineResolver.Plan(choice.Engine, choice.Provider, choice.LocalEngine, _ => false, _ => true));
+        var disconnected = EngineResolver.Plan(cloud, choice.Provider, choice.LocalEngine, _ => false, _ => true);
+        Assert.False(disconnected.Usable);
+        Assert.Equal(EngineResolver.CloudUnavailable, disconnected.Missing);
     }
 
     [Fact]

@@ -143,9 +143,18 @@ class ShortRecordingTests(unittest.TestCase):
         self.assertEqual(set(rows), {"words", "note", "recovered", "offline", "split", "sent", "draft", "receipt"})
         self.assertFalse(any(wait and wait["state"] == "retrying" for wait in rows.values()))
         self.assertEqual(rows["words"], {"state": "missing", "reason": "final_transcript"})
-        issues = {item["meeting_id"]: item["final_wait"] for item in self.archive.delivery_health()["undelivered"]}
-        self.assertEqual(issues, {"words": rows["words"]})
+        # The recorder threw the 18 seconds away itself: kept in the library, not a delivery problem.
+        self.assertEqual(self.archive.delivery_health()["undelivered"], [])
         self.assertEqual(self.archive.final_retries_due(), [])
+
+    def test_only_a_long_or_manual_call_without_its_recording_is_a_delivery_problem(self):
+        began = (datetime.now(timezone.utc) - timedelta(weeks=2, minutes=40)).isoformat()
+        words = {"segments": [{"text": "Hi"}]}
+        self.discarded("short", **words)
+        self.discarded("manual", "manual", **words)
+        self.discarded("long", started_at=began, **words)
+        self.assertEqual({item["meeting_id"] for item in self.archive.delivery_health()["undelivered"]},
+                         {"manual", "long"})
 
     def test_short_raw_auto_session_is_hidden_without_deleting_audio(self):
         directory = self.recordings / "raw"

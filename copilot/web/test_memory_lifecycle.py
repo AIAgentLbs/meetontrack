@@ -176,6 +176,16 @@ class MemoryLifecycleTests(unittest.TestCase):
                 self.assertEqual(server.state_payload()["frames"][0]["id"], "new")
                 self.assertEqual(snap.call_count, 2)
 
+    def test_idle_snapshot_only_snaps_calls_in_view_with_their_earlier_frames(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        frames = server.MeetingFrames(root / "frames.json")
+        frames.items = [{"meeting_id": "old"}, {"meeting_id": "recent", "visual_text": "Lina Mossvale"}]
+        frames.items.extend({"meeting_id": "recent", "speaker": "Lin Mossval",
+                             "speaker_confidence": "visual-active-speaker"} for _ in range(120))
+        with patch.object(server, "snap_zoom_speakers", wraps=server.snap_zoom_speakers) as snap:
+            self.assertEqual(frames.snapshot()[0]["speaker"], "Lina Mossvale")
+        self.assertEqual(len(snap.call_args.args[0]), 121)
+
     def test_idle_history_still_detects_recorder_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -256,6 +266,48 @@ class MemoryLifecycleTests(unittest.TestCase):
                 (root / "one.json").write_text(json.dumps({"meeting_id": "one", "segments": [{"source": "system", "timestamp": "2026-10-05T10:00:00Z", "text": "Recovered tail"}]}))
                 state.refresh()
                 self.assertEqual(state.snapshot()["segments"][0]["text"], "Recovered tail")
+
+    def test_live_self_name_invalidates_attribution_without_rereading_unchanged_files(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
+        state = server.TranscriptState(root / "live.json")
+        state.meeting_id, state.recording_dir, state.meeting = "one", str(root), "Zoom"
+        state.segments = [{"source": "system", "text": "Hi"}]
+        frames = server.MeetingFrames(root / "frames.json")
+        frames.items = [{"meeting_id": "one", "participant_platform": "zoom", "participant_labels": ["Tavi Quill"]}] * 2
+        path = root / "speakers.json"
+        path.write_text('{"speakers":{}}')
+        meeting = archive.archive_root / "one/meeting.json"
+        server._atomic_json(meeting, {"segments": []})
+        reads = []
+        read = Path.read_text
+
+        def counted(file, *args, **kwargs):
+            if file in (path, meeting):
+                reads.append(file)
+            return read(file, *args, **kwargs)
+
+        with patch.multiple(server, TRANSCRIPT=state, FRAMES=frames, ARCHIVE=archive,
+                            ANNOTATED_CACHE=server.AnnotationCache(), TRANSLATIONS=LiveTranslation()), \
+                patch.object(Path, "read_text", counted):
+            def poll():
+                snapshot = server.annotated_snapshot()
+                archive.display_title(snapshot, frames=frames.items)
+                return snapshot["segments"][0].get("speaker")
+
+            self.assertEqual(poll(), "Tavi Quill")
+            reads.clear()
+            for _ in range(5):
+                poll()
+            self.assertEqual(reads, [])
+            path.write_text('{"speakers":{"me":{"name":"Tavi Quill"}}}')
+            self.assertFalse(poll())
+            self.assertEqual(reads.count(path), 1)
+            reads.clear()
+            state.revision += 1
+            server._atomic_json(meeting, {"segments": [], "speaker_revision": 1})
+            self.assertFalse(poll())
+            self.assertEqual(reads, [meeting])
 
     def test_annotations_are_not_recomputed_for_unchanged_input(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -19,6 +19,7 @@ enum STTCatalog {
     static func engineName(_ id: String) -> String {
         switch id {
         case STTChoice.localEngine: return "FluidAudio"
+        case CloudSpeech.id: return CloudSpeech.label
         case "assemblyai": return "AssemblyAI"
         case "openai": return "OpenAI"
         default: return id
@@ -119,18 +120,23 @@ enum STTCatalog {
         var fetch: Fetcher
         var openAIKey: String?
         var assemblyAIKey: String?
+        var cloudReason: String? = nil
     }
 
     static func options(refresh: Bool) async -> [String: Any] {
         Config.migrateLegacySpeechChoice()
         let stored = STTChoice.stored(in: Config.current())
+        var reason: String?
+        if CloudSpeech.account != nil {
+            reason = await CloudSpeech.load()?.reason() ?? CloudSpeech.unavailable
+        }
         var result = await options(Inputs(
             stored: stored,
             resolution: STTRuntime.resolve(stored: stored),
             localModels: Platform.supportsLocalModels,
             fetch: Fetcher(cache: Fetcher.defaultCache, refresh: refresh),
             openAIKey: Config.openAIKey(),
-            assemblyAIKey: Config.assemblyAIKey()))
+            assemblyAIKey: Config.assemblyAIKey(), cloudReason: reason))
         guard stored == nil else { return result }
         // The one installed model's language may only now be known (its
         // model card was just read), which completes the carried-over choice.
@@ -160,6 +166,15 @@ enum STTCatalog {
     static func options(_ inputs: Inputs) async -> [String: Any] {
         let local = await fluidAudio(inputs)
         let openAI = await openAI(inputs)
+        var engines = [local, assemblyAI(inputs), openAI]
+        var resolution = inputs.resolution
+        if let cloud = managedCloud(reason: inputs.cloudReason) {
+            engines.append(cloud)
+            let reason = inputs.cloudReason ?? ""
+            if inputs.stored?["engine"] as? String == CloudSpeech.id, !reason.isEmpty {
+                resolution = .unavailable(reason)
+            }
+        }
         return [
             "contract": contract,
             "generated_at": ISO8601DateFormatter().string(from: Date()),
@@ -170,11 +185,11 @@ enum STTCatalog {
             ],
             "choice": [
                 "stored": inputs.stored.map { $0 as Any } ?? NSNull(),
-                "state": inputs.resolution.state,
-                "reason": inputs.resolution.reason,
-                "name_parts": choiceName(inputs.stored, engines: [local, openAI]),
+                "state": resolution.state,
+                "reason": resolution.reason,
+                "name_parts": choiceName(inputs.stored, engines: engines),
             ],
-            "engines": [local, assemblyAI(inputs), openAI],
+            "engines": engines,
         ]
     }
 
@@ -438,6 +453,15 @@ enum STTCatalog {
             "available": true, "reason": "", "source_url": "",
             "benchmarks": [[String: Any]](),
         ].merging(named(nameParts(id, languages: nil, provided: provided))) { $1 }
+    }
+
+    static func managedCloud(reason: String?) -> [String: Any]? {
+        guard let reason else { return nil }
+        var cloud = engineBase(id: CloudSpeech.id, label: CloudSpeech.label, kind: "cloud",
+                               available: reason.isEmpty, reason: reason, needsKey: false, hasKey: nil, modelEntry: "list")
+        cloud["managed"] = true
+        cloud["models"] = [cloudModel(id: CloudSpeech.label, final: true, speakers: true)]
+        return cloud
     }
 
     static func assemblyAI(_ inputs: Inputs) -> [String: Any] {

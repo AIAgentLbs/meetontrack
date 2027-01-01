@@ -10,6 +10,7 @@ import threading
 from datetime import datetime
 
 from archive import _atomic_json, _json
+from respell import original_segments, respell_segments
 
 WINDOW = 14000  # transcript characters per analysis: the live analysis window
 
@@ -51,8 +52,10 @@ def chunk_key(segments: list[dict]) -> str:
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
 
 
-def transcript_signature(segments: list[dict]) -> str:
+def transcript_signature(segments: list[dict], detail=None) -> str:
     """The final transcript a rebuild read: a rebuild done for another one is pending again."""
+    # Older rebuilds signed the participant spelling. Reproduce it without the user's glossary.
+    segments = respell_segments(detail, original_segments(segments))
     return chunk_key([item for item in segments if not item.get("provisional")])
 
 

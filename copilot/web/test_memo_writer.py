@@ -318,6 +318,12 @@ class SourceTests(unittest.TestCase):
         self.assertEqual([s["text"] for s in past_reports(archive, {**WORDS, "names": []}, BEFORE)],
                          ["Agreed the scope"])
 
+    def test_an_email_only_archive_keeps_title_matching(self):
+        archived(self.root, "m1", "Pilot review Example", "2026-11-20T09:00:00+01:00")
+        (self.root / "m1/participants.json").write_text('{"participants":[{"email":"lumi@example.test"}]}')
+        archive = FakeArchive(self.root, {"m1": ["Agreed the scope"]})
+        self.assertEqual([s["text"] for s in past_reports(archive, WORDS, BEFORE)], ["Agreed the scope"])
+
     def test_past_reports_by_participants_then_title(self):
         archived(self.root, "m1", "m1-title catch-up", "2026-11-20T09:00:00+01:00", ["Anna  Petrova"])
         archived(self.root, "m2", "m2-title Pilot review Example", "2026-11-10T09:00:00Z")

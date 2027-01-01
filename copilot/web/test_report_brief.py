@@ -9,6 +9,33 @@ from archive import MeetingArchive
 
 
 class ReportBriefTests(unittest.TestCase):
+    def test_microphone_wins_by_speech_including_unlabelled_lines(self):
+        detail = {"transcript": [{"source": "microphone", "text": "a" * 80},
+                                 {"source": "system", "speaker": "Tavi Quill", "text": "b" * 20}]}
+        self.assertEqual(MeetingArchive._front_participants(detail)[1], "Я")
+        detail["speaker_names"] = {"self": "Lina Mossvale"}
+        self.assertEqual(MeetingArchive._front_participants(detail)[1], "Lina Mossvale")
+        detail["transcript"][0].update(speaker="Orin Ashbell", speaker_identity="manual")
+        self.assertEqual(MeetingArchive._front_participants(detail)[1], "Orin Ashbell")
+
+    def test_unnamed_shared_and_inferred_remote_speech_cannot_name_the_leader(self):
+        voice = {"source": "system", "voice_id": "remote-1", "text": "a" * 80}
+        guest = {"source": "system", "speaker": "Tavi Quill", "text": "b" * 20}
+        for line in (voice, dict(voice, speaker="Собеседник 1"), dict(voice, speaker="Lina Mossvale / Orin Ashbell"),
+                     dict(voice, speaker="Lina Mossvale", speaker_identity="unverified"),
+                     dict(voice, speaker="Lina Mossvale", speaker_confidence="calendar-one-on-one"),
+                     dict(voice, speaker="Lina Mossvale", speaker_confidence="zoom-room-host")):
+            with self.subTest(line=line):
+                detail = {"transcript": [line, guest], "frames": [{"participant_platform": "zoom",
+                          "participant_labels": ["Lina Mossvale", "Orin Ashbell"]}] * 2}
+                self.assertEqual(MeetingArchive._front_participants(detail)[1], "Не определен по записи")
+        lines = [dict(voice, speaker="Lina Mossvale"), dict(guest, voice_id="remote-1")]
+        self.assertEqual(MeetingArchive._front_participants({"transcript": lines})[1], "Не определен по записи")
+        lines[1]["voice_id"] = "remote-2"
+        self.assertEqual(MeetingArchive._front_participants({"transcript": lines})[1], "Lina Mossvale")
+        lines[1]["text"] = "b" * 80
+        self.assertEqual(MeetingArchive._front_participants({"transcript": lines})[1], "Не определен по записи")
+
     def test_report_discloses_crossing_and_unassigned_content(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -10,14 +10,16 @@ async function main() {
     if (!nodes.has(id)) nodes.set(id, {value:'', checked:false, hidden:false, disabled:false,
       dataset:{}, events:{}, files:[], textContent:'',
       addEventListener(type, fn) { this.events[type] = fn; },
-      replaceChildren(...children) { this.children = children; },
+      children:[], append(child) { this.children.push(child); }, setAttribute() {}, querySelectorAll() { return []; },
+      dispatchEvent() {}, replaceChildren(...children) { this.children = children; },
       querySelector() { return null; }, removeAttribute(key) { delete this[key]; }});
     return nodes.get(id);
   };
   let settings = {profiles:[], email_provider:'smtp', email_enabled:false, drive_enabled:false, own_google:{permissions:[]}};
   let account = {state:'connecting', authorization_url:'https://accounts.google.com/o/oauth2/auth?synthetic=1'};
   const context = {URL, console, setTimeout, crypto:require('node:crypto').webcrypto,
-    document:{documentElement:{lang:'en'}, getElementById:node,
+    CustomEvent:class {},
+    document:{createElement:() => node(Symbol()), documentElement:{lang:'en'}, getElementById:node,
       querySelector:selector => node(selector.slice(1)), querySelectorAll:() => []},
     Option:function(text, value) {this.textContent=text; this.value=value;},
     MutationObserver:class {observe() {}},
@@ -65,6 +67,20 @@ async function main() {
   await click('delivery-google-connect');
   assert.equal(opened.length,1,'never open an untrusted provider URL');
   assert(calls.every(call => !/retry|send/.test(call.url)));
+  const report = {html:true, mail_error:{reason:'authorization_expired'}, drive_error:{reason:'permission_missing'}};
+  const controls = context.window.deliveryControls({meeting_id:'m1', report});
+  const [status, , retryDrive] = controls.children;
+  assert.match(status.textContent, /Authorization expired/);
+  assert.match(status.textContent, /Google Drive.*Google permission is missing/);
+  context.document.documentElement.lang = 'ru';
+  context.fetch = async () => ({ok:true, json:async () => ({ok:true, job:{state:'complete', report}})});
+  await retryDrive.events.click();
+  assert.match(status.textContent, /Не хватает разрешений Google/);
+  assert.doesNotMatch(status.textContent, /Авторизация истекла/);
+  report.drive_error.reason = 'attachment_too_large';
+  await retryDrive.events.click();
+  assert.doesNotMatch(status.textContent, /лимит письма|attachment_too_large/);
+  console.log('PASS: Drive and email reasons in EN and RU, channel-specific retry');
   console.log('PASS: JSON limits/errors/cleanup, explicit consent, draft isolation, account/permissions, disconnect, URL guard, no sends');
 }
 main().catch(error => {console.error(error); process.exitCode=1;});

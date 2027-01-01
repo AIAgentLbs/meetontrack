@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace Amanu.Core.Processing;
@@ -18,7 +19,7 @@ public static partial class CliArguments
     /// claude is a .cmd shim whose arguments pass through cmd.exe, which does not
     /// carry newlines and quotes intact. The transcript itself arrives on stdin.
     /// </remarks>
-    public static IReadOnlyList<string> Claude(string systemPromptFile, string? model)
+    public static IReadOnlyList<string> Claude(string systemPromptFile, string? model, string effort = "", string speed = "")
     {
         var arguments = new List<string>
         {
@@ -33,6 +34,8 @@ public static partial class CliArguments
             "--no-session-persistence",
         };
         if (!string.IsNullOrWhiteSpace(model)) arguments.AddRange(["--model", model]);
+        if (effort.Length > 0) arguments.AddRange(["--effort", effort]);
+        if (speed == "fastMode") arguments.AddRange(["--settings", """{"fastMode":true}"""]);
         return arguments;
     }
 
@@ -47,7 +50,8 @@ public static partial class CliArguments
     /// one the account can use: a ChatGPT sign-in refuses <c>gpt-5</c>, the API
     /// default, with a 400.
     /// </param>
-    public static IReadOnlyList<string> Codex(string? model, string outputFile, IReadOnlyList<string>? mcpServers)
+    public static IReadOnlyList<string> Codex(string? model, string outputFile, IReadOnlyList<string>? mcpServers,
+        string effort = "", string speed = "")
     {
         var arguments = new List<string>
         {
@@ -62,6 +66,8 @@ public static partial class CliArguments
             foreach (var server in mcpServers) arguments.AddRange(["-c", $"mcp_servers.{server}.enabled=false"]);
         }
         else arguments.Add("--ignore-user-config");
+        if (effort.Length > 0) arguments.AddRange(["-c", "model_reasoning_effort=" + JsonSerializer.Serialize(effort)]);
+        if (speed is not ("" or "standard")) arguments.AddRange(["-c", "service_tier=" + JsonSerializer.Serialize(speed)]);
         if (!string.IsNullOrWhiteSpace(model)) arguments.AddRange(["--model", model]);
         arguments.AddRange(["--output-last-message", outputFile, "-"]);
         return arguments;

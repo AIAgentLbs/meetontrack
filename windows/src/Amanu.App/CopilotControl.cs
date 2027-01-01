@@ -31,6 +31,12 @@ public static class CopilotControl
                 object result;
                 try
                 {
+                    if (command == "retry-final")
+                    {
+                        var accepted = session is not null && runtime.RetryFinal(session);
+                        await writer.WriteLineAsync(JsonSerializer.Serialize(new { ok = accepted }));
+                        continue;
+                    }
                     // J1, M1: a command for a session that is no longer the live one (the next call began) does nothing.
                     // The check and the action run under the coordinator's gate, so no call starts between them.
                     if (session is not null && command is not ("stop" or "pause" or "resume" or "relisten"))

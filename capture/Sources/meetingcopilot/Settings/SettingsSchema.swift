@@ -95,8 +95,8 @@ enum SettingsSchema {
             Entry(["auto_record", "enabled"],
                   localised("Record meetings automatically", "Записывать встречи сама"),
                   localised(
-                      "Start and stop on their own when a call begins and ends.",
-                      "Запись начинается и заканчивается сама, вместе со звонком."),
+                      "Start and stop on their own when a call begins and ends. Tell people on the call that you record.",
+                      "Запись начинается и заканчивается сама, вместе со звонком. Предупредите участников звонка о записи."),
                   .toggle, default: true, askedInSetup: true),
             Entry(["auto_record", "mic_activity"],
                   localised("Start when a call app takes the mic", "Начинать по микрофону"),
@@ -456,7 +456,8 @@ enum SettingsSchema {
     /// (docs/config.schema.json): `ai` is the one AI choice, read here for
     /// summaries and naming, and `stt` the one speech recognition choice.
     /// Known, so never "not read", and not a control.
-    static let ownedSubtrees = ["ai", "stt"]
+    static let ownedSubtrees = ["ai", "stt", "cloud_account", "cloud_status", "cloud_sync",
+                                "cloud_since", "usage_analytics"]
 
     /// Older releases exposed these choices. Retained audio now always becomes
     /// one compact stereo M4A, but accepting the keys keeps an old config from

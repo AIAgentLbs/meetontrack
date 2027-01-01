@@ -31,6 +31,7 @@ import os
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from private_dirs import private_dir
@@ -66,7 +67,16 @@ def owner_alive(pid) -> bool:
 def process_started(pid: int) -> float | None:
     """When process `pid` started (epoch seconds), or None when it cannot be read."""
     if os.name == "nt":
-        return None
+        import ctypes
+        from ctypes import wintypes
+        with _windows_process(pid) as (kernel, handle):
+            kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not handle or not kernel.GetProcessTimes(handle, *map(ctypes.byref, times)):
+                return None
+            # FILETIME counts 100 ns ticks since 1601 UTC.
+            ticks = times[0].dwHighDateTime << 32 | times[0].dwLowDateTime
+            return (ticks - 116_444_736_000_000_000) / 10_000_000
     try:
         # In UTC: local time repeats an hour when daylight saving ends.
         out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
@@ -76,23 +86,32 @@ def process_started(pid: int) -> float | None:
         return None
 
 
-def windows_owner_alive(pid: int) -> bool:
+@contextmanager
+def _windows_process(pid: int):
     # os.kill(pid, 0) terminates a process on Windows. Query only.
     import ctypes
     from ctypes import wintypes
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel.OpenProcess.restype = wintypes.HANDLE
-    kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     handle = kernel.OpenProcess(0x1000, False, pid)
-    if not handle:
-        return False
     try:
+        yield kernel, handle
+    finally:
+        if handle:
+            kernel.CloseHandle(handle)
+
+
+def windows_owner_alive(pid: int) -> bool:
+    import ctypes
+    from ctypes import wintypes
+    with _windows_process(pid) as (kernel, handle):
+        if not handle:
+            return False
+        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
         code = wintypes.DWORD()
         return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
-    finally:
-        kernel.CloseHandle(handle)
 
 
 # A marker this old belongs to no recording: the recorder's duration ceiling
@@ -109,7 +128,10 @@ def marker_state(path: Path, now: float | None = None) -> str:
     it live at any age (a manual recording has no duration ceiling). An
     unreadable marker counts as live while it is fresh: the safe direction.
     """
-    marker = read_json(path)
+    return _marker_state(path, read_json(path), now)
+
+
+def _marker_state(path: Path, marker: dict, now: float | None = None, *, require_pid=False) -> str:
     pid = marker.get("pid")
     if isinstance(pid, int) and not isinstance(pid, bool) and 1 < pid < 2**31:
         if not owner_alive(pid):
@@ -120,6 +142,8 @@ def marker_state(path: Path, now: float | None = None) -> str:
             if actual is not None:
                 # ps reports whole seconds; the recorder writes the exact time.
                 return "live" if abs(actual - recorded) < 2 else "dead"
+    elif require_pid:
+        return "dead"
     try:
         age = (now if now is not None else time.time()) - path.stat().st_mtime
     except OSError:
@@ -151,6 +175,8 @@ class RecordingLocations:
         candidates = [self.home / "Recordings", self.legacy_root]
         if isinstance(configured, str) and configured.strip():
             candidates.insert(0, Path(configured).expanduser())
+        elif os.name == "nt":
+            candidates.insert(0, self.home / "MeetOnTrack Recordings")
         return list(dict.fromkeys(path.resolve() for path in candidates))
 
     def contains(self, path: Path) -> bool:
@@ -168,7 +194,7 @@ class RecordingLocations:
                 continue
             marker = read_json(path)
             started = epoch(marker.get("started"))
-            if not owner_alive(marker.get("pid")) or not started:
+            if not started or _marker_state(path, marker, require_pid=True) != "live":
                 continue
             if started_at and abs(started - epoch(started_at)) > 2:
                 continue

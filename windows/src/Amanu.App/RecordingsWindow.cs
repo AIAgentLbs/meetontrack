@@ -376,7 +376,7 @@ internal sealed class RecordingsWindow : Window
         if (Selected is not { } row) return;
         var settings = runtime.Settings;
         var menu = new ContextMenu { PlacementTarget = retranscribe, Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
-        void Add(string text, string? engine, bool enabled, string? why = null)
+        MenuItem Add(string text, string? engine, bool enabled, string? why = null)
         {
             var item = new MenuItem { Header = text, IsEnabled = enabled, ToolTip = why };
             item.Click += async (_, _) =>
@@ -396,11 +396,24 @@ internal sealed class RecordingsWindow : Window
                 }
             };
             menu.Items.Add(item);
+            return item;
+        }
+        async Task CheckPlanAsync(MenuItem item)
+        {
+            var reason = await CloudSpeech.ReasonAsync(settings);
+            if (runtime.Settings != settings) return;
+            item.IsEnabled = reason is null;
+            if (reason is not null) item.Header = $"{CloudSpeech.Label} ({reason})";
         }
         Add(T("With the engine in Settings", "Движком из настроек"), null, true);
         menu.Items.Add(new Separator());
         foreach (var engine in TranscriptionSettings.CloudEngines)
         {
+            if (engine == CloudSpeech.Id)
+            {
+                if (CloudSpeech.Connected(settings)) _ = CheckPlanAsync(Add(CloudSpeech.Label, engine, false));
+                continue;
+            }
             var hasKey = !string.IsNullOrWhiteSpace(runtime.GetSecret(engine));
             Add(EngineResolver.DisplayName(engine) + T(" — uploads the audio", " — звук уходит в облако"), engine, hasKey,
                 hasKey ? null : T("Add a key in Settings first.", "Сначала добавьте ключ в настройках."));
@@ -412,7 +425,6 @@ internal sealed class RecordingsWindow : Window
             Add(EngineResolver.DisplayName(engine) + T(" — on this computer", " — на этом компьютере"), engine, ready,
                 ready ? null : T("Download the model in Settings first.", "Сначала скачайте модель в настройках."));
         }
-        _ = settings;
         menu.IsOpen = true;
     }
 

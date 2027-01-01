@@ -151,16 +151,21 @@ class STTService:
             self.runner = self.popen = _no_windows_recorder
         self.lock, self.discovery_lock, self.write_lock = threading.Lock(), threading.Lock(), threading.Lock()
         self.adopting = threading.Lock()
+        self.cached_account = None
         self.cache = None  # (monotonic time, result)
         self.checks, self.downloads_by_id, self.jobs_by_id = {}, {}, {}
 
     # Discovery ---------------------------------------------------------------
     def options(self, refresh=False):
         with self.discovery_lock:
+            account = self._config().get("cloud_account")
             cached = self.cache
-            if cached and not refresh and time.monotonic() - cached[0] < (self.ttl if cached[1]["ok"] else min(self.ttl, 30)):
-                return cached[1]
+            if cached and not refresh and account == self.cached_account:
+                ttl = self.ttl if cached[1]["ok"] and not account else min(self.ttl, 30)
+                if time.monotonic() - cached[0] < ttl:
+                    return cached[1]
             result = self._discover(refresh)
+            self.cached_account = account
             self.cache = (time.monotonic(), result)
             return result
 
@@ -191,12 +196,15 @@ class STTService:
             self.cache = None
 
     # The stored choice -------------------------------------------------------
-    def stored(self):
+    def _config(self):
         try:
             data = json.loads(self.config_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return None
-        section = data.get(CONFIG_PATH[0]) if isinstance(data, dict) else None
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def stored(self):
+        section = self._config().get(CONFIG_PATH[0])
         choice = section.get(CONFIG_PATH[1]) if isinstance(section, dict) else None
         return choice if isinstance(choice, dict) else None
 
@@ -269,7 +277,7 @@ class STTService:
         if not options.get("ok"):
             raise ValueError(f"Speech recognition options are unavailable: {options.get('error')}")
         self._validate(options, choice)
-        self._write_choice(choice)
+        self._write_choice(choice, options["engines"])
         self.invalidate()  # the options' choice block describes the previous choice
         return self.status()
 
@@ -300,7 +308,7 @@ class STTService:
         elif facts.get("language_entry") != "free_text" and language not in (facts.get("languages") or []):
             raise ValueError(f"{choice['model']} does not list the language {language}")
 
-    def _write_choice(self, choice):
+    def _write_choice(self, choice, engines):
         """Read-modify-replace under config.json.lock, same protocol as AISettings: missing file =
         empty object, malformed or not an object = refuse; every other key is kept."""
         private_dir(self.config_path.parent)
@@ -316,6 +324,10 @@ class STTService:
             if not isinstance(data, dict):
                 raise ValueError(f"{self.config_path} must hold a JSON object")
             section = data.get(CONFIG_PATH[0]) if isinstance(data.get(CONFIG_PATH[0]), dict) else {}
+            previous = section.get(CONFIG_PATH[1])
+            if (isinstance(previous, dict) and any(e.get("managed") and e["id"] == choice["engine"] for e in engines)
+                    and any(e.get("kind") == "local" and e["id"] == previous.get("engine") for e in engines)):
+                section["local_choice"] = previous
             data[CONFIG_PATH[0]] = {**section, CONFIG_PATH[1]: choice}
             _atomic_write(self.config_path, json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
 

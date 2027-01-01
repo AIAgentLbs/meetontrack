@@ -1036,6 +1036,15 @@ Object.assign(translations.en, {
   "cloud.sync": "Share audio, transcript, report and screenshots of new meetings with everyone in the workspace",
   "cloud.uploaded": "Cloud upload complete", "cloud.uploading": "Uploading to Cloud", "cloud.failed": "Cloud upload failed",
   "cloud.expired": "Sign in to Cloud again", "cloud.full": "Cloud storage full",
+  "cloud.logout": "Sign out", "cloud.own": "Own server",
+  "cloud.usage": "After signing in, share usage statistics without meeting content",
+  "cloud.code": "Check that your browser shows {code}",
+  "cloud.denied": "Connection denied.", "cloud.timeout": "Code expired. Sign in again.",
+  "cloud.retry": "Could not connect. Try again.",
+  "cloud.until": "Until {date}", "cloud.used": "Used {hours} h and {storage} GB",
+  "cloud.self_hosted": "Own server", "cloud.none": "No plan", "cloud.trial": "Trial",
+  "cloud.personal": "Personal", "cloud.team": "Team",
+  "cloud.waiting": "Waiting for plan", "cloud.audio_local": "Uploaded. Audio stayed on this computer.",
   "kb.heading": "Knowledge base", "kb.push": "Push call outcomes to the remote repository (git push)",
   "kb.help": "A call outcome is written next to the client card its memo or event names, and committed. With this off the commit stays with you and you push yourself.",
   "ai_apps.heading": "AI apps", "ai_apps.read": "Let AI apps read your meetings",
@@ -1077,6 +1086,15 @@ Object.assign(translations.ru, {
   "cloud.sync": "Загружать аудио, текст, отчет и снимки экрана новых встреч для всех участников рабочего пространства",
   "cloud.uploaded": "Загружено в облако", "cloud.uploading": "Загрузка в облако", "cloud.failed": "Ошибка загрузки в облако",
   "cloud.expired": "Войдите в облако снова", "cloud.full": "В облаке нет места",
+  "cloud.logout": "Выйти", "cloud.own": "Свой сервер",
+  "cloud.usage": "После входа отправлять статистику использования без содержимого встреч",
+  "cloud.code": "Проверьте, что в браузере показан код {code}",
+  "cloud.denied": "Подключение отклонено.", "cloud.timeout": "Срок действия кода истек. Войдите снова.",
+  "cloud.retry": "Не удалось подключиться. Попробуйте снова.",
+  "cloud.until": "До {date}", "cloud.used": "Использовано {hours} ч и {storage} ГБ",
+  "cloud.self_hosted": "Свой сервер", "cloud.none": "Нет тарифа", "cloud.trial": "Пробный период",
+  "cloud.personal": "Личный", "cloud.team": "Командный",
+  "cloud.waiting": "Ожидание тарифа", "cloud.audio_local": "Загружено. Аудио осталось на этом компьютере.",
   "kb.heading": "База знаний", "kb.push": "Отправлять итоги звонков в удаленный репозиторий (git push)",
   "kb.help": "Итоги звонка записываются рядом с карточкой клиента, которую называет памятка или событие, и коммитятся. Без этого переключателя коммит остается у вас, а push вы делаете сами.",
   "ai_apps.heading": "ИИ-приложения", "ai_apps.read": "Разрешить ИИ-приложениям читать встречи",
@@ -1514,7 +1532,7 @@ function undeliveredLabel(item) {
   return t(`delivery.${family}.${["title", "date"].filter(key => values[key]).join("_") || "plain"}`, values);
 }
 
-// Mirrors DeliveryHealth.mail_auth_reasons: failures only a new sign-in fixes.
+// Mirrors DeliveryHealth.auth_reasons: failures only a new sign-in fixes.
 const deliveryAuthReasons = ["authorization_expired", "authorization_required", "authorization_missing", "permission_missing", "smtp_auth_failed"];
 
 function deliveryAuthChannels(channels) {
@@ -1550,7 +1568,8 @@ async function resendReport(item) {
     sent = job.request_id === request_id && job.state === "complete"
       && item.channels.some(channel => ["sent", "uploaded"].includes(job.report?.[fields[channel]]));
     auth = item.channels.some(channel => job.report?.[fields[channel]] === "auth_required")
-      || deliveryAuthReasons.includes(job.report?.mail_error?.reason);
+      || (item.channels.includes("email") && deliveryAuthReasons.includes(job.report?.mail_error?.reason))
+      || (item.channels.includes("drive") && deliveryAuthReasons.includes(job.report?.drive_error?.reason));
     // Still sending at the deadline: it may yet arrive, so never "Could not send" (MEETONTRACK-93).
     unsure = (job.state === "sending" && job.request_id === request_id)
       || item.channels.some(channel => job.report?.[fields[channel]] === "unknown");
@@ -1845,7 +1864,7 @@ Object.assign(translations.ru, {
   "after.capture.mic_not_recorded": "Ваш микрофон не записан: он не включился. Отчет составлен только по звуку собеседника.",
   "after.change": "Изменить получателей", "after.change_setup": "Настроить отправку", "after.send_now": "Отправить сейчас", "after.hold": "Не отправлять",
   "after.send_again": "Отправить еще раз",
-  "after.send_again_note": "Письмо и сообщение в Telegram придут повторно, заметка в CRM останется прежней.",
+  "after.send_again_note": "Письмо и сообщение в Telegram придут повторно.",
   "after.retry": "Повторить", "after.channel_settings": "Проверить настройки отправки",
   "after.summary": "Итог", "after.next_steps": "Следующие шаги", "after.draft": "черновик",
   "after.updated": "обновлен по полной расшифровке",
@@ -1870,7 +1889,7 @@ Object.assign(translations.en, {
   "after.capture.far_end_not_recorded": "The other side was not recorded: no call audio came in for the whole meeting. The report is built from your microphone only.",
   "after.capture.mic_not_recorded": "Your microphone was not recorded: it did not start. The report is built from the other side's audio only.",
   "after.change": "Change recipients", "after.change_setup": "Set up delivery", "after.send_now": "Send now", "after.hold": "Do not send", "after.send_again": "Send again",
-  "after.send_again_note": "The e-mail and the Telegram message arrive a second time, the CRM note stays as it was.",
+  "after.send_again_note": "The e-mail and the Telegram message arrive a second time.",
   "after.retry": "Retry", "after.channel_settings": "Check the delivery settings",
   "after.summary": "Summary", "after.next_steps": "Next steps", "after.draft": "draft",
   "after.updated": "updated from the final transcript",
@@ -2893,6 +2912,8 @@ function renderCallBoard(plan, journal) {
     summary.append(materials);
   }
   fragment.append(summary);
+  // The summary and the journal tabs are hidden in the live Call panel.
+  (call ? fragment : summary).append(...productSites(journal));
   const columns = document.createElement("div");
   columns.className = "board-columns";
   for (const lane of ["mine", "incoming", "risks"]) {
@@ -3003,25 +3024,19 @@ function journalLinks(item) {
   if (!["URL", "PRODUCT", "SERVICE"].includes(item.category)) return root;
   root.className = "journal-links";
   const urls = new Set();
-  const candidates = `${item.url || ""} ${item.text || ""}`.match(/(?:https?:\/\/|www\.)[^\s<>"'\])}]+/giu) || [];
+  const candidates = item.url_source === "web" && item.url ? [item.url]
+    : ((item.text || "").match(/(?:https?:\/\/|www\.)[^\s<>"'\])}]+/giu) || [])
+      .map(value => value.replace(/[.,;:!?]+$/u, "").replace(/^www\./iu, "https://www."));
   for (const candidate of candidates) {
     try {
-      const url = new URL(candidate.replace(/[.,;:!?]+$/u, "").replace(/^www\./iu, "https://www."));
+      const url = new URL(candidate);
       if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || /(^|\.)zoom\.us$/iu.test(url.hostname)) continue;
       url.search = "";
       url.hash = "";
       urls.add(url.href);
     } catch { /* Malformed OCR is not a usable link. */ }
   }
-  let homepage = false;
-  if (!urls.size) {
-    const sites = { "miro": "https://miro.com/", "youtube": "https://www.youtube.com/", "ютуб": "https://www.youtube.com/",
-      "amocrm": "https://www.amocrm.ru/", "amo crm": "https://www.amocrm.ru/", "trendhero": "https://trendhero.io/",
-      "google sheets": "https://sheets.google.com/", "telegram": "https://telegram.org/", "instagram": "https://www.instagram.com/",
-      "tiktok": "https://www.tiktok.com/", "shopify": "https://www.shopify.com/", "amazon": "https://www.amazon.com/" };
-    const name = String(item.text || "").split(/[:—\n]/u)[0].trim().toLowerCase();
-    if (sites[name]) { urls.add(sites[name]); homepage = true; }
-  }
+  const homepage = item.url_source === "web" && urls.size;
   root.append(textNode("small", "", uiLanguage === "ru"
     ? (homepage ? "Сайт сервиса · не ссылка на конкретный материал" : urls.size ? "URL из встречи" : "URL не найден в материалах встречи")
     : (homepage ? "Service website · not a specific meeting resource" : urls.size ? "URL from meeting" : "No URL found in meeting materials")));
@@ -3033,6 +3048,19 @@ function journalLinks(item) {
     root.append(link);
   }
   return root;
+}
+
+function productSites(journal) {
+  const links = document.createElement("div");
+  links.className = "call-plan-links board-head";
+  for (const item of journal) {
+    if (item.url_source !== "web" || !item.url) continue;
+    const link = journalLinks(item).querySelector("a");
+    if (!link) continue;
+    link.textContent = item.text;
+    links.append(link);
+  }
+  return links.childElementCount ? [links] : [];
 }
 
 function renderJournal(items) {
@@ -4356,45 +4384,152 @@ kbPush?.addEventListener("change", () => {  // MEETONTRACK-256
   void savePreference({ kb_push: kbPush.checked }, document.querySelector("#kb-status"));
 });
 
+const CLOUD_LAUNCHED = false;
 const cloudUrl = document.querySelector("#cloud-url");
 const cloudSync = document.querySelector("#cloud-sync");
+const cloudUsage = document.querySelector("#cloud-usage");
 const cloudStatus = document.querySelector("#cloud-status");
-document.querySelector("#cloud-login")?.addEventListener("click", () => {
+const cloudCode = document.querySelector("#cloud-code");
+const cloudToken = document.querySelector("#cloud-token");
+const cloudCancel = document.querySelector("#cloud-cancel");
+const cloudLogin = document.querySelector("#cloud-login");
+const cloudLogout = document.querySelector("#cloud-sign-out");
+const cloudOwn = document.querySelector("#cloud-own");
+let cloudAttempt = null;
+let cloudTimer;
+let cloudConnected = false;
+
+function endSignIn(message = "") {
+  clearTimeout(cloudTimer);
+  cloudAttempt = null;
+  cloudCode.hidden = cloudCancel.hidden = true;
+  cloudCode.removeAttribute("href");
+  cloudLogin.hidden = false;
+  cloudSync.disabled = false;
+  cloudOwn.hidden = cloudConnected;
+  cloudStatus.textContent = message;
+}
+
+function cancelCloud() {
+  cloudToken.value = "";
+  if (cloudAttempt) {
+    void fetch("/api/cloud/cancel", {method: "POST", keepalive: true,
+      headers: {"Content-Type": "application/json"}, body: JSON.stringify({id: cloudAttempt})}).catch(() => {});
+    endSignIn();
+  }
+  if (!cloudConnected) cloudSync.checked = false;
+}
+
+async function signIn(pasted) {
+  if (cloudAttempt) return;
+  const url = cloudUrl.value.trim() || cloudUrl.placeholder;
   try {
-    const url = new URL(cloudUrl.value);
-    if (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname))) throw new Error();
-    window.open(url.origin, "_blank", "noopener,noreferrer");
+    const server = new URL(url);
+    if (server.origin !== url.replace(/\/+$/, "") || (server.protocol !== "https:" &&
+        !(server.protocol === "http:" && ["localhost", "127.0.0.1"].includes(server.hostname)))) throw new Error();
   } catch {
     cloudStatus.textContent = t("cloud.invalid");
+    return;
   }
+  const id = cloudAttempt = crypto.getRandomValues(new Uint32Array(4)).join(".");
+  const payload = {id, url, sync: cloudSync.checked};
+  if (pasted) payload.token = cloudToken.value;
+  cloudToken.value = "";
+  cloudLogin.hidden = cloudOwn.hidden = cloudSync.disabled = true;
+  cloudCancel.hidden = false;
+  cloudStatus.textContent = "";
+  const check = async (path, body) => {
+    try {
+      const result = await post("/api/cloud/" + path, body);
+      if (cloudAttempt !== id) return;
+      if (result.state === "pending") {
+        if (result.verify_url) {
+          cloudCode.href = result.verify_url;
+          cloudCode.textContent = t("cloud.code", {code: result.user_code});
+          cloudCode.hidden = false;
+          window.open(result.verify_url, "_blank", "noopener,noreferrer");
+          interval = result.interval * 1000;
+        }
+        cloudTimer = setTimeout(() => void check("poll", {id}), interval);
+      } else if (result.state === "connected") {
+        endSignIn();
+        cloudOwn.open = false;
+        preferenceEpoch++;
+        await state();
+      } else {
+        endSignIn(t(result.state === "denied" ? "cloud.denied" : result.state === "expired" ? "cloud.timeout" : "cloud.retry"));
+      }
+    } catch (error) {
+      if (cloudAttempt !== id) return;
+      cancelCloud();
+      cloudStatus.textContent = plainError(error);
+    }
+  };
+  let interval;
+  await check(pasted ? "connect" : "device", payload);
+}
+
+cloudLogin.addEventListener("click", () => void signIn(false));
+document.querySelector("#cloud-connect").addEventListener("click", () => void signIn(true));
+cloudCancel.addEventListener("click", cancelCloud);
+document.querySelector("#settings-close").addEventListener("click", cancelCloud);
+window.addEventListener("pagehide", cancelCloud);
+document.querySelector("#settings-open").addEventListener("click", () => {
+  if (window.appState?.preferences?.cloud_account) void post("/api/cloud/refresh", {}).catch(() => {});
 });
-document.querySelector("#cloud-connect")?.addEventListener("click", async () => {
-  const field = document.querySelector("#cloud-token");
-  const token = field.value;
-  field.value = "";
+cloudLogout.addEventListener("click", async () => {
+  cloudLogout.disabled = true;
   try {
-    await post("/api/cloud/connect", { url: cloudUrl.value, token });
+    cancelCloud();
+    await post("/api/cloud/sign-out", {});
+    cloudUrl.value = "";
     cloudStatus.textContent = "";
+    preferenceEpoch++;
     await state();
   } catch (error) {
     cloudStatus.textContent = plainError(error);
-  }
+  } finally { cloudLogout.disabled = false; }
 });
-cloudSync?.addEventListener("change", () => void savePreference({ cloud_sync: cloudSync.checked }, cloudStatus));
+cloudSync.addEventListener("change", () => {
+  if (cloudConnected) void savePreference({cloud_sync: cloudSync.checked}, cloudStatus);
+});
+cloudUsage.addEventListener("change", () => void savePreference({usage_analytics: cloudUsage.checked}, cloudStatus));
+
+function showCloud(preferences) {
+  const account = preferences.cloud_account;
+  const status = preferences.cloud_status;
+  const expired = status?.reason === "expired";
+  document.querySelector("#cloud-settings").hidden = !CLOUD_LAUNCHED && !account && location.hash !== "#cloud";
+  document.querySelector("#cloud-connected").hidden = !account;
+  if (cloudConnected && (!account || expired)) cloudSync.checked = false;
+  cloudConnected = Boolean(account && !expired);
+  document.querySelector("#cloud-sign-in").hidden = cloudConnected;
+  cloudOwn.hidden = cloudConnected || Boolean(cloudAttempt);
+  cloudUsage.checked = preferences.usage_analytics !== false;
+  if (cloudConnected) cloudSync.checked = preferences.cloud_sync === true;
+  if (!account) return;
+  const link = document.querySelector("#cloud-account");
+  link.textContent = `${account.email} · ${account.url}`;
+  if (/^https?:\/\//.test(account.url)) link.href = account.url;
+  if (!cloudUrl.value && document.activeElement !== cloudUrl) cloudUrl.value = account.url;
+  const plan = status?.plan;
+  const info = [];
+  if (plan) info.push(t("cloud." + plan.name));
+  if (plan?.until) info.push(t("cloud.until", {date: new Date(plan.until * 1000).toLocaleDateString(uiLanguage)}));
+  if (expired) info.push(t("cloud.expired"));
+  else if (preferences.cloud_sync && !status?.features.sync) info.push(t("cloud.waiting"));
+  document.querySelector("#cloud-plan").textContent = info.join(" · ");
+  const amount = n => n.toLocaleString(uiLanguage, {maximumSignificantDigits: 4});
+  document.querySelector("#cloud-used").textContent = status?.usage ? t("cloud.used", {
+    hours: amount(status.usage.transcription_seconds / 3600), storage: amount(status.usage.storage_bytes / 1e9),
+  }) : "";
+}
 
 function applyPreferences(preferences) {
-  if (cloudSync) {
-    const account = preferences.cloud_account;
-    // The service is not open yet: shown once connected, or by opening the page with #cloud (MEETONTRACK-272).
-    document.querySelector("#cloud-settings").hidden = !account && location.hash !== "#cloud";
-    document.querySelector("#cloud-account").textContent = account ? `${account.email} · ${account.url}` : "";
-    if (!cloudUrl.value && document.activeElement !== cloudUrl) cloudUrl.value = account?.url || "";
-    cloudSync.disabled = !account;
-    cloudSync.checked = preferences.cloud_sync === true;
-  }
   // No en/ru saved (absent or the native "auto"): keep this browser's language, as before.
   const language = preferences.interface_language;
   if (["en", "ru"].includes(language)) switchUiLanguage(language);
+  showCloud(preferences);
   if (typeof preferences.transcript_hidden === "boolean" && preferences.transcript_hidden !== transcriptHidden) {
     applyTranscriptHidden(preferences.transcript_hidden);
   }

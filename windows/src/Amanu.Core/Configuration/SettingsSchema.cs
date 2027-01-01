@@ -65,8 +65,8 @@ public static class SettingsSchema
         [
             new("auto_record.enabled",
                 T("Record meetings automatically", "Записывать встречи автоматически"),
-                T("Start and stop on their own when a call begins and ends.",
-                  "Запись начинается и заканчивается сама, вместе со звонком."),
+                T("Start and stop on their own when a call begins and ends. Tell people on the call that you record.",
+                  "Запись начинается и заканчивается сама, вместе со звонком. Предупредите участников звонка о записи."),
                 SettingKind.Toggle, AskedInSetup: true),
             new("auto_record.mic_activity",
                 T("Watch which app holds the microphone", "Следить, какое приложение держит микрофон"),

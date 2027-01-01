@@ -529,13 +529,14 @@ final class AppController {
     private var configWatch: ConfigWatch.Token?
     private var recordRequestObserver: NSObjectProtocol?
     private var activateObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
     /// App Nap throttles timers, network and IPC for an app nobody is looking
     /// at — which is meetingcopilot's normal condition and exactly when it must not be
     /// slow. A recorder that answers a request three seconds late has already
     /// missed the beginning of the meeting.
     private var awake: NSObjectProtocol?
     /// Held only while recording: the Mac may sleep between meetings, but not
-    /// in the middle of one.
+    /// in the middle of one. Closing the lid still sleeps, see `willSleep`.
     private var recordingActivity: NSObjectProtocol?
     private var automaticFeaturesStarted = false
     /// When the shared config file last changed. The speech choice is saved
@@ -606,6 +607,7 @@ final class AppController {
         autoRecord.onCountdownChange = { [weak self] deadline in
             self?.window.updateStopCountdown(deadline)
         }
+        workspaceObservers = Self.observeWorkspace(NSWorkspace.shared.notificationCenter, autoRecord: autoRecord)
 
         // Adopt anything a crash left behind *before* the queue scans, so a
         // rescued session is transcribed in the same pass as the clean ones.
@@ -685,7 +687,7 @@ final class AppController {
         guard !automaticFeaturesStarted else { return }
         automaticFeaturesStarted = true
 
-        Task { [transcription, root] in
+        let launchSweep = Task { [transcription, root] in
             // A downloaded model becomes the choice by itself; when no
             // model's language is known offline yet, discovery reads the
             // model cards and finishes the choice (owner decision
@@ -705,6 +707,14 @@ final class AppController {
             // pass gets named and summarized by the coordinator itself, and
             // the sweep is only for what was left over from earlier runs.
             await PostProcessor.sweep(root: root)
+        }
+
+        // The launch sweep may have run before the assistant wrote its port file.
+        LocalServer.shared.onEveryReady { [root] in
+            Task {
+                await launchSweep.value
+                await PostProcessor.sweep(root: root)
+            }
         }
 
         // A backlog deferred for want of a model is only half-solved by
@@ -766,6 +776,25 @@ final class AppController {
         if let requestCalendarAccess { Task { @MainActor in await requestCalendarAccess() } }
     }
 
+    static func observeWorkspace(_ center: NotificationCenter, autoRecord: AutoRecordController) -> [NSObjectProtocol] {
+        let applicationKey = NSWorkspace.applicationUserInfoKey
+        return [
+            // willSleep allows up to 30 seconds in the handler. Don't dispatch file closure to a later task.
+            center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) {
+                [weak autoRecord] _ in MainActor.assumeIsolated { autoRecord?.willSleep() }
+            },
+            center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) {
+                [weak autoRecord] _ in MainActor.assumeIsolated { autoRecord?.didWake() }
+            },
+            center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) {
+                [weak autoRecord] note in
+                guard let app = note.userInfo?[applicationKey] as? NSRunningApplication,
+                      let id = app.bundleIdentifier else { return }
+                MainActor.assumeIsolated { autoRecord?.applicationTerminated(id) }
+            },
+        ]
+    }
+
     /// Start or stop by signal — `kill -USR1 $(pgrep -x meetingcopilot)` — so a hotkey
     /// tool can drive recording without going through the menu.
     func toggleRecording() { toggle() }
@@ -782,6 +811,8 @@ final class AppController {
     /// to happen when the quit came from ⌘Q or the Dock rather than from us.
     /// Idempotent: stopSession does nothing without a session.
     func finishForTermination() {
+        for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        workspaceObservers.removeAll()
         autoRecord.stop()
         stopSession(reason: "app-quit")
         LocalServer.shared.stop()
@@ -825,8 +856,7 @@ final class AppController {
                 let mic = await MicActivityMonitor.sample(Config.autoRecord())
                 guard !Task.isCancelled else { return }
                 manualStart = nil
-                let context = MeetingContext(meeting: calendar?.bestMatch(for: Date()),
-                                             app: mic.names.first, appFamilies: mic.families)
+                let context = MeetingContext(meeting: calendar?.bestMatch(for: Date()), mic: mic)
                 startSession(trigger: .manual, context: context)
             }
         } else {
@@ -1061,11 +1091,12 @@ final class AppController {
         }
 
         let dir = session.dir
-        Task { [liveTranscription, transcription] in
+        Task { [liveTranscription, transcription, autoRecord] in
             // Drop the large streaming model before Parakeet begins its final,
             // canonical pass so the two heavyweight ASR pipelines don't
             // compete for memory or the Neural Engine.
             await liveTranscription.finishRecording()
+            if reason == "system-sleep" { await autoRecord.waitUntilAwake() }
             await transcription.enqueue(dir)
         }
     }

@@ -75,7 +75,9 @@ public sealed class AmanuRuntime : IAsyncDisposable
         httpClient.DefaultRequestHeaders.UserAgent.ParseAdd($"MeetOnTrack-Windows/{AppVersion}");
         secrets = new SecretStore();
         models = new ModelManager(dataDirectory, httpClient);
-        processing = new ProcessingCoordinator(() => Settings, () => !ConfigUnreadable, secrets, models, httpClient);
+        // A model dispatch cannot wait for the file watcher's debounced reload.
+        processing = new ProcessingCoordinator(() => Settings, () => !ConfigUnreadable, secrets, models, httpClient,
+            dispatchSettings: () => store.Load().Settings);
         liveTranscription = new LiveTranscriptionCoordinator(capture, models, () => Settings);
 
         coordinator.StateChanged += (_, state) =>
@@ -516,6 +518,8 @@ public sealed class AmanuRuntime : IAsyncDisposable
 
     public void FinishProcessing(string directory) => processing.Finish(directory);
 
+    internal bool RetryFinal(string directory) => !State.IsRecording && processing.RetryFinal(directory);
+
     public Task RetranscribeAsync(string directory, string? engine) => AdmitAsync(() => processing.RetranscribeAsync(directory, engine));
 
     public ProcessingStatus? ProcessingStatusFor(string directory) => processing.StatusFor(directory);
@@ -551,6 +555,11 @@ public sealed class AmanuRuntime : IAsyncDisposable
     public void Notify(string title, string message, NotificationKind kind, Action? click = null) =>
         NotificationRequested?.Invoke(this, (title, message, kind, click));
 
+    private static string AssistantUrl() => AssistantAddress.Url(RecordedAssistantPort(), port =>
+        AnswersAsAssistantAsync(AssistantHttp, port, CancellationToken.None).GetAwaiter().GetResult());
+
+    public static void OpenAiSettings() => Open(AssistantUrl() + "#windows-ai");
+
     /// <summary>
     /// The assistant gets one window of its own: an open one comes forward, otherwise the default
     /// browser opens it as an app window (no tab strip, the page's icon) when it is Chromium, so links
@@ -559,7 +568,7 @@ public sealed class AmanuRuntime : IAsyncDisposable
     /// </summary>
     public static void OpenAssistant()
     {
-        var url = AssistantAddress.Url(RecordedAssistantPort(), AnswersAsAssistant);
+        var url = AssistantUrl();
         try
         {
             dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")!)!;
@@ -583,7 +592,7 @@ public sealed class AmanuRuntime : IAsyncDisposable
     }
 
     /// <summary>The port meeting-copilot.ps1 recorded when 43121 was taken (MEETONTRACK-131), if any.</summary>
-    private static string? RecordedAssistantPort()
+    internal static string? RecordedAssistantPort()
     {
         try
         {
@@ -593,18 +602,23 @@ public sealed class AmanuRuntime : IAsyncDisposable
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return null; }
     }
 
+    internal static readonly HttpClient AssistantHttp = new(new HttpClientHandler
+        { AllowAutoRedirect = false, UseProxy = false, UseCookies = false }) { Timeout = TimeSpan.FromMinutes(32) };
+
     /// <summary>Whether the service on <paramref name="port"/> is MeetOnTrack's, as /api/health says.</summary>
-    private static bool AnswersAsAssistant(int port)
+    internal static async Task<bool> AnswersAsAssistantAsync(HttpClient client, int port, CancellationToken cancellationToken)
     {
         try
         {
-            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(1) };
-            using var health = JsonDocument.Parse(client.GetStringAsync($"http://127.0.0.1:{port}/api/health").GetAwaiter().GetResult());
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(1));
+            using var health = JsonDocument.Parse(await client.GetStringAsync($"http://127.0.0.1:{port}/api/health", timeout.Token).ConfigureAwait(false));
             return health.RootElement.ValueKind == JsonValueKind.Object
                 && health.RootElement.TryGetProperty("service", out var service)
                 && service.ValueKind == JsonValueKind.String && service.ValueEquals("meeting-copilot");
         }
-        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or JsonException) { return false; }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested &&
+            exception is HttpRequestException or OperationCanceledException or JsonException) { return false; }
     }
 
     /// <summary>The default https browser when it can open an app window, null when it can't, Edge when unknown.</summary>

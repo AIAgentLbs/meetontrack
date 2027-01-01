@@ -10,6 +10,52 @@ import Testing
 /// clock, and the record left behind for the person reading meta.json a day
 /// later.
 struct MicRestartTests {
+    @Test("Stop drains the first microphone write before choosing the tracks", arguments: [true, false])
+    func stopDrainsFirstTap(running: Bool) throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).caf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let mic = MicRecorder()
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 160))
+        buffer.frameLength = 160
+        buffer.floatChannelData![0].update(repeating: 0.1, count: 160)
+        _ = try mic.track(format: format, writingTo: url)
+        let file = try #require(mic.beginTap())
+        let stopping = DispatchSemaphore(value: 0)
+        let stopped = DispatchSemaphore(value: 0)
+        Thread {
+            stopping.signal()
+            if running { mic.stop() } else { mic.seal() }
+            let files = RecordingSession.recordedFiles(mic: mic.wroteAudio, system: true)
+            #expect(files["mic"] == "mic.caf")
+            stopped.signal()
+        }.start()
+        #expect(stopping.wait(timeout: .now() + 5) == .success)
+        #expect(stopped.wait(timeout: .now() + 0.1) == .timedOut)
+        mic.writeTracked(buffer, to: file)
+        mic.endTap()
+        #expect(stopped.wait(timeout: .now() + 5) == .success)
+        #expect(mic.beginTap() == nil)
+    }
+
+    @Test("Raw fallback keeps the first second even if Stop seals the track during restart")
+    func fallbackPreservesTheSealedTrack() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).caf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let mic = MicRecorder()
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        do {
+            let first = try mic.track(format: format, writingTo: url)
+            try MicRecorder.writeSilence(frames: 16_000, to: first)
+            let raw = try mic.track(format: format)
+            #expect(raw === first)
+        }
+        mic.seal()
+        #expect(throws: CancellationError.self) { try mic.track(format: format) }
+        let saved = try AVAudioFile(forReading: url)
+        #expect(saved.length == 16_000)
+    }
+
     @Test("Capture metadata distinguishes requested processing from what ran")
     func captureMetadataRecordsTheExperiment() throws {
         let capture = MicRecorder.Capture(

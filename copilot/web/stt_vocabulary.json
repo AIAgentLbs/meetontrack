@@ -4,7 +4,7 @@
   "check_contract": "meetontrack.stt-check/1",
   "config_path": ["stt", "choice"],
   "choice_keys": ["engine", "language", "model"],
-  "engines": ["assemblyai", "fluidaudio", "openai"],
+  "engines": ["assemblyai", "fluidaudio", "meetontrack_cloud", "openai"],
   "states": ["needs_choice", "ready", "unavailable"],
   "live_modes": ["", "sliding_window", "streaming"],
   "model_entry": ["free_text", "list"],

@@ -34,16 +34,33 @@ from question_quality import register_question
 from journal_links import collapse_links
 from delivery_settings import DeliverySettings, enabled as delivery_enabled
 from private_dirs import private_dir
-from canonical_transcript import canonical_segments, guard_lost_audio
+from canonical_transcript import canonical_segments, guard_lost_audio, recorder_names
 from meeting_boundaries import interval_contains
 from meeting_titles import default_app
 from live_translation import echoes
-from after_state import AfterState
+from after_state import AfterState, UPDATE_STATUS, retry_destination
+from calendar_meetings import CalendarUnavailable, _guests
+from interface_preferences import interface_preferences
 from respell import original_segments, respell_segments
-from zoom_participants import ZOOM_OCR_SPEAKERS, zoom_label_counts, zoom_name, zoom_segments
+from zoom_participants import (ZOOM_OCR_SPEAKERS, label_frames, shared_frame, tile_names,
+                               zoom_label_counts, zoom_segments)
+
+try:
+    from PIL import Image, ImageChops, ImageFilter, ImageStat
+except ImportError:
+    Image = None
 
 
 ZOOM_ROOM = re.compile(r"^(.{2,80}?)['’]s Personal Meeting Room\b")
+
+
+def _digest(material) -> str:
+    return hashlib.sha256(json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _report_journal(items):
+    return [{k: v for k, v in row.items() if k != "site_checked"} if "site_checked" in row else row
+            for row in items]
 
 
 def _json(path: Path, fallback: Any) -> Any:
@@ -60,6 +77,31 @@ def _date(value: str | None) -> datetime | None:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
         return None
+
+
+def recording_event(calendar, started_at, ended_at) -> dict | None:
+    """Backfill only: a unique longest overlap covering at least half the recording identifies its guests."""
+    start, end = _date(started_at), _date(ended_at)
+    if not start or not end or not start.tzinfo or not end.tzinfo or end <= start:
+        return None
+    day, last = start.astimezone().date(), end.astimezone().date()
+    seen = set()
+    best, winner = timedelta(), None
+    while day <= last:
+        for event in calendar.for_day(day):
+            if event.get("id") in seen or not _guests(event):
+                continue
+            if event.get("id"):
+                seen.add(event["id"])
+            a, b = _date(event.get("start")), _date(event.get("end"))
+            if not a or not b or not a.tzinfo or not b.tzinfo:
+                continue
+            overlap = min(b, end) - max(a, start)
+            if overlap >= max((end - start) / 2, timedelta(seconds=2), best):
+                winner = event if overlap > best else None
+                best = overlap
+        day += timedelta(days=1)
+    return winner
 
 
 def auto_send_allowed(settings: dict, channel: str, started_at: str | None) -> bool:
@@ -80,8 +122,8 @@ CAPTURE_PROBLEM_TEXT = {
 
 
 def capture_problem_lines(detail: dict) -> list[str]:
-    return [CAPTURE_PROBLEM_TEXT[code] for code in detail.get("capture_problems") or []
-            if code in CAPTURE_PROBLEM_TEXT]
+    codes = detail.get("whole_call_capture_problems", detail.get("capture_problems"))
+    return [CAPTURE_PROBLEM_TEXT[code] for code in codes or [] if code in CAPTURE_PROBLEM_TEXT]
 
 
 def _went(report: dict) -> bool:
@@ -208,6 +250,8 @@ PRINT_PROFILE_PREFIX = "meeting-copilot-report-"
 REPORT_FAILURE = "report-failure.json"
 # The report as one HTML file with its frames inside, sent when no PDF can be made.
 STANDALONE_REPORT = "meeting-report.html"
+# 18 JPEGs, also when inlined as base64, leave room for text under Gmail's 20 MiB limit.
+REPORT_FRAME_BYTES = 700 * 1024
 # A finished call whose final transcript is still missing this long after it
 # ended needs attention (MEETONTRACK-94); its report keeps waiting, unsent.
 FINAL_WAIT_ATTENTION_SECONDS = 3600
@@ -220,18 +264,54 @@ TWENTY_REMATCH = "204"
 # Minutes to wait after automatic attempt n (1-based) before the next one,
 # and after the last before saying it failed.
 FINAL_RETRY_BACKOFF_MINUTES = (15, 60, 60)
-# The first send schedules a retry in 15 minutes; after retries 1 and 2 these.
-DELIVERY_RETRY_BACKOFF_MINUTES = (30, 60)
+# MEETONTRACK-180: the one-minute retry is extra. Old counters still count only these three.
+DELIVERY_RETRY_BACKOFF_MINUTES = (15, 30, 60)
+DELIVERY_TIMING = ("delivery_started_at", "delivery_checked_at", "delivery_retry_at",
+                   "delivery_attempts", "delivery_fast_retry")
 FINAL_RETRIES = "final-retry.json"
 DRIVE_TRANSCRIPT = "transcript.txt"
 # What a send left in report.json; a refresh that sends nothing keeps all of it.
 # MEETONTRACK-146: what the Twenty CRM channel leaves in report.json.
-TWENTY_OUTCOME = ("twenty_status", "twenty_note_id", "twenty_target", "twenty_candidates", "twenty_choice",
+TWENTY_RECEIPT = ("twenty_status", "twenty_note_id", "twenty_note_updated_at", "twenty_note_workspace", "twenty_target")
+TWENTY_OUTCOME = (*TWENTY_RECEIPT, "twenty_candidates", "twenty_choice",
                   "twenty_withheld", "twenty_error", "twenty_next_step")
-DELIVERY_OUTCOME = ("drive_status", "drive_folder", "drive_folder_url", "drive_html_url", "drive_pdf_url",
+DELIVERY_OUTCOME = ("drive_status", "drive_error", "drive_folder", "drive_folder_url", "drive_html_url", "drive_pdf_url",
                     "drive_links_status", "mail_status", "gmail_message_id", "mail_error", "mail_unread",
-                    "telegram_status", "telegram_message_id", "delivery_started_at", "delivery_attempts",
+                    "telegram_status", "telegram_message_id",
                     *TWENTY_OUTCOME)
+
+
+def _delivery_pending(meta: dict, settings: dict) -> bool:
+    return (
+        (delivery_enabled(settings, "drive") and (meta.get("drive_status") != "uploaded"
+                                                 or (settings.get("drive_folder_id") and not drive_links_ready(meta))))
+        or (delivery_enabled(settings, "email") and meta.get("mail_status") not in {"sent", "unknown"})
+        or (delivery_enabled(settings, "telegram") and meta.get("telegram_status") not in {"sent", "unknown"})
+        or (delivery_enabled(settings, "twenty") and not meta.get("twenty_note_id")
+            and meta.get("twenty_status") not in {"sent", "unknown", "needs_choice", "skipped"})
+    )
+
+
+def _retry_due(meta: dict, now: datetime) -> bool:
+    due = _date(meta.get("delivery_retry_at"))
+    return int(meta.get("delivery_attempts") or 0) < AUTO_ATTEMPTS and (not due or due.astimezone() <= now)
+
+
+def _schedule_retry(meta: dict, now: datetime) -> None:
+    attempts = int(meta.get("delivery_attempts") or 0)
+    if not any(meta.get(key) for key in DELIVERY_TIMING):
+        meta["delivery_fast_retry"] = True
+        delay = 1
+    else:
+        if not meta.pop("delivery_fast_retry", False):
+            attempts += 1
+        meta["delivery_attempts"] = attempts
+        delay = DELIVERY_RETRY_BACKOFF_MINUTES[attempts] if attempts < AUTO_ATTEMPTS else None
+    meta["delivery_checked_at"] = now.isoformat()
+    if delay:
+        meta["delivery_retry_at"] = (now + timedelta(minutes=delay)).isoformat()
+    else:
+        meta.pop("delivery_retry_at", None)
 
 
 class ReportPdfError(RuntimeError):
@@ -278,6 +358,7 @@ class MeetingArchive:
         self.after = AfterState(reports_root)
         # Called with the meeting id once a report is made (the Markdown copy, MEETONTRACK-219).
         self.after_report: Callable[[str], None] | None = None
+        self.report_failed: Callable[[], None] | None = None
         self.delivery_monitor = DeliveryHealth(
             reports_root, config_root / "delivery-health.json", self.delivery_retry_days, archive_root, self._meeting_header
         )
@@ -295,11 +376,20 @@ class MeetingArchive:
         self.memo_checker: Callable[[dict], dict | None] | None = None
         # meeting_id -> (meeting.json, report.json) versions already found up to date.
         self._history_checked: dict[str, tuple] = {}
+        self._final_retry_settings = None
+        self._final_refused_until: dict[str, float] = {}
         # Recorded at start, before any meeting is checked (MEETONTRACK-118): a lazy first use could
         # come after a meeting already waited past the window and misread it as history.
         self._final_wait_since = self.delivery_monitor.first_seen("final_wait_since")
         private_dir(self.archive_root, recover=True)
         private_dir(self.reports_root, recover=True)
+
+    @property
+    def glossary(self) -> list[dict]:
+        values = getattr(self._index_state, "values", {})
+        if "$glossary" not in values:
+            values["$glossary"] = interface_preferences(self.config_root / "config.json").get("glossary", [])
+        return values["$glossary"]
 
     @property
     def journal(self) -> list[dict]:
@@ -330,12 +420,23 @@ class MeetingArchive:
             values[filename] = [self.event_router(item) for item in _json(self.config_root / filename, {}).get("items", [])]
         return values[filename]
 
-    def annotate_speakers(self, snapshot: dict, *, not_by_id: frozenset[str] | set[str] = frozenset()) -> dict:
+    @staticmethod
+    def _tile_names(detail, segments):
+        names = list(detail.get("remote_attendees") or [])
+        names.extend(name for key, name in (detail.get("speaker_names") or {}).items() if key != "self")
+        return tile_names(detail.get("frames", []), names, segments)
+
+    def annotate_speakers(self, snapshot: dict, *, canonical=None, not_by_id: frozenset[str] | set[str] = frozenset()) -> dict:
         if snapshot.get("capture_warnings") and not snapshot.get("report"):
             snapshot = {**snapshot, "segments": guard_lost_audio(snapshot["segments"], snapshot["capture_warnings"])}
         if snapshot.get("frames"):
-            snapshot = {**snapshot, "segments": zoom_segments(snapshot["segments"], snapshot["frames"], self.owner_names())}
-        return self.speaker_edits.annotate(snapshot, not_by_id=not_by_id)
+            owners = self.meeting_owners(snapshot)
+            aliases = self._tile_names(snapshot, snapshot["segments"])
+            snapshot = {**snapshot, "segments": zoom_segments(snapshot["segments"], snapshot["frames"], owners, aliases)}
+        annotated = self.speaker_edits.annotate(snapshot, canonical=canonical, not_by_id=not_by_id)
+        if snapshot.get("frames"):
+            label_frames(annotated["frames"], aliases)
+        return annotated
 
     @property
     def frames(self) -> list[dict]:
@@ -412,7 +513,9 @@ class MeetingArchive:
                     or previous.get("logical_interval") == clean.get("logical_interval")):
                 # Replaying the last live export on startup must not republish a finished call.
                 if (previous.get("status") == clean["status"] == "finished"
-                        and previous.get("capture_warnings") and previous.get("updated_at") == clean["updated_at"]
+                        and previous.get("updated_at") == clean["updated_at"]
+                        and previous.get("remote_attendees") == clean.get("remote_attendees")
+                        and not any(s.get("translation_en") for s in clean["segments"])
                         and (self.reports_root / _safe(meeting_id) / "report.json").is_file()):
                     return
                 # The recorder's final transcript wins: a later live export may
@@ -446,7 +549,7 @@ class MeetingArchive:
             # A waiting correction must not land by its start on a changed line that starts
             # at the same moment: it carries by overlap at the import (MEETONTRACK-121).
             shown = {_line_key(s) for s in clean["segments"]}
-            corrected = self.annotate_speakers(clean, not_by_id={
+            corrected = self.annotate_speakers(clean, canonical=previous, not_by_id={
                 segment_id(s) for s in clean.get("corrected_live", []) if _line_key(s) not in shown})
             clean["segments"] = corrected["segments"]
             # A restart or an unavailable translation provider must not erase translations.
@@ -456,6 +559,63 @@ class MeetingArchive:
                     clean[field] = previous[field]
             if previous != clean:
                 _atomic_json(target, clean)
+                if clean["status"] == "finished" and clean.get("remote_attendees"):
+                    self._save_participants(target, clean["remote_attendees"], "recorder")
+
+    def _save_participants(self, meeting: Path, guests: list, source="calendar") -> None:
+        """MEETONTRACK-180: past_reports reads calendar guests independently of speaker attribution."""
+        path = meeting.with_name("participants.json")
+        people = {}
+        for guest in guests:
+            if isinstance(guest, str):
+                guest = {"email" if "@" in guest else "name": guest}
+            if not isinstance(guest, dict):
+                continue
+            person = {key: guest[key].strip() for key in ("name", "email")
+                      if isinstance(guest.get(key), str) and guest[key].strip()}
+            if person:
+                people.setdefault((person.get("email") or person["name"]).casefold(), person)
+        with self.speaker_edits.lock:
+            if not people or not meeting.is_file():
+                return
+            if path.exists():
+                saved = _json(path, {})
+                if (source != "calendar" or not isinstance(saved, dict)
+                        or saved.get("source") not in {"calendar_backfill", "recorder"}
+                        or (self.reports_root / meeting.parent.name / "report.json").exists()):
+                    return
+            _atomic_json(path, {"source": source, "participants": list(people.values())})
+
+    def backfill_participants(self, calendar) -> None:
+        """One pass over recent calls, off the report and delivery threads."""
+        done = self.archive_root / ".participants-backfilled"
+        if done.exists():
+            return
+        now = datetime.now().astimezone()
+        available = calendar and calendar.available()
+        complete = available
+        for path in self._meeting_paths():
+            if path.with_name("participants.json").exists():
+                continue
+            header = self._meeting_header(path)
+            start = _date(header.get("started_at"))
+            if (header.get("status") != "finished" or not start or not start.tzinfo
+                    or not now - timedelta(days=90) <= start <= now):
+                continue
+            guests = _json(path, {}).get("remote_attendees") if header["attendee_version"] else None
+            if not guests and available:
+                end = header["ended_at"] or header["latest_at"] or header["updated_at"]
+                try:
+                    event = recording_event(calendar, header["started_at"], end)
+                except CalendarUnavailable:
+                    complete = False
+                    continue
+                if event:
+                    guests = _guests(event)
+            if isinstance(guests, list) and guests:
+                self._save_participants(path, guests, "calendar_backfill")
+        if complete:
+            done.touch()
 
     def reconcile_boundaries(self, boundaries) -> None:
         """Finalize sessions whose stop export was missed, using native metadata."""
@@ -519,11 +679,16 @@ class MeetingArchive:
             final = canonical_segments(snapshot)
         if final is None or (not final and not snapshot.get("explicit_boundary")):
             return False
+        # Establish the old delivery's baseline before replacing live or previously imported text.
+        meeting_id = _safe(str(snapshot.get("meeting_id") or ""))
+        if (self.reports_root / meeting_id / "report.json").is_file():
+            self.report_detail(meeting_id)
         live = list(snapshot.get("segments") or [])
         if _lines(final) == _lines(live):
             # Already imported by the live file: keep its names, add the recorder's where none.
             # A trusted recorder name also replaces a calendar guess.
-            final = [{**line, "speaker": named["speaker"], "speaker_confidence": named["speaker_confidence"]}
+            final = [named if named.get("speaker_identity") == "manual" else
+                     {**line, "speaker": named["speaker"], "speaker_confidence": named["speaker_confidence"]}
                      if named.get("speaker") and (not line.get("speaker") or (
                          line.get("speaker_confidence") == "calendar-one-on-one"
                          and named.get("speaker_confidence") == "recorder-naming")) else line
@@ -633,7 +798,13 @@ class MeetingArchive:
         detail = self._due_report_detail(meeting_id)
         if not detail:
             return False
-        self.generate_report(meeting_id, on_request=not self._in_delivery_window(detail))
+        recent = self._in_delivery_window(detail)
+        # A late calendar match also belongs to this meeting when CRM delivery is off.
+        if recent and not detail.get("participants") and not detail.get("report", {}).get("delivery_started_at"):
+            calls = [event for event in self._call_context(detail)[0] if not event.get("note")]
+            if len(calls) == 1:
+                self._save_participants(self.archive_root / _safe(meeting_id) / "meeting.json", _guests(calls[0]))
+        self.generate_report(meeting_id, on_request=not recent)
         return True
 
     @_shared_indexes
@@ -658,12 +829,15 @@ class MeetingArchive:
         """The call is recent enough to be sent on its own (and memo-checked)."""
         ended = _date(str(detail.get("ended_at") or ""))
         report = detail.get("report") or {}
+        if report.get("delivery_on_request"):
+            return False
+        if started := _date(report.get("delivery_started_at")):
+            return datetime.now().astimezone() - started.astimezone() <= timedelta(days=self.delivery_retry_days)
         # A final transcript arriving after the window still sends a report that never went out,
         # as the waiting warning promised (MEETONTRACK-118); older history waits for the button.
         return bool(ended and ((datetime.now().astimezone() - ended).total_seconds()
                                <= self.delivery_retry_days * 86400 or (
-            ended >= self._final_wait_from() and not report.get("delivery_started_at")
-            and not report.get("delivery_on_request"))))
+            ended >= self._final_wait_from() and not report.get("delivery_started_at"))))
 
     def report_identity(self, meeting_id: str) -> str:
         """The folder a meeting's report lives in: the last chunk of a continuous call."""
@@ -677,7 +851,7 @@ class MeetingArchive:
             detail = self.report_detail(identity)
         return bool(isinstance(report, dict) and report.get("html") and report.get("pdf") and detail
                     and Path(str(report.get("pdf_path") or "")).is_file()
-                    and report.get("source_signature") == self.source_signature(detail))
+                    and self.report_matches(detail, report))
 
     def _report_retry_ready(self, meeting_id: str, detail: dict) -> bool:
         """A failed report is retried on its own only once the call is over, like any report."""
@@ -691,6 +865,20 @@ class MeetingArchive:
         failed = _date(str(failure.get("failed_at") or "")) if isinstance(failure, dict) else None
         return bool(failed and (datetime.now().astimezone() - failed).total_seconds() < 1800)
 
+    def _final_header(self, path: Path) -> dict:
+        header = self._meeting_header(path)
+        # Older Windows exports lost the default recording folder during archive sync.
+        if (os.name == "nt" and header and not header["recording_dir"] and not header["final_transcript"]
+                and (recording := self._meeting_recording(header, path.parent.name))
+                and (header["status"] == "finished" or _date(recording["ended_at"]))):
+            with self.speaker_edits.lock:
+                saved = _json(path, {})
+                if saved and self._meeting_header(path) == header:
+                    saved["recording_dir"] = recording["dir"]
+                    _atomic_json(path, saved)
+            return self._meeting_header(path)
+        return header
+
     @_shared_indexes
     def finalize_history(self) -> None:
         """Bring finished meetings up to date after they stopped being the current call."""
@@ -699,7 +887,7 @@ class MeetingArchive:
         # while a later chunk of the same call still holds live text.
         for path in sorted(self._meeting_paths()):
             try:
-                header = self._meeting_header(path)
+                header = self._final_header(path)
                 if header.get("status") == "finished":
                     directory = header["recording_dir"]
                     if (header.get("trash_state") == "moving" and directory and Path(directory).parent.is_dir()
@@ -736,9 +924,12 @@ class MeetingArchive:
             try:
                 # A finished analysis rebuild changes no file of the meeting, yet its report may go now.
                 stat = path.stat()
+                header = self._meeting_header(path)
+                directory = header.get("recording_dir")
                 version = (stat.st_mtime_ns, stat.st_size, _mtime(self.reports_root / meeting_id / "report.json"),
                            self.analysis_pending(meeting_id), _mtime(self.reports_root / meeting_id / "after.json"),
-                           capturing, self._summary_wait(self._meeting_header(path)))
+                           _mtime(Path(directory) / "speakers.json") if directory else None,
+                           capturing, self._summary_wait(header))
                 if self._history_checked.get(meeting_id) == version:
                     continue
                 # Remember "nothing to do" only once the 2-minute settling time is long over.
@@ -1008,7 +1199,7 @@ class MeetingArchive:
             if not isinstance(snapshot, dict):
                 return {}
             header = {key: str(snapshot.get(key) or "") for key in
-                      ("started_at", "ended_at", "latest_at", "updated_at", "status", "recording_dir",
+                      ("started_at", "physical_started_at", "ended_at", "latest_at", "updated_at", "status", "recording_dir",
                        "recording_trigger", "stop_reason", "meeting")}
             if self._is_generic_title(header["meeting"]) and not default_app(header["meeting"]):
                 header["speaker_title"] = self._speaker_title(snapshot)
@@ -1016,6 +1207,7 @@ class MeetingArchive:
                 interval = snapshot.get("logical_interval") or {}
                 header.update(explicit_boundary=True, interval_start=interval.get("start"), interval_end=interval.get("end"))
             header["final_transcript"] = str(snapshot.get("final_transcript") or "")
+            header["self_name"] = (snapshot.get("speaker_names") or {}).get("self")
             header["has_words"] = _has_words(snapshot)
             header["trash_state"] = snapshot.get("trash_state")
             header["attendee_version"] = self._attendee_version(snapshot)
@@ -1043,6 +1235,20 @@ class MeetingArchive:
             if folder not in values:
                 values[folder] = self._recording(folder / "meta.json")
             return values[folder]
+        if os.name == "nt" and snapshot:
+            # Never import or retry a neighbouring recording based on the display heuristic.
+            def exact_start(value):
+                # datetime truncates the seventh fractional digit written by DateTimeOffset.
+                if moment := _date(value):
+                    tick = re.search(r"\.\d{6}(\d)", str(value))
+                    return moment, tick[1] if tick else "0"
+
+            started = exact_start(snapshot.get("physical_started_at") or snapshot.get("started_at"))
+            if not started:
+                return None
+            matches = [item for item in self._recordings() if exact_start(item["started_at"]) == started
+                       and Path(item["dir"]).resolve() == Path(item["dir"])]
+            return matches[0] if len(matches) == 1 else None
         if not self._recordings():
             return None
         times = [stamp for field in ("journal", "frames", "meeting_chat")
@@ -1074,6 +1280,7 @@ class MeetingArchive:
             "recording_trigger": (recording or {}).get("meta", {}).get("trigger") or snapshot.get("recording_trigger", ""),
             "stop_reason": (recording or {}).get("meta", {}).get("stop_reason", ""),
             "capture_problems": list((recording or {}).get("meta", {}).get("capture_problems") or []),
+            "recording_dir": (recording or {}).get("dir") or str(snapshot.get("recording_dir") or ""),
             "recording_discarded": bool(snapshot.get("recording_dir") and not Path(snapshot["recording_dir"]).exists()),
         }
 
@@ -1091,6 +1298,9 @@ class MeetingArchive:
             if isinstance(participant_context, dict)
             else []
         )
+        backfill = []
+        if participants and participant_context.get("source") in {"calendar_backfill", "recorder"}:
+            backfill, participants = participants, []
         journal = self._meeting_items("journal", meeting_id)
         frames = self._meeting_items("frames", meeting_id)
         chat = self._meeting_items("meeting_chat", meeting_id)
@@ -1119,7 +1329,6 @@ class MeetingArchive:
                 })
             return None
         recording = self._meeting_recording(snapshot, meeting_id)
-        capture_directory = str(snapshot.get("recording_dir") or "")
         title = self._best_title(snapshot, frames, recording)
         # A stored "translation" repeating its own source is dropped on read (MEETONTRACK-64).
         segments = [{key: value for key, value in segment.items() if key != "translation_en"}
@@ -1134,11 +1343,11 @@ class MeetingArchive:
             "title": title,
             "status": str(snapshot.get("status") or "finished"),
             **self._capture_fields(snapshot, recording),
-            "recording_dir": (recording or {}).get("dir") or capture_directory,
             "audio_file": self._audio_file(recording),
             "transcript": segments,
+            "speaker_names": snapshot.get("speaker_names", {}),
             "capture_warnings": list(snapshot.get("capture_warnings") or []),
-            "journal": collapse_links(sorted(journal, key=lambda i: str(i.get("created_at") or ""))),
+            "journal": collapse_links(sorted(journal, key=lambda i: str(i.get("created_at") or "")), merge_names=False),
             "frames": sorted(frames, key=lambda i: str(i.get("captured_at") or "")),
             "meeting_chat": sorted(chat, key=lambda i: str(i.get("captured_at") or "")),
             "fact_checks": sorted((i for i in self.fact_checks if str(i.get("meeting_id")) == meeting_id),
@@ -1150,14 +1359,26 @@ class MeetingArchive:
                       "final_transcript", "speaker_review", "remote_attendees"):
             if field in snapshot:
                 result[field] = snapshot[field]
+        # Sign saved inputs before inference, spelling cleanup or library titles.
+        saved = {key: snapshot.get(key) for key in ("meeting", "segments", "speaker_names", "speaker_revision",
+                                                    "capture_warnings", "remote_attendees", "logical_interval")}
+        if me := recorder_names(result["recording_dir"])[0]:
+            saved["me"] = me
+        result["raw_signature"] = _digest([
+            saved, frames, _report_journal(journal), chat, participants,
+            [item for item in result["fact_checks"] if item.get("status") != "checking"],
+        ])
         result["final_wait"] = self._final_wait(
             result if snapshot else {}, result["ended_at"], report_meta, (recording or {}).get("meta"),
             _json(self.archive_root / meeting_id / FINAL_RETRIES, {}))
-        annotated = self.annotate_speakers({**result, "segments": segments})
+        annotated = self.annotate_speakers({**result, "segments": segments}, canonical=snapshot)
         annotated["fact_checks"] = with_speakers(annotated["fact_checks"], annotated["segments"])  # corrections reach rows
         # Names spelled as the meeting knows them (MEETONTRACK-218); each line keeps original_text.
-        annotated["transcript"] = respell_segments(annotated, annotated.pop("segments"))
-        return self._library_detail(annotated)
+        annotated["transcript"] = respell_segments(annotated, annotated.pop("segments"), self.glossary)
+        detail = self._library_detail(annotated)
+        if backfill:
+            detail["display_participants"] = backfill
+        return detail
 
     def _final_wait_from(self) -> datetime:
         """Meetings that ended before this are history the final-transcript warning stays quiet
@@ -1197,14 +1418,23 @@ class MeetingArchive:
         if (not failure and meta.get("meeting_id") and snapshot.get("recording_dir")
                 and _empty_final(Path(snapshot["recording_dir"]), meta["meeting_id"])):
             return None
+        if (os.name == "nt" and snapshot.get("recording_dir")
+                and (Path(snapshot["recording_dir"]) / "transcribe.off").is_file()):
+            return None
         if waited < FINAL_WAIT_ATTENTION_SECONDS:
             return {"state": "waiting", "reason": "final_transcript"}
-        # The Windows recorder has no `process` command yet: nothing retries there.
-        if os.name != "nt" and not self._final_retries_spent(retries, datetime.now().astimezone()):
-            return {"state": "retrying", "reason": "final_transcript"}
+        if os.name == "nt":
+            folder = Path(snapshot.get("recording_dir") or "")
+            root = self.recording_locations.roots()[0] if self.recording_locations else self.recordings_root
+            if (not meta or folder.parent != root or folder.resolve() != folder or folder.name.startswith((".", "-"))
+                    or (folder / "transcript.json").exists()):
+                return {"state": "missing", "reason": "final_transcript"}
+        spent = self._final_retries_spent(retries, datetime.now().astimezone())
         deferred = meta.get("transcription_deferred")
-        if isinstance(deferred, dict) and deferred.get("kind") == "needs_choice":
+        if (os.name == "nt" or spent) and isinstance(deferred, dict) and deferred.get("kind") == "needs_choice":
             return {"state": "missing", "reason": "needs_choice"}
+        if not spent:
+            return {"state": "retrying", "reason": "final_transcript"}
         return {"state": "missing", "reason": "final_transcript"}
 
     @staticmethod
@@ -1231,19 +1461,36 @@ class MeetingArchive:
         return attempts >= AUTO_ATTEMPTS and (
             not last or now >= last + timedelta(minutes=FINAL_RETRY_BACKOFF_MINUTES[AUTO_ATTEMPTS - 1]))
 
+    @_shared_indexes
     def final_retries_due(self) -> list[tuple[str, Path]]:
         """(meeting id, recording folder) whose final transcript should be made again now.
 
-        The caller runs the recorder's `process --again` on the folder, the same
-        as the command line, and calls `note_final_retry` once it has started.
+        The caller records whether the recorder accepted the request.
         Never during a recording: the transcription would compete with it.
         """
-        if os.name == "nt" or self._capture_active():
+        if self._capture_active():
             return []
+        if os.name == "nt":
+            config = _json(self.config_root / "config.json", {})
+            if isinstance(config, dict):
+                stt = config.get("stt")
+                settings = _digest([stt.get("choice") if isinstance(stt, dict) else None,
+                                    config.get("transcription"), config.get("cloud_account")])
+                if settings != self._final_retry_settings:
+                    self._final_refused_until.clear()
+                    self._final_retry_settings = settings
+            clock = time.monotonic()
+            self._final_refused_until = {mid: until for mid, until in self._final_refused_until.items() if until > clock}
         now = datetime.now().astimezone()
         due = []
         for path in sorted(self._meeting_paths()):
-            snapshot = self._meeting_header(path)
+            if path.parent.name in self._final_refused_until:
+                continue
+            try:
+                snapshot = self._final_header(path)
+            except Exception as exc:
+                print(f"recording folder recovery failed for {path.parent.name}: {type(exc).__name__}", flush=True)
+                continue
             if (snapshot.get("final_transcript")
                     or snapshot.get("status") != "finished" or not snapshot.get("recording_dir")):
                 continue  # Cheap checks first: the full detail reads every index.
@@ -1257,13 +1504,16 @@ class MeetingArchive:
             if (folder / "transcript.json").exists() or not (folder / "meta.json").is_file():
                 continue
             wait = (self.detail(path.parent.name) or {}).get("final_wait") or {}
-            if wait.get("state") != "retrying":
-                continue
-            due.append((path.parent.name, folder))
+            # Windows rechecks the plan without charging an attempt until it is usable.
+            if wait.get("state") == "retrying" or (os.name == "nt" and wait.get("reason") == "needs_choice"):
+                due.append((path.parent.name, folder))
         return due
 
-    def note_final_retry(self, meeting_id: str) -> None:
-        """One automatic re-transcription started for this meeting."""
+    def note_final_retry(self, meeting_id: str, *, accepted: bool = True) -> None:
+        """Only a started transcription spends an attempt."""
+        if not accepted:
+            self._final_refused_until[meeting_id] = time.monotonic() + 30 * 60
+            return
         path = self.archive_root / _safe(meeting_id) / FINAL_RETRIES
         retries = _json(path, {})
         _atomic_json(path, {"attempts": int((retries if isinstance(retries, dict) else {}).get("attempts") or 0) + 1,
@@ -1344,7 +1594,7 @@ class MeetingArchive:
             return True
         values = [detail.get("title", ""), detail.get("started_at", "")]
         for item in [*detail.get("transcript", []), *detail.get("journal", []),
-                     *detail.get("meeting_chat", []), *detail.get("participants", [])]:
+                     *detail.get("meeting_chat", []), *detail.get("participants", []), *detail.get("display_participants", [])]:
             values.extend(str(item.get(key) or "") for key in ("text", "speaker", "sender", "name"))
         return any(query in str(value).casefold() for value in values)
 
@@ -1463,6 +1713,7 @@ class MeetingArchive:
         if not all(chain):
             return None
         canonical = dict(chain[-1])
+        canonical.pop("display_participants", None)
         canonical["started_at"] = chain[0].get("started_at", "")
         canonical["ended_at"] = chain[-1].get("ended_at", "")
         start = _date(str(canonical["started_at"] or ""))
@@ -1478,7 +1729,7 @@ class MeetingArchive:
         canonical["journal"] = collapse_links(self._dedupe_items(
             [entry for item in chain for entry in item.get("journal", [])],
             "created_at",
-        ))
+        ), merge_names=False)
         canonical["frames"] = self._dedupe_items(
             [entry for item in chain for entry in item.get("frames", [])],
             "captured_at",
@@ -1500,13 +1751,21 @@ class MeetingArchive:
                     participant_names.add(name)
                     participants.append(participant)
         canonical["participants"] = participants
+        if len(chain) > 1:
+            canonical["remote_attendees"] = list(dict.fromkeys(
+                name for item in chain for name in item.get("remote_attendees") or []))
+            canonical["capture_warnings"] = [w for item in chain for w in item.get("capture_warnings") or []]
+            canonical["capture_problems"] = list(dict.fromkeys(
+                code for item in chain for code in item.get("capture_problems") or [] if isinstance(code, str)))
+            # The existing warnings say a track was absent for the entire call.
+            canonical["whole_call_capture_problems"] = [
+                code for code in canonical["capture_problems"]
+                if all(code in (item.get("capture_problems") or []) for item in chain)]
+            canonical["recording_dirs"] = [item.get("recording_dir") for item in chain]
         canonical["source_meeting_ids"] = [item["meeting_id"] for item in chain]
         # Read with the very text above: a final import racing this read cannot
         # pair a final mark with live text (MEETONTRACK-94).
         canonical["all_final"] = all(item.get("final_transcript") for item in chain)
-        canonical["report"] = _json(
-            self.reports_root / canonical["meeting_id"] / "report.json", {}
-        )
         if canonical.get("explicit_boundary"):
             canonical["audio_file"] = ""
             canonical["audio_note"] = "Original continuous recording is local only; this meeting uses the indicated audio range."
@@ -1518,7 +1777,31 @@ class MeetingArchive:
         canonical["journal"] = [item for item in canonical["journal"] if f"journal:{item.get('id')}" not in removed]
         canonical["fact_checks"] = [item for item in canonical["fact_checks"] if f"fact:{item.get('id')}" not in removed]
         canonical["after_edits"] = {key: after[key] for key in ("summary", "next_steps", "removed") if after[key]}
+        canonical["raw_signature"] = _digest([[item.get("raw_signature") for item in chain], canonical["after_edits"]])
+        path = self.reports_root / canonical["meeting_id"] / "report.json"
+        with self.lock:
+            report = canonical["report"] = _json(path, {})
+            if report and not _went(report):
+                receipts = _json(path.with_name("delivery-receipts.json"), {})
+                if isinstance(receipts, dict) and _went(receipts):
+                    report.update(receipts)
+            if _went(report) and not report.get("raw_signature"):
+                # Adopt only inputs already present at print time.
+                printed = _mtime(path.with_name("index.html")) or _mtime(path) or 0
+                # The journal and fact files are shared by all meetings: their time says nothing about this one.
+                inputs = []
+                for item in chain:
+                    inputs.append(self.archive_root / item["meeting_id"] / "meeting.json")
+                    if directory := item.get("recording_dir"):
+                        inputs.extend([Path(directory) / "transcript.json", Path(directory) / "speakers.json"])
+                saved = [_mtime(source) or 0 for source in inputs] + [(after["changed_at"] or 0) * 1e9]
+                saved += [at.timestamp() * 1e9 for item in canonical["fact_checks"]
+                          if (at := _date(str(item.get("checked_at") or "")))]
+                if max(saved) <= printed:
+                    report["raw_signature"] = canonical["raw_signature"]
+                    _atomic_json(path, report)
         self._name_zoom_host(canonical)
+        canonical["_speech"] = self._speech(canonical["transcript"])
         if len(chain) > 1 and (app := default_app(canonical["source_title"])):
             # Use all chunks for the generated title, preserving an explicit rename.
             for chunk in reversed(chain):
@@ -1546,9 +1829,9 @@ class MeetingArchive:
                 or len({item.get("voice_id") for item in far if item.get("voice_id")}) > 1):
             return
         host = hosts.pop()
-        speakers = _json(Path(str(detail.get("recording_dir") or "")) / "speakers.json", {})
-        me = str(((speakers.get("speakers") or {}).get("me") or {}).get("name") or "") if isinstance(speakers, dict) else ""
-        mine = {me, *(str(item.get("speaker") or "") for item in detail.get("transcript", [])
+        me, _ = recorder_names(detail.get("recording_dir"))
+        mine = {me, (detail.get("speaker_names") or {}).get("self"),
+                *(str(item.get("speaker") or "") for item in detail.get("transcript", [])
                       if item.get("source") == "microphone")}
         if any(name and name.split()[0].casefold() == host.split()[0].casefold() for name in mine):
             return
@@ -1649,11 +1932,86 @@ class MeetingArchive:
 
     @staticmethod
     def _choose_frames(frames: list[dict], limit: int = 18) -> list[dict]:
-        existing = [item for item in frames if Path(str(item.get("path") or "")).is_file()]
-        if len(existing) <= limit:
-            return existing
-        indexes = {round(index * (len(existing) - 1) / (limit - 1)) for index in range(limit)}
-        return [existing[index] for index in sorted(indexes)]
+        """MEETONTRACK-198: select illustrations only. All frames still supply names."""
+        def captured(item):
+            at = _date(item.get("captured_at"))
+            return at.timestamp() if at else 0
+
+        def spread(items, count):
+            items.sort(key=captured)
+            if count <= 0:
+                return []
+            if len(items) <= count:
+                return items
+            if count == 1:
+                return items[-1:]
+            times = [captured(item) for item in items]
+            if not times[0] or times[-1] == times[0]:
+                times = range(len(items))
+            indexes = [0]
+            for slot in range(1, count - 1):
+                target = times[0] + (times[-1] - times[0]) * slot / (count - 1)
+                available = range(indexes[-1] + 1, len(items) - count + slot + 1)
+                indexes.append(min(available, key=lambda i: abs(times[i] - target)))
+            return [items[i] for i in indexes] + items[-1:]
+
+        slides, portraits, legacy = [], {}, []
+        for item in sorted(frames, key=captured):
+            kind = item.get("kind")
+            path = Path(str(item.get("path") or ""))
+            if kind == "discard" or not path.is_file():
+                continue
+            if kind not in ("shared", "participants"):
+                legacy.append(item)
+                continue
+
+            preview, sharpness = None, 0
+            if Image is not None:
+                try:
+                    with Image.open(path) as image:
+                        image.draft("RGB", (480, 270))
+                        sample = image.resize((480, 270)).convert("RGB")
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    continue
+                edges = sample.convert("L").filter(ImageFilter.FIND_EDGES)
+                sharpness = ImageStat.Stat(edges.crop((1, 1, 479, 269))).var[0]
+                if kind == "shared":
+                    preview = sample.resize((64, 36))
+
+            labels = item.get("participant_labels") or [item.get("speaker") or ""]
+            names = frozenset(" ".join(label.casefold().split()) for label in labels if isinstance(label, str) and label.strip())
+            if kind == "participants":
+                if names not in portraits or sharpness >= portraits[names][0]:
+                    portraits[names] = sharpness, item
+                continue
+
+            # A changed value matters even on visually identical slides. Ignore tile names and timers.
+            lines = (" ".join(line.split()) for line in (item.get("visual_text") or "").splitlines())
+            text = " ".join(line for line in lines if line and line.casefold() not in names
+                            and not re.fullmatch(r"\d{1,2}:\d\d(?::\d\d)?", line))
+            for i, (prior, picture, peak, _) in enumerate(slides):
+                lost_focus = sharpness < peak / 2
+                if preview is None or (text != prior and not (lost_focus and not text)):
+                    continue
+                # The last view of a drawing stays. A local threshold would repeat a slide for every camera tile.
+                if max(ImageStat.Stat(ImageChops.difference(preview, picture)).mean) > 3:
+                    continue
+                # Prefer the last view unless it lost focus. Compare against the sharpest, not a gradual blur.
+                if not lost_focus:
+                    slides[i] = text, picture, max(peak, sharpness), item
+                break
+            else:
+                slides.append((text, preview, sharpness, item))
+
+        shared = spread([item for _, _, _, item in slides], limit)
+        if len(shared) < len(slides):
+            print(f"report frame cap {limit}: omitted {len(slides) - len(shared)} of {len(slides)} distinct shared frames",
+                  flush=True)
+        if not slides and not portraits and len(legacy) > limit:
+            # The rule reports were printed with before frames had a kind: their files are numbered by it.
+            return [legacy[i] for i in sorted({round(n * (len(legacy) - 1) / (limit - 1)) for n in range(limit)})]
+        others = legacy + [item for _, item in portraits.values()]
+        return sorted(shared + spread(others, limit - len(shared)), key=captured)
 
     def report_gate(self, meeting_id: str) -> threading.Lock:
         with self.lock:
@@ -1690,6 +2048,8 @@ class MeetingArchive:
 
     def _record_report_failure(self, meeting_id: str, exc: Exception, fallback: str = "") -> None:
         path = self.reports_root / _safe(str(meeting_id)) / REPORT_FAILURE
+        if self.report_failed and not fallback:  # HTML ready without a PDF still counts as a report.
+            self.report_failed()
         try:
             previous = _json(path, {})
             attempts = int(previous.get("attempts") or 0) if isinstance(previous, dict) else 0
@@ -1732,9 +2092,11 @@ class MeetingArchive:
         if result is None:
             return None
         with self.lock:
-            if result.get("incoming"):
+            if result.get("incoming") or result.get("general"):
                 # The final check wrote the journal during this history pass (MEETONTRACK-194).
-                getattr(self._index_state, "values", {}).pop("journal.json", None)
+                indexes = getattr(self._index_state, "values", {})
+                for key in ("journal.json", "$journal", "$by_id:journal"):
+                    indexes.pop(key, None)
             path = self.reports_root / detail["meeting_id"] / "report.json"
             stored = _json(path, None)
             if isinstance(stored, dict):
@@ -1765,7 +2127,25 @@ class MeetingArchive:
             for index, frame in enumerate(selected_frames, start=1):
                 source = Path(str(frame.get("path") or ""))
                 target = assets / f"frame-{index:02d}.jpg"
-                shutil.copy2(source, target)
+                image = None
+                if Image is not None:
+                    try:
+                        image = Image.open(source)
+                    except (OSError, ValueError, Image.DecompressionBombError):
+                        pass  # Older archives can contain images Pillow cannot open.
+                if image is None:
+                    shutil.copy2(source, target)
+                else:
+                    with image:
+                        if max(image.size) <= 1600 and source.stat().st_size <= REPORT_FRAME_BYTES:
+                            shutil.copy2(source, target)
+                        else:
+                            image.thumbnail((1600, 1600))
+                            image.save(target, quality=85)
+                            while target.stat().st_size > REPORT_FRAME_BYTES:
+                                image.thumbnail((image.width * 4 // 5, image.height * 4 // 5))
+                                image.save(target, quality=85)
+                target.chmod(0o600)
                 rendered_frames.append({**frame, "asset": f"assets/{target.name}"})
             document = self._report_html(detail, rendered_frames)
             html_path = report_dir / "index.html"
@@ -1787,7 +2167,9 @@ class MeetingArchive:
 
             with self.lock:
                 fresh = self.report_detail(meeting_id)
-                if fresh and self.source_signature(fresh) != source_signature and attempt < 2:
+                current = not fresh or (fresh.get("raw_signature") == detail.get("raw_signature")
+                                        and self.source_signature(fresh) == source_signature)
+                if not current and attempt < 2:
                     printed.unlink(missing_ok=True)
                     continue  # The meeting changed while Chrome printed: print the new text.
                 if pdf_error:
@@ -1799,7 +2181,7 @@ class MeetingArchive:
                     standalone.unlink(missing_ok=True)
                 meta, previous_report, previous_delivery = self._report_meta(detail, report_dir, html_path,
                                                             None if pdf_error else pdf_path,
-                                                            len(rendered_frames), source_signature,
+                                                            selected_frames, source_signature,
                                                             deliver=deliver, on_request=on_request,
                                                             pdf_error=str(pdf_error or ""))
                 ready = self._ready_for_delivery(detail)
@@ -1809,8 +2191,21 @@ class MeetingArchive:
                     meta["ready_at"] = datetime.fromtimestamp(self.after.clock()).astimezone().isoformat()
                 ready_at = _date(str(meta.get("ready_at") or ""))
                 ready_epoch = ready_at.timestamp() if ready_at else None
+                # Reprinting while a channel is backing off must not send early or reset its counter.
+                drive_only = False
+                if deliver and not previous_report.get("delivery_on_request") and previous_report:
+                    settings = _json(self.config_root / "delivery.json", {})
+                    if _delivery_pending(previous_report, settings):
+                        if not _retry_due(meta, datetime.now().astimezone()):
+                            # Drive could not attempt an upload until the first PDF became available.
+                            drive_only = bool(previous_report.get("pdf_error") and not pdf_error
+                                              and delivery_enabled(settings, "drive"))
+                            deliver = drive_only
+                    elif previous_report.get("drive_status") == "uploaded" and previous_delivery.get("drive_status") == "pending":
+                        # A revised Drive copy starts its own retries after a completed delivery.
+                        for key in DELIVERY_TIMING:
+                            meta.pop(key, None)
                 # Never send text older than what is on disk now (the last print attempt keeps it).
-                current = not fresh or self.source_signature(fresh) == source_signature
                 # The gate check and the "sending" mark in one step: a Hold after it answers "sending".
                 taken = (self.after.begin_send(identity, ready_epoch)
                          if deliver and not meta.get("delivery_on_request") and ready and current else None)
@@ -1821,7 +2216,13 @@ class MeetingArchive:
                 # profile must not change mid-send); a slow Drive upload still blocks it.
                 try:
                     if sending:
-                        delivery = self.deliver(detail, meta, previous=previous_delivery)
+                        self.after.cancel(identity)
+                        try:
+                            delivery = self.deliver(detail, meta, previous=previous_delivery,
+                                                    **({"channels": {"drive"}} if drive_only else {}))
+                        except Exception as exc:
+                            self._record_retry_error(report_dir / "report.json", datetime.now().astimezone(), exc)
+                            raise
                     elif deliver and not meta.get("delivery_on_request"):
                         # "unknown" (a send whose outcome was lost) stays: only the person resends it.
                         delivery = {
@@ -1854,14 +2255,6 @@ class MeetingArchive:
                                 delivery[key] = "pending"
                     meta.update(delivery)
                     checked_at = datetime.now().astimezone()
-                    if sending:
-                        meta["delivery_checked_at"] = checked_at.isoformat(timespec="seconds")
-                        meta["delivery_retry_at"] = (
-                            checked_at + timedelta(minutes=15)
-                        ).isoformat(timespec="seconds")
-                    else:
-                        meta.update({key: previous_delivery[key] for key in ("delivery_checked_at", "delivery_retry_at")
-                                     if key in previous_delivery})
                     # The retry window runs from the first send; older reports have no
                     # such date, so a report that already had an outcome keeps its own.
                     started = previous_delivery.get("delivery_started_at") or (
@@ -1874,6 +2267,10 @@ class MeetingArchive:
                             _date(str(started or "")) and (checked_at - _date(str(started))).total_seconds()
                             > self.delivery_retry_days * 86400)):
                         started = None
+                        for key in DELIVERY_TIMING:
+                            meta.pop(key, None)
+                    if sending and not drive_only:
+                        _schedule_retry(meta, checked_at)
                     if started or sending:
                         meta["delivery_started_at"] = started or checked_at.isoformat(timespec="seconds")
                     _atomic_json(report_dir / "report.json", meta)
@@ -1885,21 +2282,24 @@ class MeetingArchive:
             return {**meta, "meeting_id": detail["meeting_id"]}
         raise AssertionError("unreachable")  # The last attempt always saves.
 
-    def _report_meta(self, detail: dict, report_dir: Path, html_path: Path, pdf_path: Path | None, frames: int,
+    def _report_meta(self, detail: dict, report_dir: Path, html_path: Path, pdf_path: Path | None, frames: list[dict],
                      source_signature: str, *, deliver: bool, on_request: bool,
                      pdf_error: str = "") -> tuple[dict, dict, dict]:
-        previous_report = {**(detail.get("report") or {}),
-                           **_json(report_dir / "report.json", {}),
-                           **_json(report_dir / "delivery-receipts.json", {})}
+        receipts = self.delivery_receipts(report_dir)
+        previous_report = {**(detail.get("report") or {}), **_json(report_dir / "report.json", {}), **receipts}
         previous_delivery = dict(previous_report)
         if (previous_report.get("source_signature") != source_signature
                 and previous_report.get("drive_status") == "uploaded"):
             # A revised PDF must replace its Drive copy, but a previously
             # delivered email or Telegram message must never be resent.
             previous_delivery["drive_status"] = "pending"
+            if receipts.pop("drive_status", None):
+                _atomic_json(report_dir / "delivery-receipts.json", receipts)
         meta = {
-            **{key: previous_report[key] for key in ("last_delivery_request", "last_delivery_result", "mail_error",
-                                                     "ready_at", "memo_check", "mail_to", "telegram_to")
+            **{key: previous_report[key] for key in (*DELIVERY_TIMING, *TWENTY_RECEIPT, "twenty_choice",
+                                                     "twenty_rematch", "update_attempted_at", *UPDATE_STATUS.values(),
+                                                     "last_delivery_request", "last_delivery_result", "mail_error",
+                                                     "drive_error", "ready_at", "memo_check", "mail_to", "telegram_to")
                if key in previous_report},
             "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "html": f"/api/archive/report/{detail['meeting_id']}/index.html",
@@ -1907,7 +2307,8 @@ class MeetingArchive:
             "html_path": str(html_path),
             "pdf_path": str(pdf_path or ""),
             **({"pdf_error": pdf_error} if pdf_error else {}),
-            "included_frames": frames,
+            "included_frames": len(frames),
+            "included_frame_ids": [frame.get("id") or frame.get("path") for frame in frames],
             "drive_status": "pending",
             # Keep sent markers durable even if the process exits during
             # a slow Drive refresh; a restart must not resend the memo.
@@ -1915,8 +2316,17 @@ class MeetingArchive:
             "telegram_status": str(previous_report.get("telegram_status") or "not_configured"),
             "gmail_message_id": previous_report.get("gmail_message_id"),
             "source_signature": source_signature,
+            "raw_signature": detail.get("raw_signature"),
             "generated_while_recording": not self._ready_for_delivery(detail),
         }
+        # A new edit goes to every original recipient. An uncertain message still needs explicit Retry.
+        if previous_report.get("source_signature") != source_signature and any(k in meta for k in UPDATE_STATUS.values()):
+            after = self.after.read(detail["meeting_id"])
+            attempted = meta.get("update_attempted_at") or after["resent_at"]
+            if (attempted and after["changed_at"] and after["changed_at"] > attempted
+                    and "unknown" not in (meta.get("mail_update_status"), meta.get("telegram_update_status"))):
+                for key in UPDATE_STATUS.values():
+                    meta.pop(key, None)
         # Past the delivery window nothing is sent on its own, also after a
         # later refresh that sends nothing; the person's button sends it.
         if on_request or (not deliver and previous_report.get("delivery_on_request")):
@@ -1953,34 +2363,25 @@ class MeetingArchive:
     def _retry_report(self, path: Path, settings: dict, now: datetime) -> bool:
         """Retry one report's delivery; True when a delivery was attempted."""
         meta = _json(path, {})
-        if not isinstance(meta, dict) or meta.get("report_missing") or meta.get("delivery_on_request"):
-            return False  # Only the person's button sends it.
-        generated = _date(str(meta.get("delivery_started_at") or meta.get("generated_at") or ""))
-        if not generated or (now - generated).total_seconds() > self.delivery_retry_days * 86400:
-            return False  # The window runs from the first send, not from a later refresh.
-        retry_at = _date(str(meta.get("delivery_retry_at") or ""))
-        if retry_at and retry_at > now:
+        if not isinstance(meta, dict) or meta.get("report_missing"):
             return False
-        attempts = int(meta.get("delivery_attempts") or 0)
-        if attempts >= AUTO_ATTEMPTS:
-            return False  # Shown to the person now; their button sends it again.
-        wants_drive = delivery_enabled(settings, "drive")
-        wants_mail = delivery_enabled(settings, "email") and meta.get("mail_status") != "unknown"
-        wants_telegram = delivery_enabled(settings, "telegram") and meta.get("telegram_status") != "unknown"
-        # A record the person must choose is not retried on its own (MEETONTRACK-146).
-        wants_twenty = (delivery_enabled(settings, "twenty")
-                        and meta.get("twenty_status") not in {"sent", "unknown", "needs_choice", "skipped"})
-        pending = (
-            (wants_drive and meta.get("drive_status") != "uploaded")
-            or (wants_drive and settings.get("drive_folder_id") and not drive_links_ready(meta))
-            or (wants_mail and meta.get("mail_status") != "sent")
-            or (wants_telegram and meta.get("telegram_status") != "sent")
-            or wants_twenty
-        )
-        if not pending:
+        generated = _date(str(meta.get("delivery_started_at") or meta.get("generated_at") or ""))
+        if not generated:
+            return False
+        on_request = meta.get("delivery_on_request") or now - generated.astimezone() > timedelta(days=self.delivery_retry_days)
+        if on_request and not self.after.requested(path.parent.name):
+            return False
+        if not _delivery_pending(meta, settings):
+            if on_request:
+                self.after.cancel(path.parent.name)
             return False
         ready_at = _date(str(meta.get("ready_at") or ""))
         ready_epoch = ready_at.timestamp() if ready_at else None
+        if not on_request and not _retry_due(meta, now):
+            # A full scan just before the one-minute deadline would otherwise wait another minute.
+            if meta.get("delivery_fast_retry") and (due := _date(meta.get("delivery_retry_at"))):
+                self.after.blocked(path.parent.name, ready_epoch, retry_at=due.timestamp())
+            return False
         if not self.after.gate(path.parent.name, ready_epoch)["open"]:
             self.after.blocked(path.parent.name, ready_epoch)  # The delivery loop wakes it when it opens.
             return False
@@ -2013,17 +2414,19 @@ class MeetingArchive:
                     self.after.blocked(path.parent.name, ready_epoch)
                     return False  # A Hold pressed since the check above wins.
                 try:
-                    meta.update(self.deliver(detail, meta, previous=meta))
-                    meta.setdefault("delivery_started_at", now.isoformat(timespec="seconds"))
-                    meta["delivery_checked_at"] = now.isoformat(timespec="seconds")
-                    # Three automatic attempts with backoff (MEETONTRACK-189 step 7);
-                    # after the last, no next attempt is promised.
-                    meta["delivery_attempts"] = attempts + 1
-                    if attempts + 1 < AUTO_ATTEMPTS:
-                        meta["delivery_retry_at"] = (now + timedelta(
-                            minutes=DELIVERY_RETRY_BACKOFF_MINUTES[attempts])).isoformat(timespec="seconds")
-                    else:
+                    self.after.cancel(path.parent.name)
+                    if on_request:
+                        # MEETONTRACK-178: show this one outcome in delivery health without starting a new window.
+                        meta["delivery_on_request"] = True
+                        meta.setdefault("last_delivery_request", f"after-{taken}")
                         meta.pop("delivery_retry_at", None)
+                    meta.update(self.deliver(detail, meta, previous=meta))
+                    checked = max(now, datetime.now().astimezone())
+                    if on_request:
+                        meta["delivery_checked_at"] = checked.isoformat()
+                    else:
+                        _schedule_retry(meta, checked)
+                    meta.setdefault("delivery_started_at", now.isoformat(timespec="seconds"))
                     _atomic_json(path, meta)
                     if _went(meta):
                         self.after.delivered(path.parent.name, taken)
@@ -2034,7 +2437,7 @@ class MeetingArchive:
         return True
 
     def _record_retry_error(self, path: Path, now: datetime, exc: Exception) -> None:
-        """A report whose retry threw: try again in 15 minutes, and say why in report.json.
+        """A report whose retry threw: use the same backoff and say why in report.json.
 
         Before, the exception left the scan, so the same report threw first on every
         60-second pass and no older report was ever retried (MEETONTRACK-189 P1-12).
@@ -2045,11 +2448,7 @@ class MeetingArchive:
                 meta = _json(path, {})
                 if not isinstance(meta, dict):
                     return
-                attempts = int(meta.get("delivery_attempts") or 0)
-                meta["delivery_attempts"] = attempts + 1  # A throw is an attempt too.
-                meta["delivery_retry_at"] = (now + timedelta(
-                    minutes=DELIVERY_RETRY_BACKOFF_MINUTES[min(attempts, len(DELIVERY_RETRY_BACKOFF_MINUTES) - 1)]
-                )).isoformat(timespec="seconds")
+                _schedule_retry(meta, max(now, datetime.now().astimezone()))
                 meta["delivery_error"] = f"{type(exc).__name__}: {exc}"[:300]
                 _atomic_json(path, meta)
         except Exception:  # noqa: BLE001 - recording the error must not raise either
@@ -2110,6 +2509,8 @@ class MeetingArchive:
             snapshot.update(capture, meeting_id=identity, report=report)
             wait = self._final_wait(snapshot, capture["ended_at"], report, (recording or {}).get("meta"),
                                     _json(path.parent / FINAL_RETRIES, {}))
+            if snapshot["recording_discarded"] and not snapshot["recording_trigger"]:
+                snapshot["recording_trigger"] = "mic-activity"  # Only automatic recordings are thrown away as too short.
             if not wait or wait["state"] != "missing" or self._short_automatic(snapshot):
                 continue
             health["undelivered"].append({"meeting_id": path.parent.name, "channels": [], "uncertain": False,
@@ -2171,8 +2572,8 @@ class MeetingArchive:
                     "telegram_status": str(readable.get("telegram_status") or "unknown"),
                     "drive_status": str(readable.get("drive_status") or "pending"),
                     **{key: value for key, value in receipts.items()
-                       if key in {"mail_status", "gmail_message_id", "telegram_status", "telegram_message_id",
-                                  "twenty_status", "twenty_note_id"}},
+                       if key in {"drive_status", "drive_error", "mail_status", "gmail_message_id",
+                                  "telegram_status", "telegram_message_id", *TWENTY_RECEIPT}},
                     "state_repaired_at": now.isoformat(timespec="seconds"),
                 }
                 repaired.pop("report_missing", None)
@@ -2361,9 +2762,10 @@ class MeetingArchive:
             "segments": original_segments(detail.get("transcript", [])),
             "speaker_revision": detail.get("speaker_revision", 0),
             "capture_warnings": detail.get("capture_warnings", []),
-            "journal": detail.get("journal", []),
+            "journal": _report_journal(detail.get("journal", [])),
             "frames": [
                 {key: item.get(key) for key in ("id", "captured_at", "speaker", "participant_labels", "path")}
+                | ({"kind": item["kind"], "visual_text": item.get("visual_text")} if item.get("kind") else {})
                 for item in detail.get("frames", [])
             ],
             "chat": detail.get("meeting_chat", []),
@@ -2376,9 +2778,8 @@ class MeetingArchive:
             material["after"] = detail["after_edits"]
         if detail.get("remote_attendees"):  # the roster shows invitees (MEETONTRACK-197); absent keeps old signatures
             material["remote_attendees"] = detail["remote_attendees"]
-        return hashlib.sha256(
-            json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")
-        ).hexdigest()
+
+        return _digest(material)
 
     def _markers(self) -> list[Path]:
         return (self.recording_locations.markers() if self.recording_locations
@@ -2414,12 +2815,15 @@ class MeetingArchive:
         if not isinstance(report, dict) or report.get("report_missing"):
             # A lost report is created again only when the person asks: it is sent too.
             return False
-        return bool(report.get("generated_while_recording")) or (
-            report.get("source_signature") != self.source_signature(detail)
-        )
+        return bool(report.get("generated_while_recording")) or not self.report_matches(detail, report)
 
     def report_matches(self, detail: dict, meta: dict) -> bool:
         """The stored PDF was made from the meeting's current text (MEETONTRACK-94)."""
+        if meta.get("raw_signature") and detail.get("raw_signature"):
+            if meta["raw_signature"] != detail["raw_signature"]:
+                return False
+            if _went(meta):
+                return True
         return meta.get("source_signature") == self.source_signature(detail)
 
     def _ready_for_delivery(self, detail: dict) -> bool:
@@ -2495,6 +2899,8 @@ class MeetingArchive:
 
     def _gws_call(self, *args: str, timeout: int = 60, diagnostics: dict | None = None) -> dict | None:
         """Use the already-authorized Workspace CLI without exposing tokens."""
+        if diagnostics is not None:
+            diagnostics.pop("exit_code", None)  # A timeout has no exit code, even after a successful lookup.
         if self.delivery_settings.profile() == "custom":
             from google_api import delivery
             try:
@@ -2509,7 +2915,8 @@ class MeetingArchive:
             gws = self.delivery_settings.executable()
         except ValueError as error:
             if diagnostics is not None:
-                diagnostics.update(provider="gws", reason=str(error))
+                diagnostics.update(provider="gws", reason=str(error) if str(error) in {
+                    "google_not_connected", "google_connector_missing"} else "client_unavailable")
             return None
         try:
             # gws confines uploads/attachments to cwd. Keep it local to this
@@ -2524,6 +2931,8 @@ class MeetingArchive:
                 if diagnostics is not None:
                     diagnostics.update(MeetingArchive._delivery_failure("gws", result))
                 return None
+            if diagnostics is not None and args[0] == "drive":
+                diagnostics["exit_code"] = result.returncode  # Even a zero exit can have an invalid response.
             from google_context import json_payload
             payload = json_payload(result.stdout or "{}")
             return payload if isinstance(payload, dict) else None
@@ -2605,69 +3014,80 @@ class MeetingArchive:
                 break
         return {"provider": provider, "reason": reason, "exit_code": result.returncode}
 
-    def _gws_items(self, parent_id: str, name: str) -> list[dict]:
+    def _gws_items(self, parent_id: str, name: str, diagnostics: dict) -> list[dict] | None:
         escaped = name.replace("'", "\\'")
         params = json.dumps({
             "q": f"'{parent_id}' in parents and name = '{escaped}' and trashed = false",
             "fields": "files(id,name,mimeType,webViewLink)", "pageSize": 20,
         })
-        payload = self._gws_call("drive", "files", "list", "--params", params) or {}
-        return [item for item in payload.get("files", []) if isinstance(item, dict)]
+        diagnostics["step"] = "list"
+        payload = self._gws_call("drive", "files", "list", "--params", params, diagnostics=diagnostics)
+        items = (payload or {}).get("files")
+        if not isinstance(items, list) or any(not isinstance(item, dict) or not item.get("id") for item in items):
+            return None  # A failed lookup must never create a second folder or file.
+        return items
 
     def _upload_drive_report_gws(
-        self, reports_folder_id: str, folder_name: str, source: Path
+        self, reports_folder_id: str, folder_name: str, source: Path, diagnostics: dict
     ) -> tuple[str, dict[str, str]]:
         """Upload a private report tree with the user's existing Google token."""
-        folder = next(
-            (item for item in self._gws_items(reports_folder_id, folder_name)
-             if item.get("mimeType") == "application/vnd.google-apps.folder"), None
-        )
-        if not folder:
-            folder = self._gws_call(
+        # MEETONTRACK-300: keep only the operation and report-owned names, never the folder title.
+        diagnostics.update(provider="google_oauth" if self.delivery_settings.profile() == "custom" else "gws",
+                           reason="invalid_response")
+
+        def ensure_folder(parent: str, name: str) -> dict | None:
+            items = self._gws_items(parent, name, diagnostics)
+            if items is None:
+                return None
+            mime = "application/vnd.google-apps.folder"
+            folder = next((item for item in items if item.get("mimeType") == mime), None)
+            if folder:
+                return folder
+            diagnostics["step"] = "folder"
+            return self._gws_call(
                 "drive", "files", "create", "--json", json.dumps({
-                    "name": folder_name, "parents": [reports_folder_id],
-                    "mimeType": "application/vnd.google-apps.folder",
-                }), "--params", '{"fields":"id,name,mimeType,webViewLink"}',
+                    "name": name, "parents": [parent], "mimeType": mime,
+                }), "--params", '{"fields":"id,name,mimeType,webViewLink"}', diagnostics=diagnostics,
             )
+
+        folder = ensure_folder(reports_folder_id, folder_name)
         folder_id = str((folder or {}).get("id") or "")
         if not folder_id:
-            return "auth_required", {}
+            return ("failed" if diagnostics["step"] == "list" else "auth_required"), {}
         files = [source / "index.html", source / "meeting-report.pdf"]
         files.extend(sorted((source / "assets").glob("*.jpg")))
         files.extend(path for path in [source / DRIVE_TRANSCRIPT] if path.is_file())
         uploaded: dict[str, dict] = {}
         for path in files:
+            diagnostics.pop("file", None)
+            diagnostics.pop("exit_code", None)
+            if path.parent == source or re.fullmatch(r"frame-[0-9]+\.jpg", path.name):
+                diagnostics["file"] = path.name
             if not path.is_file():
+                diagnostics.update(step="upload", reason="client_failed")
                 return "failed", {}
             parent = folder_id
-            if path.parent.name == "assets":
-                assets = next(
-                    (item for item in self._gws_items(folder_id, "assets")
-                     if item.get("mimeType") == "application/vnd.google-apps.folder"), None
-                )
-                if not assets:
-                    assets = self._gws_call(
-                        "drive", "files", "create", "--json", json.dumps({
-                            "name": "assets", "parents": [folder_id],
-                            "mimeType": "application/vnd.google-apps.folder",
-                        }), "--params", '{"fields":"id,name,mimeType,webViewLink"}',
-                    )
+            if path.parent == source / "assets":
+                assets = ensure_folder(folder_id, "assets")
                 parent = str((assets or {}).get("id") or "")
                 if not parent:
                     return "failed", {}
-            existing = next(iter(self._gws_items(parent, path.name)), None)
+            items = self._gws_items(parent, path.name, diagnostics)
+            if items is None:
+                return "failed", {}
+            diagnostics["step"] = "upload"
             params = json.dumps({"fields": "id,name,webViewLink"})
-            if existing:
-                params = json.dumps({"fileId": existing["id"], "fields": "id,name,webViewLink"})
+            if items:
+                params = json.dumps({"fileId": items[0]["id"], "fields": "id,name,webViewLink"})
                 item = self._gws_call(
                     "drive", "files", "update", "--params", params,
-                    "--upload", str(path), timeout=180,
+                    "--upload", str(path), timeout=180, diagnostics=diagnostics,
                 )
             else:
                 item = self._gws_call(
                     "drive", "files", "create", "--json", json.dumps({
                         "name": path.name, "parents": [parent],
-                    }), "--params", params, "--upload", str(path), timeout=180,
+                    }), "--params", params, "--upload", str(path), timeout=180, diagnostics=diagnostics,
                 )
             if not item or not item.get("id"):
                 return "failed", {}
@@ -2679,10 +3099,22 @@ class MeetingArchive:
             "drive_html_url": str(html_file.get("webViewLink") or f"https://drive.google.com/file/d/{html_file['id']}/view"),
             "drive_pdf_url": str(pdf_file.get("webViewLink") or f"https://drive.google.com/file/d/{pdf_file['id']}/view"),
         }
+        diagnostics.clear()
         return "uploaded", links
 
-    def deliver(self, detail: dict, report: dict, *, previous: dict | None = None, channels: set[str] | None = None, manual: bool = False) -> dict:
-        settings = _json(self.config_root / "delivery.json", {})
+    @staticmethod
+    def delivery_receipts(folder: Path) -> dict:
+        path = folder / "delivery-receipts.json"
+        receipts = _json(path, None)
+        if isinstance(receipts, dict):
+            return receipts
+        # Unreadable receipts may hide a send, including a background CRM match.
+        return {"mail_status": "unknown", "telegram_status": "unknown", "twenty_status": "unknown"} if path.exists() else {}
+
+    def deliver(self, detail: dict, report: dict, *, previous: dict | None = None, channels: set[str] | None = None,
+                manual: bool = False, settings: dict | None = None) -> dict:
+        if settings is None:
+            settings = _json(self.config_root / "delivery.json", {})
         previous = previous or {}
         def allowed(channel):
             if channels is not None and channel not in channels:
@@ -2705,11 +3137,7 @@ class MeetingArchive:
         has_pdf = attachment.suffix == ".pdf" and attachment.is_file()
         if not has_pdf:
             attachment = source / STANDALONE_REPORT
-        receipts = _json(source / "delivery-receipts.json", None)
-        if receipts is None and (source / "delivery-receipts.json").exists():
-            # Unreadable receipts may hide a send: never repeat it on our own (MEETONTRACK-122).
-            receipts = {"mail_status": "unknown", "telegram_status": "unknown", "twenty_status": "unknown"}
-        receipts = receipts if isinstance(receipts, dict) else {}
+        receipts = self.delivery_receipts(source)
         if not manual:
             previous = {**previous, **receipts}
         held: dict[str, dict] = {}
@@ -2721,11 +3149,19 @@ class MeetingArchive:
             if not source.is_dir():
                 return
             field = next(iter(values))
+            if manual and field in UPDATE_STATUS and report.get(field) == "sent" and values[field] != "sent":
+                return  # The job records the resend attempt separately from the original acknowledgement.
             if before:
                 held[field] = {key: receipts.get(key) for key in values}
                 receipts[field] = "unknown"
-            elif values[field] in {"sent", "unknown"}:
+            elif values[field] in {"sent", "unknown", "uploaded"} or values.get("drive_error"):
                 receipts.update({key: value for key, value in values.items() if value is not None})
+                if manual and values[field] == "sent" and report.get("last_delivery_request"):
+                    receipts[field + "_request"] = report["last_delivery_request"]
+                    if field == "mail_status":
+                        receipts["mail_to"] = recipient
+                    elif field == "telegram_status":
+                        receipts["telegram_to"] = retry_destination(settings, "telegram")[0]
             elif (held.get(field) or {}).get(field) == "sent":
                 # A confirmed resend failed: the earlier delivery still stands.
                 receipts.update({key: value for key, value in held[field].items() if value is not None})
@@ -2744,16 +3180,15 @@ class MeetingArchive:
             drive_links = {}
 
         # Never select a shared ambient account or fall back to another provider.
-        try:
-            gws = self.delivery_settings.executable()
-        except ValueError:
-            gws = None
-        if self.delivery_settings.profile() == "custom":
-            gws = True  # Product-native OAuth, not a subprocess executable.
         recipient = str(settings.get("email_to") or "").strip() if allowed("email") else ""
-        google_account = str(settings.get("google_account") or recipient).strip()
-        if self.delivery_settings.profile() == "custom":
-            google_account = self.delivery_settings.own_google_status().get("account", "")
+        custom = self.delivery_settings.profile() == "custom"
+        google_account = (self.delivery_settings.own_google_status().get("account", "") if custom
+                          else str(settings.get("google_account") or recipient).strip())
+        try:
+            gws = custom or self.delivery_settings.executable()
+        except ValueError as exc:
+            gws = None
+            connector_error = "google_not_connected" if str(exc) == "google_not_connected" else "google_connector_missing"
         reports_folder_id = str(settings.get("drive_folder_id") or "").strip()
         if not allowed("drive") or not has_pdf:
             reports_folder_id, local_drive, remote = "", None, ""
@@ -2767,36 +3202,54 @@ class MeetingArchive:
 
         # The API upload is authoritative: delivery proceeds only after Google
         # returns private webViewLink values for both report files.
+        drive_error = None
         if drive_status == "uploaded":
-            if not drive_links and gws and reports_folder_id and has_pdf:
+            if not drive_links and gws and reports_folder_id:
+                drive_error = {}
                 refreshed, links = self._upload_drive_report_gws(
-                    reports_folder_id, folder_name, source
+                    reports_folder_id, folder_name, source, diagnostics=drive_error
                 )
                 if refreshed == "uploaded":
                     drive_links = links
                     drive_folder = links.get("drive_folder_url", drive_folder)
         elif gws and google_account and reports_folder_id:
+            drive_error = {}
             drive_status, drive_links = self._upload_drive_report_gws(
-                reports_folder_id, folder_name, source
+                reports_folder_id, folder_name, source, diagnostics=drive_error
             )
             drive_folder = drive_links.get("drive_folder_url", "")
         elif local_drive is not None and local_drive.parent.exists():
+            drive_error = {}
+
+            def copy_file(src, dst):
+                try:
+                    return shutil.copy2(src, dst)
+                except OSError:
+                    # copytree combines failures, so capture the safe name before it does.
+                    path = Path(src)
+                    if path.parent == source or re.fullmatch(r"frame-[0-9]+\.jpg", path.name):
+                        drive_error["file"] = path.name
+                    raise
+
+            step = "folder"
             try:
                 destination_path = local_drive / folder_name
                 private_dir(destination_path)
+                step = "upload"
                 for filename in ("index.html", "meeting-report.pdf", DRIVE_TRANSCRIPT):
                     if filename == DRIVE_TRANSCRIPT and not (source / filename).is_file():
                         continue
-                    shutil.copy2(source / filename, destination_path / filename)
+                    copy_file(source / filename, destination_path / filename)
                 source_assets = source / "assets"
                 if source_assets.is_dir():
                     shutil.copytree(
-                        source_assets, destination_path / "assets", dirs_exist_ok=True
+                        source_assets, destination_path / "assets", dirs_exist_ok=True, copy_function=copy_file
                     )
                 drive_status = "uploaded"
                 drive_folder = str(destination_path)
             except OSError:
                 drive_status = "failed"
+                drive_error.update(provider="local", step=step, reason="client_failed")
         elif remote:
             destination = f"{remote.rstrip('/')}/{folder_name}"
             command = [
@@ -2804,14 +3257,37 @@ class MeetingArchive:
                 "--include", "index.html", "--include", "meeting-report.pdf", "--include", DRIVE_TRANSCRIPT,
                 "--include", "assets/**", "--create-empty-src-dirs",
             ]
+            drive_error = {}
             try:
                 result = subprocess.run(
                     command, capture_output=True, text=True, timeout=180,
                     env=os.environ | ({"PATH": "/opt/homebrew/bin:/usr/bin:/bin"} if os.name != "nt" else {}),
                 )
                 drive_status = "uploaded" if result.returncode == 0 else "auth_required"
-            except (OSError, subprocess.TimeoutExpired):
+                if result.returncode:
+                    drive_error.update(self._delivery_failure("rclone", result), step="upload")
+            except (OSError, subprocess.TimeoutExpired) as exc:
                 drive_status = "failed"
+                drive_error.update(provider="rclone", step="upload", reason=(
+                    "timeout_outcome_unknown" if isinstance(exc, subprocess.TimeoutExpired) else "client_unavailable"))
+        elif local_drive is not None:
+            drive_status = "failed"
+            drive_error = {"provider": "local", "step": "folder", "reason": "client_unavailable"}
+        elif reports_folder_id:
+            drive_status = "auth_required"
+            drive_error = {"provider": "google_oauth" if custom else "gws", "step": "folder",
+                           "reason": "authorization_required" if gws else connector_error}
+
+        if drive_error is None:
+            saved = previous.get("drive_error")
+            drive_error = {key: saved[key] for key in ("provider", "reason", "step", "file", "exit_code")
+                           if key in saved} if isinstance(saved, dict) else {}
+        else:
+            if drive_error:
+                print(f"Drive upload failed: {drive_error}", flush=True)
+            # A failed resend records the failure alongside the earlier successful upload.
+            uploaded = manual and "uploaded" in (report.get("drive_status"), receipts.get("drive_status"))
+            receipt({"drive_status": "uploaded" if uploaded else drive_status, "drive_error": drive_error})
 
         mail_status = str(previous.get("mail_status") or "not_configured")
         gmail_message_id = previous.get("gmail_message_id")
@@ -2966,7 +3442,7 @@ class MeetingArchive:
             receipt({"telegram_status": telegram_status,
                      "telegram_message_id": telegram_message_id if telegram_status == "sent" else None})
             if telegram_status == "sent":
-                telegram_to = "@" + str(settings["telegram_bot"])
+                telegram_to = receipts.get("telegram_to") if manual else "@" + str(settings["telegram_bot"])
         elif (allowed("telegram") and telegram_status not in {"sent", "unknown"} and telegram_account
                 and telegram_config.is_file()):
             command = [
@@ -3015,15 +3491,18 @@ class MeetingArchive:
                 telegram_to = telegram_target
         twenty = {key: previous[key] for key in TWENTY_OUTCOME if key in previous}
         if (allowed("twenty") and twenty.get("twenty_status") not in {"sent", "unknown", "skipped"}
-                and (manual or twenty.get("twenty_status") != "needs_choice")):
-            twenty = {key: twenty[key] for key in ("twenty_choice",) if key in twenty}
-            twenty.update(self._deliver_twenty(detail, settings, twenty.get("twenty_choice"),
-                                               lambda: receipt({"twenty_status": None, "twenty_note_id": None}, before=True)))
-            receipt({"twenty_status": twenty["twenty_status"],
-                         "twenty_note_id": twenty.get("twenty_note_id") if twenty["twenty_status"] == "sent" else None})
+                and (manual or not twenty.get("twenty_note_id") and twenty.get("twenty_status") != "needs_choice")):
+            updating = bool(twenty.get("twenty_note_id"))
+            twenty = {key: twenty[key] for key in (*TWENTY_RECEIPT, "twenty_choice") if key in twenty}
+            result = self._deliver_twenty(detail, settings, previous,
+                                          lambda: None if updating else receipt(dict.fromkeys(TWENTY_RECEIPT), before=True))
+            twenty.update(result)
+            if "twenty_status" in held or (updating and result["twenty_status"] == "sent"):
+                receipt({key: twenty.get(key) for key in TWENTY_RECEIPT})
         outcome = {
             **twenty,
             "drive_status": drive_status,
+            "drive_error": drive_error,
             "drive_folder": drive_folder,
             **drive_links,
             "drive_links_status": "ready" if drive_links else "unavailable",
@@ -3096,7 +3575,8 @@ class MeetingArchive:
     def outcome_markdown(self, detail: dict) -> str:
         """The call's outcome for the client's hub (MEETONTRACK-242): the report's own lines, no new summary."""
         subject, header = self.mail_identity(detail)
-        journal = detail.get("journal") or []
+        journal = [item for item in detail.get("journal") or []
+                   if item.get("category") != "OPEN_QUESTION" or item.get("status") not in {"resolved", "closed"}]
         def lines(*categories):
             return list(dict.fromkeys(filter(None, (self._brief_line(item.get("text")) for item in journal
                                                     if item.get("category") in categories))))[:12]
@@ -3124,6 +3604,7 @@ class MeetingArchive:
                 break
             meta = _json(path, {})
             rematch = (meta.get("twenty_status") == "needs_choice" and not meta.get("twenty_choice")
+                       and not meta.get("twenty_note_id")
                        and meta.get("twenty_rematch") != TWENTY_REMATCH and delivery_enabled(settings, "twenty"))
             # "no_hub" is checked again hourly: the calendar may not have been ready (right after an update), or
             # the hub link is added to the event later; past the window it becomes too_old.
@@ -3141,6 +3622,12 @@ class MeetingArchive:
             if not gate.acquire(blocking=False):
                 continue
             try:
+                if rematch:
+                    receipts = self.delivery_receipts(path.parent)
+                    rematch = (meta == _json(path, {}) and not receipts.get("twenty_note_id")
+                               and receipts.get("twenty_status") not in {"sent", "unknown"})
+                    if not rematch and not outcome:
+                        continue
                 detail = self.report_detail(identity) or {}
                 started = _date(detail.get("started_at"))
                 old = not started or (now - started).days > days
@@ -3183,7 +3670,7 @@ class MeetingArchive:
                 gate.release()
         return done
 
-    def _deliver_twenty(self, detail: dict, settings: dict, choice: dict | None, before_write) -> dict:
+    def _deliver_twenty(self, detail: dict, settings: dict, previous: dict | None, before_write) -> dict:
         """One CRM note per meeting (MEETONTRACK-146); the full transcript stays here."""
         import twenty_crm
         try:
@@ -3195,9 +3682,11 @@ class MeetingArchive:
             return list(dict.fromkeys(filter(None, (
                 self._brief_line(item.get("text")) for item in journal if item.get("category") in categories
                 and not (open_only and item.get("status") in {"resolved", "closed"})))))[:12]
-        sections = {"decisions": lines("DECISION"), "commitments": lines("COMMITMENT"),
+        sections = {"decisions": lines("DECISION"), "commitments": self._edited_lines(detail, "next_steps") or lines("COMMITMENT"),
                     "questions": lines("OPEN_QUESTION", open_only=True)}
-        if not any(sections.values()):
+        if summary := self._edited_lines(detail, "summary"):
+            sections["summary"] = summary
+        elif not any(sections.values()):
             sections["summary"] = list((detail.get("overview") or {}).get("points") or [])[:5]
         attendees = [*map(str, detail.get("remote_attendees") or []),
                      *(str(p.get("email") or p.get("name") or "") for p in detail.get("participants") or []
@@ -3210,7 +3699,9 @@ class MeetingArchive:
         # Repeated remote Zoom chips also identify guests who never spoke (MEETONTRACK-197).
         zoom = [frame for frame in detail.get("frames") or [] if frame.get("participant_platform") == "zoom"]
         if zoom:
-            heard += [name for name, count in zoom_label_counts(zoom, self.owner_names()).items()
+            owners = self.meeting_owners(detail)
+            aliases = self._tile_names(detail, detail.get("transcript", []))
+            heard += [name for name, count in zoom_label_counts(zoom, owners, aliases).items()
                       if count >= 2 and self._known_speaker(name) and name not in heard]
         attendees += [name for name in heard if name not in attendees]
         names += heard
@@ -3219,11 +3710,11 @@ class MeetingArchive:
         events, linked = self._call_context(detail)
         calls = [event for event in events if not event.get("note")]  # notes: internal events next to the call
         if len(calls) == 1:
-            for person in calls[0].get("attendees") or []:
-                if isinstance(person, dict) and not person.get("self") and not person.get("resource"):
-                    attendees += [value for value in (person.get("email"), person.get("name")) if value and value not in attendees]
+            for person in _guests(calls[0]):
+                attendees += [value for value in (person.get("email"), person.get("name")) if value and value not in attendees]
             names.append(str(calls[0].get("title") or ""))
-        if not choice:
+        choice = (previous or {}).get("twenty_choice")
+        if not choice and not (previous or {}).get("twenty_note_id"):
             choice = twenty_crm.linked_record(linked, str(settings.get("twenty_url") or ""))
         return twenty_crm.deliver(
             client, meeting_id=detail["meeting_id"], title=str(detail.get("title") or ""),
@@ -3232,7 +3723,7 @@ class MeetingArchive:
             memory=twenty_crm.Memory(self.config_root / "twenty-records.json"),
             started=_date(detail.get("started_at")) or datetime.now().astimezone(), attendees=attendees,
             sections=sections, choice=choice, money_filter=False,  # the CRM is the owner's own: deal amounts belong there (owner 2026-12-08)
-            before_write=before_write)
+            before_write=before_write, previous=previous)
 
     def report_path(self, meeting_id: str, relative: str) -> Path | None:
         base = (self.reports_root / _safe(meeting_id)).resolve()
@@ -3289,17 +3780,67 @@ class MeetingArchive:
         name = str(value or "").strip()
         return bool(name) and not (
             name.casefold() in {"я", "me", "you", "собеседник", "собеседники", "participant", "участник", "голос не подтверждён", "голос не подтвержден", "распределить"}
-            or re.fullmatch(r"(?:спикер|speaker|remote|участник)[ -]?\d+", name, re.IGNORECASE)
+            or " / " in name or name.casefold() in {"unknown", "them", "speaker", "remote"}
+            or re.fullmatch(r"(?:спикер|speaker|remote|участник|собеседник|восстановленный голос)[ -]?\d+", name, re.IGNORECASE)
         )
 
     @classmethod
-    def _front_participants(cls, detail: dict) -> tuple[list[dict], str]:
+    def speech_leader(cls, segments: list[dict]) -> tuple[str, float]:
+        return cls._speech(segments)[:2]
+
+    @classmethod
+    def _speech(cls, segments: list[dict]) -> tuple[str, float, bool]:
+        """MEETONTRACK-247: leader name, share of speech and whether it is a talk. An unnamed voice can lead one."""
+        speech = Counter()
+        names = {}
+        for item in segments:
+            size = len(str(item.get("text") or "").strip())
+            if not size:
+                continue
+            name = str(item.get("speaker") or "").strip()
+            voice = item.get("voice_id")
+            manual = item.get("speaker_identity") == "manual"
+            key = f"voice:{voice}" if voice and item.get("speaker_identity") != "unverified" else ""
+            if item.get("source") == "microphone" and not manual:
+                key = "self"
+                names[key] = name if cls._known_speaker(name) else "Я"
+            elif (cls._known_speaker(name) and item.get("speaker_identity") != "unverified"
+                  and (manual or not item.get("shared_voice"))
+                  and item.get("speaker_confidence") not in {"calendar-one-on-one", "zoom-room-host", "spoken-mixed-block"}):
+                if not key or manual:
+                    key = "name:" + name.casefold()
+                if names.setdefault(key, name).casefold() != name.casefold():
+                    names[key] = ""  # Conflicting names on one channel cannot identify a speaker.
+            speech[key] += size
+        if not speech:
+            return "", 0, False
+        leader, size = speech.most_common(1)[0]
+        if not leader or list(speech.values()).count(size) > 1 or names.get(leader) == "":
+            return "", 0, False
+        total = sum(speech.values())
+        share = size / total
+        # A long answer at the start of a conversation is not yet a talk.
+        return names.get(leader, ""), share, total >= 3000 and share >= .7
+
+    @classmethod
+    def is_talk(cls, segments: list[dict]) -> bool:
+        return cls._speech(segments)[2]
+
+    @classmethod
+    def _front_participants(cls, detail: dict, owners=()) -> tuple[list[dict], str]:
         """Only observed names and explicitly supplied contacts are shown."""
         people: dict[str, dict] = {}
-        speech_by_label: Counter[str] = Counter()
+        if saved := (detail.get("speaker_names") or {}).get("self"):
+            owners = [*owners, saved]
+        frames = detail.get("frames", [])
+        segments = detail.get("transcript", [])
+        aliases = cls._tile_names(detail, segments)
+        spellings = Counter(n.casefold() for n in set(aliases.values()))
 
         def person(name: str) -> dict:
             key = name.strip().casefold()
+            if spellings[key] > 1:
+                key = name.strip()
             return people.setdefault(key, {"name": name.strip(), "speech": 0, "contacts": [], "seen": set(), "about": None})
 
         for item in detail.get("participants", []):
@@ -3325,27 +3866,25 @@ class MeetingArchive:
             if "@" not in name and len(name) <= 80 and cls._known_speaker(name):
                 person(name)["seen"].add("приглашение в календаре")
 
-        for item in zoom_segments(detail.get("transcript", []), detail.get("frames", [])):
+        segments = zoom_segments(segments, frames, owners, aliases)
+        for item in segments:
             name = str(item.get("speaker") or "").strip()
-            if name:
-                speech_by_label[name.casefold()] += len(str(item.get("text") or ""))
-            if cls._known_speaker(name):
+            if cls._known_speaker(name) and item.get("speaker_identity") != "unverified":
                 entry = person(name)
                 entry["speech"] += len(str(item.get("text") or ""))
                 entry["seen"].add("хозяин комнаты Zoom по заголовку окна"
                                   if item.get("speaker_confidence") == "zoom-room-host" else "стенограмма")
 
         accounts = Counter()
-        for item in detail.get("frames", []):
-            name = str(item.get("speaker") or "").strip()
-            if item.get("speaker_confidence") in ZOOM_OCR_SPEAKERS or item.get("participant_platform") == "zoom":
-                name = zoom_name(name)
+        for item in frames:
+            name = aliases.get(item.get("speaker"), "")
             if cls._known_speaker(name):
                 person(name)["seen"].add("активная плитка Meet" if item.get("speaker_confidence") == "meet-active-tile" else "кадр встречи")
-            if item.get("participant_platform") != "zoom":
+            if item.get("participant_platform") != "zoom" and not shared_frame(item):
                 platform = "Teams" if item.get("participant_platform") == "teams" else "Meet"
-                accounts.update({(platform, str(label).strip()) for label in item.get("participant_labels", []) if label})
-        for label, count in zoom_label_counts(detail.get("frames", [])).items():
+                accounts.update({(platform, aliases[label]) for label in item.get("participant_labels") or []
+                                 if isinstance(label, str) and aliases.get(label)})
+        for label, count in zoom_label_counts(frames, aliases=aliases).items():
             accounts["Zoom", label] = count
         for (platform, label), count in accounts.items():
             if count >= 2 and cls._known_speaker(label):
@@ -3372,14 +3911,10 @@ class MeetingArchive:
                 entry["seen"].add("имя звучит в разговоре")
 
         ranked = sorted(people.values(), key=lambda item: (-item["speech"], item["name"].casefold()))
-        spoken = [item for item in ranked if item["speech"] > 0]
-        main = (
-            spoken[0]["name"]
-            if not detail.get("capture_warnings") and spoken
-            and spoken[0]["speech"] >= max(speech_by_label.values(), default=0)
-            else "Не определен по записи"
-        )
-        return ranked, main
+        main = (detail.get("_speech") or cls.speech_leader(segments))[0]
+        if main == "Я":
+            main = (detail.get("speaker_names") or {}).get("self") or main
+        return ranked, main if main and not detail.get("capture_warnings") else "Не определен по записи"
 
     @staticmethod
     def _fact_checks_html(items: list[dict], esc) -> str:
@@ -3460,8 +3995,7 @@ class MeetingArchive:
         """The recorder's summary.md as its sections in order: about, key points, decisions, action items,
         open questions (capture Summarizer.swift; headings are translated, so only the order is known).
 
-        Used when the live journal holds nothing for the report's opening (MEETONTRACK-238). A call in
-        several chunks gets the last chunk's note: ponytail, merge the chunks' notes if that matters."""
+        Used for talks and when the live journal holds nothing for the report's opening (MEETONTRACK-238)."""
         path = Path(str(detail.get("recording_dir") or "")) / "summary.md"
         try:
             text = path.read_text(encoding="utf-8") if detail.get("recording_dir") else ""
@@ -3494,6 +4028,32 @@ class MeetingArchive:
         if edited is not None:
             return edited
         groups = self._journal_groups(detail)
+        if (detail.get("_speech") or self._speech(detail.get("transcript", [])))[2]:
+            # MEETONTRACK-247: a closing DECISION is never the fallback for a talk, an empty summary says so.
+            points = []
+            if not detail.get("explicit_boundary"):
+                for directory in detail.get("recording_dirs") or [detail.get("recording_dir")]:
+                    note = self._recorder_note({"recording_dir": directory})
+                    if len(note) > 1:
+                        points.extend(re.sub(r"^(?:[-*•]|\d+[.)])\s+", "", line) for line in note[1])
+            if not points:
+                points = [item.get("text") for item in groups.get("FACT", []) if item.get("source") != "screen"
+                          and not re.search(r"(?:На экране|Источник:\s*OCR)", str(item.get("text") or ""), re.I)]
+                if len(points) == 1:  # One live note, often the handover to questions, is no summary of a talk.
+                    points = []
+            points = list(dict.fromkeys(filter(None, (self._brief_line(p, 240) for p in points))))
+            if len(points) > 3:
+                points = [points[0], points[(len(points) - 1) // 2], points[2 * len(points) // 3]]
+            questions = {}
+            for item in detail.get("journal", []):
+                if item.get("category") in {"OPEN_QUESTION", "INCOMING_QUESTION"} and (
+                        question := item.get("question") or item.get("text")):
+                    questions[question] = item.get("answer") or item.get("answer_quote") or questions.get(question, "")
+            brief = points
+            for question, answer in list(questions.items())[:2]:
+                question = self._brief_line(question, 120)
+                brief.append(f"{question} {self._brief_line(answer, 239 - len(question))}".strip())
+            return brief
         brief = []
         for category in ("DECISION", "FACT", "COMMITMENT"):
             for item in groups.get(category, [])[-2:]:
@@ -3527,14 +4087,20 @@ class MeetingArchive:
                          if line]
         return followups[:5]
 
+    def meeting_owners(self, detail: dict) -> list[str]:
+        saved = (detail.get("speaker_names") or {}).get("self")
+        # Live snapshots do not carry the edits saved in meeting.json.
+        if "speaker_names" not in detail and detail.get("meeting_id"):
+            saved = self._meeting_header(self.archive_root / _safe(detail["meeting_id"]) / "meeting.json").get("self_name")
+        me, _ = recorder_names(detail.get("recording_dir"))
+        owners = [saved, me, *self.owner_names()]
+        owners.extend(s.get("speaker") for s in detail.get("segments", detail.get("transcript", []))
+                      if s.get("source") == "microphone")
+        return list(dict.fromkeys(name.strip() for name in owners if self._known_speaker(name)))
+
     def _meeting_people(self, detail: dict) -> tuple[list[str], str]:
-        directory = detail.get("recording_dir")
-        speakers = _json(Path(directory) / "speakers.json", {}) if directory else {}
-        me = str(((speakers.get("speakers") or {}).get("me") or {}).get("name") or "") if isinstance(speakers, dict) else ""
-        owners = [detail.get("speaker_names", {}).get("self"), me, *self.owner_names()]
-        owners.extend(s.get("speaker") for s in detail.get("transcript", []) if s.get("source") == "microphone")
-        owners = [name.strip() for name in owners if self._known_speaker(name)]
-        ranked, _ = self._front_participants(detail)
+        owners = self.meeting_owners(detail)
+        ranked, _ = self._front_participants(detail, owners)
         # Old recordings may have no self label. Only use a Zoom host also seen off the far track.
         source = detail.get("source_title") or detail.get("title") or ""
         if not owners and (host := re.fullmatch(r"(.+)['’]s Zoom Meeting", source.removesuffix(" 🔊"), re.I)):
@@ -3600,6 +4166,13 @@ class MeetingArchive:
 
     def _report_html(self, detail: dict, frames: list[dict]) -> str:
         esc = lambda value: html.escape(str(value or ""))
+        def note_text(item):
+            text = esc(item.get("text"))
+            url = str(item.get("url") or "")
+            if item.get("url_source") == "web" and url.startswith("https://"):
+                return f'{text} — <a href="{esc(url)}">{esc(url)}</a>'
+            return text
+
         def provenance(item):
             notes = []
             if item.get("speaker_confidence") == "zoom-main-tile":
@@ -3615,7 +4188,7 @@ class MeetingArchive:
         started = _date(detail["started_at"])
         date_label = started.astimezone().strftime("%d.%m.%Y %H:%M") if started else "—"
         duration = _fmt_seconds(detail["duration_seconds"])
-        groups = self._journal_groups(detail)
+        groups = self._journal_groups({**detail, "journal": collapse_links(detail.get("journal", []))})
 
         labels = {
             "FACT": "Факты", "CONTRADICTION": "Противоречия", "HISTORY": "История",
@@ -3624,7 +4197,7 @@ class MeetingArchive:
             "URL": "Ссылки", "PRODUCT": "Продукты", "SERVICE": "Сервисы",
         }
         priority = ["DECISION", "COMMITMENT", "RISK", "ASK", "FACT", "HISTORY"]
-        participants, main_speaker = self._front_participants(detail)
+        participants, main_speaker = self._front_participants(detail, self.meeting_owners(detail))
         active_tiles = Counter(
             str(item.get("speaker") or "").strip()
             for item in detail.get("frames", [])
@@ -3675,6 +4248,21 @@ class MeetingArchive:
                     topics.append(line)
         topic_items = "".join(f"<li>{esc(line)}</li>" for line in topics[:4])
 
+        portraits, slides, gallery = [], [], []
+        for item in frames:
+            at = _date(item.get("captured_at"))
+            figure = (
+                f'<figure><img src="{esc(item["asset"])}" alt="Кадр встречи">'
+                f'<figcaption>{esc(item.get("speaker") or item.get("window_title") or "Кадр встречи")} · '
+                f'{at.astimezone().strftime("%H:%M:%S") if at else "Время неизвестно"}</figcaption></figure>'
+            )
+            if item.get("kind") == "participants":
+                portraits.append(figure)
+            elif item.get("kind") == "shared" and at and detail["transcript"]:
+                slides.append((at.timestamp(), figure))
+            else:
+                gallery.append(figure)
+
         toc = [
             '<li><a href="#overview">Участники и суть</a></li>',
             '<li><a href="#followups">Следующие шаги</a></li>',
@@ -3685,7 +4273,7 @@ class MeetingArchive:
                                           (detail.get("after_edits") or {}).get("removed"), esc)
         if memo_html:
             toc.append('<li><a href="#memo-check">Сверка с мемо</a></li>')
-        if detail.get("participants"):
+        if detail.get("participants") or portraits:
             toc.append('<li><a href="#participants">Справка о собеседниках</a></li>')
         toc.append('<li><a href="#notes">Заметки и сигналы</a></li>')
         facts_html = self._fact_checks_html(detail.get("fact_checks", []), esc)
@@ -3693,19 +4281,32 @@ class MeetingArchive:
             toc.append('<li><a href="#fact-checks">Проверка фактов</a></li>')
         if detail["meeting_chat"]:
             toc.append('<li><a href="#chat">Чат встречи</a></li>')
-        if frames:
+        if gallery:
             toc.append('<li><a href="#frames">Ключевые кадры</a></li>')
         if detail["transcript"]:
             toc.append('<li><a href="#transcript">Стенограмма</a></li>')
 
         notes_sections = []
+        answered = [item for item in groups.get("OPEN_QUESTION", [])
+                    if item.get("status") == "resolved" and item.get("answer_quote") and item.get("answer_at")]
+        if answered:
+            speakers = {line.get("segment_id"): line.get("speaker") for line in detail["transcript"]}
+            rows = []
+            for item in answered:
+                speaker = speakers.get(item.get("answer_segment_id")) or item.get("answer_speaker")
+                moment = _date(item["answer_at"])
+                clock = moment.astimezone().strftime("%H:%M:%S") if moment else ""
+                rows.append(f'<article class="note"><p><strong>{esc(item.get("question") or item["text"])}</strong></p>'
+                            f'<p>«{esc(item["answer_quote"])}»</p><small class="provenance">'
+                            f'{esc(speaker)} · {clock}</small></article>')
+            notes_sections.append("<h3>Отвечено на звонке</h3>" + "".join(rows))
         for category in [*priority, "CONTRADICTION", "QUESTION", "NOTE", "URL", "PRODUCT", "SERVICE"]:
             items = groups.get(category, [])
             if not items:
                 continue
             rows = "".join(
                 f'<article class="note"><div class="time">{esc(item.get("timecode") or "")}</div>'
-                f'<p>{esc(item.get("text"))}</p>'
+                f'<p>{note_text(item)}</p>'
                 # Read off the screen (OCR), not necessarily said: a dashboard's service list (MEETONTRACK-238).
                 f'{"<small class=\"provenance\">Показано на экране</small>" if item.get("source") == "screen" else ""}'
                 f'</article>' for item in items
@@ -3717,20 +4318,21 @@ class MeetingArchive:
             f'<span>{esc(item.get("displayed_at") or "")}</span><p>{esc(item.get("text"))}</p>{provenance(item)}</article>'
             for item in detail["meeting_chat"]
         )
-        frames_html = "".join(
-            f'<figure><img src="{esc(item["asset"])}" alt="Кадр встречи">'
-            f'<figcaption>{esc(item.get("speaker") or item.get("window_title") or "Кадр встречи")} · '
-            f'{esc((_date(item.get("captured_at")) or datetime.now()).astimezone().strftime("%H:%M:%S"))}'
-            f'</figcaption></figure>' for item in frames
-        )
-        transcript_html = "".join(
-            f'<article class="utterance"><div><strong>{esc(item.get("speaker") or ("Я" if item.get("source") == "microphone" else "Собеседник"))}</strong>'
-            f'<time>{esc(_date(item.get("timestamp")).astimezone().strftime("%H:%M:%S") if _date(item.get("timestamp")) else "Время неизвестно")}</time></div>'
-            f'<p>{esc(item.get("text"))}</p>'
-            f'{provenance(item)}'
-            f'{"<p class=\"translated\"><strong>EN:</strong> " + esc(item.get("translation_en")) + "</p>" if item.get("translation_en") else ""}'
-            f'</article>' for item in detail["transcript"]
-        )
+        transcript = []
+        for item in detail["transcript"]:
+            at = _date(item.get("timestamp"))
+            transcript.append((at.timestamp() if at else math.inf,
+                f'<article class="utterance"><div><strong>{esc(item.get("speaker") or ("Я" if item.get("source") == "microphone" else "Собеседник"))}</strong>'
+                f'<time>{at.astimezone().strftime("%H:%M:%S") if at else "Время неизвестно"}</time></div>'
+                f'<p>{esc(item.get("text"))}</p>'
+                f'{provenance(item)}'
+                f'{"<p class=\"translated\"><strong>EN:</strong> " + esc(item.get("translation_en")) + "</p>" if item.get("translation_en") else ""}'
+                f'</article>'
+            ))
+        if slides:
+            transcript.extend(slides)
+            transcript.sort(key=lambda row: row[0])  # Capture and speech can have different UTC offsets.
+        transcript_html = "".join(fragment for _, fragment in transcript)
 
         participant_cards = []
         for participant in detail.get("participants", []):
@@ -3782,6 +4384,8 @@ class MeetingArchive:
                 f'</article>'
             )
         participants_html = "".join(participant_cards)
+        if portraits:
+            participants_html = f'<div class="frames">{"".join(portraits)}</div>' + participants_html
 
         return f'''<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><title>{title}</title>
@@ -3802,6 +4406,7 @@ h1{{font-size:26pt;line-height:1.1;margin:0 0 8mm;color:#174c3e}} h2{{font-size:
 .note,.chat,.utterance{{break-inside:avoid;border-bottom:1px solid #e0e5e2;padding:2.5mm 0}} .note p,.chat p,.utterance p{{margin:1mm 0 0}} .time,time,.chat span{{font-size:8.5pt;color:#707b77;margin-left:3mm}}
 .utterance .translated{{border-left:2px solid #2c6958;padding-left:3mm;background:#eff5f2}}
 .frames{{display:grid;grid-template-columns:1fr 1fr;gap:5mm}} figure{{margin:0;break-inside:avoid}} img{{width:100%;height:auto;border:1px solid #d5ddd9;border-radius:5px}} figcaption{{font-size:8.5pt;color:#65706c;margin-top:1mm}}
+#transcript figure{{margin:4mm 0}} @media print{{figure img{{max-height:230mm;object-fit:contain}}}}
 .capture-problem{{background:#fbe9e7;border-left:4px solid #b3261e;color:#5f1410;padding:2mm 4mm;margin:2mm 0 4mm;font-weight:600}}
 .empty{{color:#6c7773;font-style:italic}} .page-break{{break-before:page}}
 </style></head><body>
@@ -3824,6 +4429,6 @@ h1{{font-size:26pt;line-height:1.1;margin:0 0 8mm;color:#174c3e}} h2{{font-size:
 <section id="notes"><h2>Заметки и сигналы</h2>{''.join(notes_sections) or '<p class="empty">Заметок пока нет.</p>'}</section>
 {f'<section id="fact-checks"><h2>Проверка фактов</h2>{facts_html}</section>' if facts_html else ''}
 {f'<section id="chat"><h2>Чат встречи</h2>{chat_html}</section>' if chat_html else ''}
-{f'<section id="frames" class="page-break"><h2>Ключевые кадры</h2><div class="frames">{frames_html}</div></section>' if frames_html else ''}
+{f'<section id="frames" class="page-break"><h2>Ключевые кадры</h2><div class="frames">{"".join(gallery)}</div></section>' if gallery else ''}
 {f'<section id="transcript" class="page-break"><h2>Стенограмма</h2>{transcript_html}</section>' if transcript_html else ''}
 </body></html>'''

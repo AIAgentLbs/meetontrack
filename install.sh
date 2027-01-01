@@ -2,9 +2,9 @@
 set -euo pipefail
 
 REPO="AIAgentLbs/meetontrack"
-VERSION="v0.1.54"
+VERSION="v0.1.55"
 ASSET="meeting-copilot-macos.zip"
-SHA256="e23fcc5e4ce3b4a65d1a7b1802bcfdbc5066a41cd2ce57dbdfaff9a3e1511bf2"
+SHA256="64a65464173a6a80ec8e24bdce8f45423267798ab391ceb0113352c2dfb618c4"
 SHARE="${MEETING_COPILOT_SHARE_ROOT:-$HOME/.local/share/meeting-copilot}"
 CONFIG="${MEETING_COPILOT_CONFIG_ROOT:-$HOME/.config/meeting-copilot}"
 BIN="${MEETING_COPILOT_BIN_ROOT:-$HOME/.local/bin}"

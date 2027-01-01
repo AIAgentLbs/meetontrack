@@ -166,6 +166,15 @@ body:is([data-view="call"], [data-view="after"]) :is(#transcript-show, #swap-pan
 }
 /* Getting started points into Settings, so Settings opens on top of it. */
 .settings-panel { z-index: 21; }
+#cloud-settings { font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+#cloud-settings h3, #cloud-settings p { margin: 0 0 8px; }
+#cloud-settings p:empty { display: none; }
+#cloud-settings .switch-label { font-size: inherit; color: var(--text); margin: 10px 0; cursor: pointer; }
+#cloud-settings input[type=checkbox] { flex: none; width: 18px; height: 18px; }
+#cloud-settings a, #cloud-settings summary { color: var(--accent-strong); cursor: pointer; }
+#cloud-settings button { min-height: 44px; font-size: inherit; }
+#cloud-code { font-weight: 600; margin-inline-end: 12px; }
+#cloud-status { padding-top: 8px; }
 
 /* Copy and speaker names come after the transcript in reading and tab order. */
 .transcript-footer { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--line); }

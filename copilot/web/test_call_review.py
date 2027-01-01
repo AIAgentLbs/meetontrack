@@ -256,7 +256,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual({p.name for p in drive.rglob("*") if p.is_file()},
                          {"index.html", "meeting-report.pdf", "transcript.txt"})
         cloud = dict(cloud_sync.parts(archive, detail))
-        self.assertEqual(set(cloud), {"title", "index.html", "transcript.txt"})
+        self.assertEqual(set(cloud), {"title", "started_at", "seconds", "index.html", "transcript.txt"})
         markdown = self.root / "markdown"
         markdown.mkdir()
         self.assertEqual(markdown_export.copy_all(archive, str(markdown)), 1)
