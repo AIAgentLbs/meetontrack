@@ -73,8 +73,7 @@ struct SpeakerNames: Codable {
     var model: String?
     /// Keyed by the transcript's own speaker label: "me", "them", "them A".
     var speakers: [String: Entry]
-    // A single "them" can carry several people. Resolve the observations against
-    // final audio timings once, without changing the recognizer's labels.
+    // Keep the original observations under their existing disk key for every transcript.
     var pendingTurns: [CallSpeakers.Turn]?
     var callWindowLines: [String: String]?
 
@@ -95,7 +94,6 @@ struct SpeakerNames: Codable {
         }
         callWindowLines = lines
         if speakers.isEmpty && backend == nil { windowOnly = true }
-        self.pendingTurns = nil
     }
 
     func displayName(for line: Transcript.Segment) -> String? {

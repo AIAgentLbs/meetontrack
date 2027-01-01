@@ -129,7 +129,8 @@ struct LocalServerTests {
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", respawning ? "while :; do \(listen); sleep 0.1; done" : "exec \(listen)"]
         try process.run()
-        for _ in 0..<100 where LocalServer.isFree(port) { usleep(20_000) }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while ContinuousClock.now < deadline && LocalServer.isFree(port) { usleep(20_000) }
         #expect(!LocalServer.isFree(port))
         return (process, port)
     }

@@ -88,7 +88,7 @@ struct ProcessSession: ParsableCommand {
             throw ExitCode(1)
 
         case .transcribe(let clearingFirst):
-            if clearingFirst { PostProcessor.markForRetranscription(dir) }
+            if clearingFirst, !PostProcessor.markForRetranscription(dir) { throw ExitCode(1) }
             print("")
             print("Transcribing from the audio — this takes a while, and prints nothing "
                 + "until it's done.")

@@ -6,20 +6,32 @@ import ApplicationServices
 struct CallTreeRequests {
     static let manual = "AXManualAccessibility"
     static let enhanced = "AXEnhancedUserInterface"
-    private var asked = Set<pid_t>()
+    private var asked: [CFTypeRef] = []
     private var restore: [() -> Void] = []
 
-    mutating func ask(pid: pid_t, enhanced: () -> Bool?, set: @escaping (String, Bool) -> Bool) {
-        guard asked.insert(pid).inserted else { return }
-        let wasOn = enhanced()
-        _ = set(Self.manual, true)
-        if wasOn == false, set(Self.enhanced, true) {
+    mutating func ask(_ element: CFTypeRef, window: Bool, read: (String) -> Bool?,
+                      set: @escaping (String, Bool) -> Bool) {
+        // Windows can change between scans. Never own more writes than we can undo at quit.
+        guard restore.count < 33, !asked.contains(where: { CFEqual($0, element) }) else { return }
+        asked.append(element)
+        // Electron routes both app attributes to the same screen-reader mode. Read both before writing.
+        let enhanced = window ? nil : read(Self.enhanced)
+        guard read(Self.manual) != true, enhanced != true else { return }
+        // Apps that accept the manual switch may not let it be read. Without it Teams shows no controls.
+        if set(Self.manual, true) {
+            restore.append { _ = set(Self.manual, false) }
+        }
+        if enhanced == false, set(Self.enhanced, true) {
             restore.append { _ = set(Self.enhanced, false) }
         }
     }
 
     mutating func reset() {
-        for undo in restore { undo() }
+        let deadline = ContinuousClock.now + .milliseconds(1500)
+        for undo in restore {
+            guard ContinuousClock.now < deadline else { break }
+            undo()
+        }
         self = Self()
     }
 }
@@ -49,16 +61,18 @@ struct CallWindowReader {
         "com.vivaldi.Vivaldi", "org.chromium.Chromium", "ru.yandex.desktop.yandex-browser",
     ]
 
-    private mutating func askTree(_ root: AXUIElement, app: NSRunningApplication) throws {
-        try checkTime(root)
-        requests.ask(pid: app.processIdentifier, enhanced: {
+    private mutating func askTree(_ element: AXUIElement, app: NSRunningApplication, window: Bool = false) throws {
+        try checkTime(element)
+        requests.ask(element, window: window, read: { key in
             var value: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(root, CallTreeRequests.enhanced as CFString, &value) == .success
+            guard !Task.isCancelled, AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success
             else { return nil }
             return value as? Bool
         }, set: { key, enabled in
             guard !app.isTerminated, !enabled || !Task.isCancelled else { return false }
-            return AXUIElementSetAttributeValue(root, key as CFString, enabled ? kCFBooleanTrue : kCFBooleanFalse) == .success
+            // Leave room for all 32 windows and the app inside the termination wait.
+            if !enabled, AXUIElementSetMessagingTimeout(element, 0.04) != .success { return false }
+            return AXUIElementSetAttributeValue(element, key as CFString, enabled ? kCFBooleanTrue : kCFBooleanFalse) == .success
         })
     }
 
@@ -219,15 +233,14 @@ struct CallWindowReader {
                 if teams || Self.chromium.contains(bundle) {
                     if !teams { try askTree(root, app: app) }
                     // Some Chromium builds expose only browser chrome until the window asks too.
-                    try checkTime(window)
-                    _ = AXUIElementSetAttributeValue(window, CallTreeRequests.manual as CFString, kCFBooleanTrue)
+                    try askTree(window, app: app, window: true)
                 }
                 let node = try Self.tree(window, service: service, remaining: &remaining, read: copyNode)
                 if service == .teams && !node.contains({ $0.callControl }) {
                     if search.bound { return Observation(presence: .outOfSight) }
                     continue
                 }
-                let reading = CallWindow.parse(service, node)
+                let reading = CallWindow.parse(service, node, bound: search.bound)
                 if search.bound { return Observation(presence: .seen, reading: reading) }
                 guard !reading.participants.isEmpty || !reading.speaking.isEmpty else { continue }
                 guard candidate == nil else { return Observation() }

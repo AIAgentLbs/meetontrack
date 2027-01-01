@@ -80,7 +80,8 @@ def carry_corrections(live: list[dict], names: dict, final: list[dict]) -> tuple
                 following = _seconds(items[index + 1].get("timestamp")) if index + 1 < len(items) else None
                 end = start + min(30.0, following - start if following and following > start else 5.0)
             # Uncorrected lines vote too, so one corrected line does not rename its whole voice.
-            manual = item.get("speaker_identity") == "manual" and item.get("speaker")
+            manual = (item.get("speaker_identity") == "manual" and item.get("speaker")
+                      and item.get("speaker_confidence") != "recorder-naming")
             spans.append((source, start, end, str(item.get("speaker_id") or "") if manual else "", str(item.get("speaker") or "")))
     labels = {identity: name for _, _, _, identity, name in spans if identity}
 

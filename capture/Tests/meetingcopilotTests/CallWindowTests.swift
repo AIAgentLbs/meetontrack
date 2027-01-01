@@ -41,6 +41,17 @@ struct CallWindowTests {
         return Node("AXGroup", classes: [mark], children: [node])
     }
 
+    @Test func meetNeedsCallEvidenceOnlyToBind() {
+        let page = Node("AXWindow", "Meet Our Team", children: [tile("Ira Moss")])
+        #expect(CallWindow.parse(.meet, page).participants.isEmpty)
+        var call = Node("AXWindow", "Meet - abc-defg-hij", children: [tile("Ira Moss")])
+        #expect(CallWindow.parse(.meet, call, bound: true).participants == ["Ira Moss"])
+        call.children.append(Node("AXButton", "Leave call"))
+        #expect(CallWindow.parse(.meet, call).participants == ["Ira Moss"])
+        call.children = [tile("Ira Moss", mark: "v5h6Xc")]
+        #expect(CallWindow.parse(.meet, call).speaking == ["Ira Moss"])
+    }
+
     @Test func meetTiles() {
         let tree = Node("AXWebArea", "Meet - Team Chat", children: [
             tile("Ira Moss (You)"), tile("Яна Ветрова (Presenting)", mark: "v5h6Xc"),

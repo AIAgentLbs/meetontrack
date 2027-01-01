@@ -686,10 +686,10 @@ class MeetingArchive:
             self.report_detail(meeting_id)
         live = list(snapshot.get("segments") or [])
         if _lines(final) == _lines(live):
-            # Window marks follow the final transcript, including a cleared name.
+            # Recorder and window names follow the final transcript, including a cleared name.
             # A trusted recorder name also replaces a calendar guess.
             final = [named if (named.get("speaker_identity") == "manual"
-                               or line.get("speaker_confidence") == "call-window") else
+                               or line.get("speaker_confidence") in {"call-window", "recorder-naming"}) else
                      {**line, "speaker": named["speaker"], "speaker_confidence": named["speaker_confidence"]}
                      if named.get("speaker") and (not line.get("speaker") or (
                          line.get("speaker_confidence") == "calendar-one-on-one"

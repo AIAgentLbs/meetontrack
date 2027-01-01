@@ -131,29 +131,43 @@ struct CallWindowRecordingTests {
     @Test func treeRequestsRestoreOnlyOurChanges() {
         var requests = CallTreeRequests()
         var writes: [String] = []
-        func ask(_ pid: Int32, wasOn: Bool?, success: Bool = true) {
-            requests.ask(pid: pid, enhanced: { wasOn }, set: { key, enabled in
-                writes.append("\(pid) \(key) \(enabled)")
-                return success
+        func ask(_ id: String, manual: Bool?, enhanced: Bool? = nil, window: Bool = false, success: Bool = true) {
+            requests.ask(id as NSString, window: window, read: { key in
+                key == CallTreeRequests.manual ? manual : enhanced
+            }, set: { key, enabled in
+                writes.append("\(id) \(key) \(enabled)")
+                return success && (enabled || id != "closed")
             })
         }
-        ask(11, wasOn: false)
-        ask(11, wasOn: false)
-        ask(12, wasOn: true)
-        ask(13, wasOn: nil)
-        ask(14, wasOn: false, success: false)
+        ask("app", manual: false, enhanced: false)
+        ask("app", manual: false, enhanced: false)
+        ask("closed", manual: false, window: true)
+        ask("window", manual: false, window: true)
+        ask("window", manual: false, window: true)
+        ask("other", manual: true, enhanced: false)
+        ask("reader", manual: false, enhanced: true)
+        ask("unknown", manual: nil)
+        ask("on", manual: true, window: true)
+        ask("unreadable", manual: nil, enhanced: false, window: true)
+        ask("failed", manual: false, window: true, success: false)
+        ask("browser", manual: nil, enhanced: false)
         requests.reset()
         requests.reset()
         #expect(writes == [
-            "11 AXManualAccessibility true", "11 AXEnhancedUserInterface true",
-            "12 AXManualAccessibility true", "13 AXManualAccessibility true",
-            "14 AXManualAccessibility true", "14 AXEnhancedUserInterface true",
-            "11 AXEnhancedUserInterface false",
+            "app AXManualAccessibility true", "app AXEnhancedUserInterface true",
+            "closed AXManualAccessibility true", "window AXManualAccessibility true",
+            "unknown AXManualAccessibility true", "unreadable AXManualAccessibility true",
+            "failed AXManualAccessibility true",
+            "browser AXManualAccessibility true", "browser AXEnhancedUserInterface true",
+            "app AXManualAccessibility false", "app AXEnhancedUserInterface false",
+            "closed AXManualAccessibility false", "window AXManualAccessibility false",
+            "unknown AXManualAccessibility false", "unreadable AXManualAccessibility false",
+            "browser AXManualAccessibility false", "browser AXEnhancedUserInterface false",
         ])
         writes.removeAll()
-        ask(11, wasOn: false)
+        ask("app", manual: false)
         requests.reset()
-        #expect(writes.last == "11 AXEnhancedUserInterface false")
+        #expect(writes.last == "app AXManualAccessibility false")
     }
 
     @Test(arguments: [CallWindowReader.Presence.seen, .minimized, .hidden, .outOfSight, .noPermission, .unreadable])
@@ -221,6 +235,39 @@ struct CallWindowRecordingTests {
         #expect(!end.ended(at: now, lastMicSpeechAt: now))
     }
 
+    @Test func retranscriptionResolvesSavedTurnsAgainstNewTimings() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var names = SpeakerNames()
+        names.pendingTurns = [.init(start: 0, end: 1000, name: "Ira Moss")]
+        try names.write(to: dir)
+        let first = Transcript(engine: "test", model: "test", created_at: "", segments: [
+            .init(speaker: "them", start_ms: 0, end_ms: 900, text: "Hello"),
+        ])
+        try first.write(to: dir)
+        let stored = try #require(SpeakerNames.read(from: dir))
+        #expect(stored.callWindowLines == ["them:0:900": "Ira Moss"])
+        try stored.merged(with: SpeakerNames(speakers: [
+            "them A": .init(name: "Uma Pine", source: .model, confidence: "high"),
+        ])).write(to: dir)
+        PostProcessor.rename("them", to: "Linn Vale", in: dir)
+        PostProcessor.markForRetranscription(dir)
+        let reset = try #require(SpeakerNames.read(from: dir))
+        #expect(reset.windowOnly == true)
+        #expect(reset.speakers.isEmpty)
+        #expect(reset.callWindowLines == nil)
+        #expect(PostProcessor.readTranscript(dir) == nil)
+        let next = Transcript(engine: "test", model: "test", created_at: "", segments: [
+            .init(speaker: "them A", start_ms: 100, end_ms: 800, text: "Hello"),
+            .init(speaker: "them", start_ms: 1100, end_ms: 1500, text: "Later"),
+        ])
+        try next.write(to: dir)
+        let resolved = try #require(SpeakerNames.read(from: dir))
+        #expect(resolved.callWindowLines == ["them A:100:800": "Ira Moss"])
+        #expect(resolved.pendingTurns?.first?.name == "Ira Moss")
+    }
+
     @Test func liveAndSavedTurnsRespectCorrections() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -254,7 +301,7 @@ struct CallWindowRecordingTests {
         try names.write(to: dir)
         try transcript.write(to: dir)
         let stored = try #require(SpeakerNames.read(from: dir))
-        #expect(stored.pendingTurns == nil)
+        #expect(stored.pendingTurns?.map(\.name) == turns.map(\.name))
         #expect(stored.callWindowLines == ["them:200:800": "Ira Moss", "them:1200:1800": "Uma Pine"])
         #expect(PostProcessor.outstanding(dir, policy: .init(names: true, summary: false)).names)
         #expect(stored.merged(with: SpeakerNames()).windowOnly != true)
