@@ -110,12 +110,23 @@ Allow webhook bodies up to 4 MiB through the proxy without changes. Restart the 
 
 Only owners can manage billing and see invoices. Deleting the last owner's account expires open checkouts and cancels subscriptions immediately before deleting workspace data. Keep Stripe configured until subscriptions are closed. Stripe retains its own customer and invoice records. Investigate any `Multiple live Stripe subscriptions` error in the service log for duplicate charges.
 
+## Paid production checklist
+
+Run these commands from `cloud/` with the matching release. Use the test environment below for rehearsal and the service container for database commands.
+
+1. Run `python test_rehearsal.py`. It uses disposable loopback servers and a temporary certificate. It never needs deployment credentials.
+2. Provision encrypted persistent storage, HTTPS, SMTP, a private S3 bucket and the encryption key as described above. Set the speech URL, key and model. Keep `DEV_LOGIN` off.
+3. Configure the Stripe products, prices, portal and signing secret as above. Subscribe `/stripe/webhook` to all events in `billing.EVENTS` — `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.payment_failed`, `invoice.paid`, `invoice.updated`, `charge.refunded`, `charge.dispute.created` and `charge.dispute.closed`.
+4. Run `python service.py check` before starting each environment. It checks settings offline and exits nonzero with the names to fix. Verify mail delivery, billing, storage and transcription in staging with test credentials. Repeat the check with the production settings, start the service and verify `GET /health`.
+5. Schedule `python service.py backup /backup/cloud.sqlite` and protect the matching objects and keys separately. Rehearse recovery on an isolated copy. Stop the service and all database users, run `python service.py restore /backup/cloud.sqlite`, then restart and verify sign-in, search and file access. Restore upgrades a temporary copy using the startup migrations, checks integrity, foreign keys and required columns, then atomically replaces the live database. For legacy speech jobs, put any matching payloads in the destination’s `cloud.sqlite.speech` directory before restoring. Use `--force` only to replace a non-empty offline database after preserving it. SQLite backups exclude objects, keys and queued audio.
+
 ## Test
 
 From the repository root in a Python 3.12 virtual environment, run the following. The service tests use Moto and need no bucket credentials.
 
 ```sh
 python -m pip install -r cloud/requirements.txt 'moto[s3]==5.2.7'
+python cloud/test_rehearsal.py
 python cloud/test_service.py
 python cloud/test_team.py
 python cloud/test_billing.py

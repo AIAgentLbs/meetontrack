@@ -366,6 +366,29 @@ public sealed class LanguageServicesTests
         finally { directory.Delete(true); }
     }
 
+    [Fact]
+    public async Task Offline_direct_summary_uses_bundled_spelling_before_splitting()
+    {
+        var settings = Settings("ollama");
+        settings.Unknown!["glossary"] = JsonSerializer.SerializeToElement(new[] { new { name = "Zelmap", mishearings = new[] { "zel map" } } });
+        var handler = new Handler(online: false);
+        using var http = new HttpClient(handler);
+        const string speech = "Transcript:\n**[0:12] them:** zel map\r\n";
+        const string corrected = "Zelmap\nTranscript:\n**[0:12] them:** Zelmap\r\n";
+        var models = new LanguageModels(http, new SecretStore(), () => settings)
+        {
+            Assistant = http, AssistantPort = () => "4567",
+            OfflinePrepare = (prompt, merge, _) =>
+            {
+                Assert.False(merge);
+                Assert.Equal(speech, prompt);
+                return Task.FromResult(corrected);
+            },
+        };
+        await models.AskAsync(EgressPurpose.Summary, "rules", speech, CancellationToken.None);
+        Assert.Equal(corrected, Assert.Single(handler.Posts).Body.GetProperty("messages")[1].GetProperty("content").GetString());
+    }
+
     [Theory]
     [InlineData(true, EgressPurpose.Summary, "prepared")]
     [InlineData(false, EgressPurpose.Summary, "original")]

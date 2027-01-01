@@ -77,6 +77,23 @@
         <button class="quiet-button" id="settings-close" type="button" data-i18n="common.close">Закрыть</button>
       </div>
       <div id="settings-content">
+        <form id="glossary" class="delivery-settings" aria-labelledby="glossary-heading">
+          <h3 id="glossary-heading" data-i18n="glossary.heading"></h3>
+          <p data-i18n="glossary.help"></p>
+          <template id="glossary-row">
+            <div class="glossary-row">
+              <label><span data-i18n="glossary.name"></span><input type="text" required autocomplete="off"></label>
+              <label><span data-i18n="glossary.mishearings"></span><textarea rows="2"></textarea></label>
+              <button type="button" class="quiet-button" data-i18n="after.remove"></button>
+            </div>
+          </template>
+          <div id="glossary-rows"></div>
+          <div class="delivery-actions">
+            <button type="button" class="quiet-button" id="glossary-add" data-i18n="glossary.add" disabled></button>
+            <button type="submit" class="quiet-button" data-i18n="common.save" disabled></button>
+          </div>
+          <p id="glossary-status" role="status"></p>
+        </form>
         <section id="language-settings" aria-labelledby="language-settings-heading">
           <h3 id="language-settings-heading"><label for="interface-language" data-i18n="language.label">Язык интерфейса</label></h3>
           <select id="interface-language" data-saves-at-once>

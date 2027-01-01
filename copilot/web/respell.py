@@ -81,7 +81,7 @@ def glossary_hint(entries, room=1000, *, measure=len) -> str:
     return prefix + "[" + ", ".join(names) + "]\n" if names else ""
 
 
-def respell_text(text: str, known: dict[str, str], aliases=None, pattern=WORD) -> str:
+def respell_text(text: str, known: dict[str, str], aliases=None, pattern=WORD, changes=None) -> str:
     if not known and not aliases:
         return text
 
@@ -93,7 +93,10 @@ def respell_text(text: str, known: dict[str, str], aliases=None, pattern=WORD) -
             neighbors = text[max(0, start - 1):start] + text[end:end + 1]
             if any(unicodedata.category(c).startswith("M") for c in neighbors):
                 return word
-            return aliases.get(word.casefold()) or word  # the user's own spelling, capitals included
+            replacement = aliases.get(word.casefold()) or word
+            if changes is not None and replacement != word:
+                changes.setdefault(word.casefold(), (word, replacement))
+            return replacement
         # A capitalised word that opens a sentence is often just a word.
         start = match.start()
         before = text[:start].rstrip()
@@ -111,7 +114,7 @@ def meeting_names(detail: dict, segments: list[dict]) -> list[str]:
     return [str(n) for n in names if n]
 
 
-def respell_segments(detail: dict | None, segments: list[dict], glossary=()) -> list[dict]:
+def respell_segments(detail: dict | None, segments: list[dict], glossary=(), *, changes=None) -> list[dict]:
     known = name_words(meeting_names(detail, segments)) if detail is not None else {}
     aliases = {}
     literals = set()
@@ -135,10 +138,23 @@ def respell_segments(detail: dict | None, segments: list[dict], glossary=()) -> 
     out = []
     for segment in segments:
         text = str(segment.get("text") or "")
-        fixed = respell_text(text, known, aliases, pattern)
+        fixed = respell_text(text, known, aliases, pattern, changes)
         out.append({**segment, "text": fixed, "original_text": segment.get("original_text", text)}
                    if fixed != text else segment)
     return out
+
+
+def recorded_wording(text, transcript, segment=None):
+    """Compare captures across edits using the words heard, without rewriting the saved evidence."""
+    if segment and "original_text" in segment and text.casefold() == segment["text"].casefold():
+        return segment["original_text"]
+    reverse = transcript.get("recorded_spellings")
+    if not reverse:
+        return text
+    if segment:
+        raw = segment.get("original_text", "").casefold()
+        reverse = [entry for entry in reverse if entry["name"].casefold() in raw]
+    return respell_segments(None, [{"text": text}], reverse)[0]["text"]
 
 
 def original_segments(segments: list[dict]) -> list[dict]:

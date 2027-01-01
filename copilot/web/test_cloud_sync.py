@@ -152,6 +152,13 @@ class CloudTest(unittest.TestCase):
         self.cloud.sign_out()
         self.http.assert_not_called()
 
+    def test_only_active_plans_can_run_out_of_hours(self):
+        data = account(transcription=False)
+        data["usage"]["transcription_seconds"] = data["limits"]["transcription_seconds"]
+        self.assertEqual(cloud_sync.account_info(URL, data)[1]["reason"], "hours_used")
+        data["plan"]["active"] = False
+        self.assertEqual(cloud_sync.account_info(URL, data)[1]["reason"], "plan_inactive")
+
     def test_features_are_independent_offline_until_expiry_and_401(self):
         until = int(time.time()) + 500
         self.http.return_value = (200, account(False, True, until))

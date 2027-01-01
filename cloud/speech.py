@@ -84,6 +84,39 @@ def cancel(db, workspace, uploader=None):
     db.execute(f"UPDATE speech_jobs SET reply=NULL, expires=NULL, uploader=NULL WHERE {scope}", args)
 
 
+def upload_directory(database):
+    return Path(str(database) + ".speech")
+
+
+def init_db(db, database):
+    db.execute("""CREATE TABLE IF NOT EXISTS speech_uploads(
+        id TEXT PRIMARY KEY, workspace TEXT REFERENCES workspaces ON DELETE CASCADE,
+        created INTEGER NOT NULL)""")
+    # A workspace deletion must not cancel the provider deletion.
+    db.execute("""CREATE TABLE IF NOT EXISTS speech_remote(
+        id TEXT PRIMARY KEY, remote TEXT NOT NULL UNIQUE, created INTEGER NOT NULL,
+        settled INTEGER NOT NULL DEFAULT 0, collected INTEGER NOT NULL DEFAULT 0)""")
+    columns = {row[1] for row in db.execute("PRAGMA table_info(speech_jobs)")}
+    for column, kind in (("reply", "TEXT"), ("expires", "INTEGER"), ("uploader", "TEXT")):
+        if column not in columns:
+            db.execute(f"ALTER TABLE speech_jobs ADD COLUMN {column} {kind}")
+
+    if "uploader" not in {row[1] for row in db.execute("PRAGMA table_info(speech_uploads)")}:
+        db.execute("ALTER TABLE speech_uploads ADD COLUMN uploader TEXT")
+        db.execute("ALTER TABLE speech_uploads ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0")
+    if "engine" not in {row[1] for row in db.execute("PRAGMA table_info(speech_remote)")}:
+        db.execute("ALTER TABLE speech_remote ADD COLUMN engine TEXT NOT NULL DEFAULT 'assemblyai'")
+        # Earlier ElevenLabs jobs were the only ones with local channel payloads.
+        if database is not None:
+            for path in upload_directory(database).glob("*.*"):
+                db.execute("UPDATE speech_remote SET engine='elevenlabs' WHERE remote=?", (path.name.split(".")[0],))
+
+    # A previous version may have revoked membership without stopping queued work.
+    for owned, in db.execute("SELECT owned FROM deletions"):
+        for workspace in json.loads(owned):
+            cancel(db, workspace)
+
+
 def register(app, database, require):
     speech = Blueprint("speech", __name__, url_prefix="/stt/v2")
     engine = "elevenlabs" if os.getenv("SPEECH_ENGINE") == "elevenlabs" else "assemblyai"
@@ -97,36 +130,9 @@ def register(app, database, require):
     base, key = settings("assemblyai")
     eleven_base, eleven_key = settings("elevenlabs")
     configured = model and (eleven_key if engine == "elevenlabs" else key)
-    uploads = Path(str(database) + ".speech")
+    uploads = upload_directory(database)
     if key or eleven_key:
         uploads.mkdir(mode=0o700, exist_ok=True)
-    with closing(sqlite3.connect(database, timeout=60)) as db, db:
-        db.execute("""CREATE TABLE IF NOT EXISTS speech_uploads(
-            id TEXT PRIMARY KEY, workspace TEXT REFERENCES workspaces ON DELETE CASCADE,
-            created INTEGER NOT NULL)""")
-        # A workspace deletion must not cancel the provider deletion.
-        db.execute("""CREATE TABLE IF NOT EXISTS speech_remote(
-            id TEXT PRIMARY KEY, remote TEXT NOT NULL UNIQUE, created INTEGER NOT NULL,
-            settled INTEGER NOT NULL DEFAULT 0, collected INTEGER NOT NULL DEFAULT 0)""")
-        db.execute("BEGIN IMMEDIATE")
-        columns = {row[1] for row in db.execute("PRAGMA table_info(speech_jobs)")}
-        for column, kind in (("reply", "TEXT"), ("expires", "INTEGER"), ("uploader", "TEXT")):
-            if column not in columns:
-                db.execute(f"ALTER TABLE speech_jobs ADD COLUMN {column} {kind}")
-
-        if "uploader" not in {row[1] for row in db.execute("PRAGMA table_info(speech_uploads)")}:
-            db.execute("ALTER TABLE speech_uploads ADD COLUMN uploader TEXT")
-            db.execute("ALTER TABLE speech_uploads ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0")
-        # A previous version may have revoked membership without stopping queued work.
-        for owned, in db.execute("SELECT owned FROM deletions"):
-            for workspace in json.loads(owned):
-                cancel(db, workspace)
-
-        if "engine" not in {row[1] for row in db.execute("PRAGMA table_info(speech_remote)")}:
-            db.execute("ALTER TABLE speech_remote ADD COLUMN engine TEXT NOT NULL DEFAULT 'assemblyai'")
-            # Earlier ElevenLabs jobs were the only ones with local channel payloads.
-            for path in uploads.glob("*.*"):
-                db.execute("UPDATE speech_remote SET engine='elevenlabs' WHERE remote=?", (path.name.split(".")[0],))
 
     reserved = {}
     lock = threading.RLock()

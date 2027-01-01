@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from server import MeetingJournal, parse_journal_blocks
+from server import MeetingJournal, live_spelling, parse_journal_blocks
 
 
 class CallBoardTests(unittest.TestCase):
@@ -49,6 +49,28 @@ class CallBoardTests(unittest.TestCase):
                          'QUESTION_CAPTURE: {"direction":"incoming","evidence":"Какой ваш адрес электронной почты?"}'), 0)
         self.journal.add_answer("INCOMING_QUESTION — Придуманный вопрос?", "one", "Test")
         self.assertEqual(len(self.journal.snapshot("one")), 1)
+
+    def test_glossary_edits_do_not_recapture_or_answer_the_question(self):
+        raw = {"text": "When will zel map launch?", "source": "system", "timestamp": "2026-12-01T10:01:00Z"}
+        for start in ([], [{"name": "Zelmap", "mishearings": ["zel map"]}]):
+            journal = MeetingJournal(self.path.with_name(f"journal-{len(start)}.json"))
+            for glossary in (start, [{"name": "Zelmora", "mishearings": ["zel map"]}], []):
+                other = {**raw, "text": "Zel Map has a demo."}
+                snap = live_spelling(dict(meeting_id="one", segments=[raw, other]), glossary)
+                quote = snap["segments"][0]["text"]
+                for direction in ("general", "incoming"):
+                    capture = dict(kind="substantive", direction=direction, evidence=quote)
+                    journal.capture_questions(snap, "QUESTION_CAPTURE: " + json.dumps(capture))
+                journal.add_answer("FACT — " + quote.replace("When will", "We know when"), "one", "Test",
+                                   transcript=snap)
+                journal = MeetingJournal(journal.path)
+                self.assertEqual(len(journal.items), 3)
+                update = dict(id=journal.items[0]["id"], status="resolved", evidence=quote)
+                with self.assertLogs(level="WARNING"):
+                    self.assertEqual(journal.apply_analysis(snap, "SIGNAL_UPDATE: " + json.dumps(update)), 0)
+                self.assertNotIn("status", journal.items[0])
+            snap["segments"].append({**raw, "timestamp": "2026-12-01T10:05:00Z"})
+            self.assertEqual(journal.capture_questions(snap, "QUESTION_CAPTURE: " + json.dumps(capture)), 1)
 
     def test_fragment_and_answer_in_one_window(self):
         lines = [

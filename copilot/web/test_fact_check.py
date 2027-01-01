@@ -249,6 +249,22 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(fetched, ["https://evil.example/page"])
 
 class StoreTests(unittest.TestCase):
+    def test_claim_survives_glossary_edits_without_another_check(self):
+        from server import live_spelling
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "facts.json"
+        for index, name in enumerate(("Zelmap", "Zelmora", "")):
+            glossary = [{"name": name, "mishearings": ["zel map"]}] if name else []
+            snap = live_spelling({"meeting_id": "m", "segments": [
+                {"text": "We heard zel map opened in 2024.", "source": "system"}]}, glossary)
+            quote = snap["segments"][0]["text"]
+            claim = capture(quote=quote, claim=quote.removeprefix("We heard "))
+            store = FactChecks(path)
+            self.assertEqual(store.add(snap, parse_claims(claim, snap)), int(index == 0))
+            self.assertEqual(store.claims("m"), ["Zelmap opened in 2024."])
+            self.assertEqual(store.claims("m", glossary), [quote.removeprefix("We heard ")])
+        other = capture(quote=quote, claim="Zelmap opened in 2025.")
+        self.assertEqual(store.add(snap, parse_claims(other, snap)), 1)
+
     def test_near_identical_claims_are_kept_once_per_meeting(self):
         with tempfile.TemporaryDirectory() as directory:
             store = FactChecks(Path(directory) / "fact-checks.json")
