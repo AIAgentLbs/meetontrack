@@ -353,6 +353,7 @@ class MeetingArchive:
         self._index_state = threading.local()
         self._header_lock = threading.Lock()
         self._headers: dict[Path, tuple[tuple[int, int], dict]] = {}
+        self._library_summaries: dict[str, tuple[tuple, list[str]]] = {}
         self.speaker_edits = SpeakerEdits(archive_root)
         # The person's hold, send now, edits and removals per report (MEETONTRACK-163).
         self.after = AfterState(reports_root)
@@ -1347,7 +1348,9 @@ class MeetingArchive:
             "transcript": segments,
             "speaker_names": snapshot.get("speaker_names", {}),
             "capture_warnings": list(snapshot.get("capture_warnings") or []),
-            "journal": collapse_links(sorted(journal, key=lambda i: str(i.get("created_at") or "")), merge_names=False),
+            # MEETONTRACK-321: filter before deduplication, but sign the original journal below.
+            "journal": collapse_links(sorted(journal, key=lambda i: str(i.get("created_at") or "")), merge_names=False,
+                                      final_segments=segments if snapshot.get("final_transcript") else None),
             "frames": sorted(frames, key=lambda i: str(i.get("captured_at") or "")),
             "meeting_chat": sorted(chat, key=lambda i: str(i.get("captured_at") or "")),
             "fact_checks": sorted((i for i in self.fact_checks if str(i.get("meeting_id")) == meeting_id),
@@ -1554,6 +1557,18 @@ class MeetingArchive:
         rewrite = preferences.get("rewrite") if isinstance(preferences, dict) else None
         if isinstance(rewrite, dict) and rewrite.get("source_signature") == self.source_signature(detail):
             detail["overview"].update({key: rewrite[key] for key in ("points", "questions", "model", "generated_at") if key in rewrite})
+        # MEETONTRACK-324: use this row's data, never rebuild the report chain on each library poll.
+        identity = detail["meeting_id"]
+        after = self.after.read(identity)
+        if after["summary"]:
+            detail["overview"]["points"] = self.report_summary({**detail, "after_edits": after})
+        elif not detail["overview"]["points"] and "raw_signature" in detail:
+            directory = detail["recording_dir"]
+            version = (detail["raw_signature"], directory, _mtime(Path(directory) / "summary.md") if directory else None)
+            cached = self._library_summaries.get(identity)
+            if not cached or cached[0] != version:
+                cached = self._library_summaries[identity] = (version, self.report_summary(detail))
+            detail["overview"]["points"] = cached[1].copy()
         return detail
 
     @staticmethod
@@ -1854,7 +1869,10 @@ class MeetingArchive:
     def list_meetings(self, query: str = "") -> list[dict]:
         query = str(query).strip().casefold()[:200]
         # Process one transcript at a time, rather than retaining the entire library.
-        details = (self.detail(meeting_id) for meeting_id in self._known_ids())
+        ids = self._known_ids()
+        for removed in self._library_summaries.keys() - ids:
+            self._library_summaries.pop(removed, None)
+        details = (self.detail(meeting_id) for meeting_id in ids)
         meetings = []
         matched_dirs = set()
         for detail in details:

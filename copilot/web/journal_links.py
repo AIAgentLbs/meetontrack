@@ -60,7 +60,7 @@ def _ocr_variant(a: str, b: str) -> bool:
     )
 
 
-def collapse_links(items: list[dict], *, merge_names=True) -> list[dict]:
+def collapse_links(items: list[dict], *, merge_names=True, final_segments=None) -> list[dict]:
     """Chronological items in, same order out, without call links and repeated links.
 
     A repeated link (same host and path, or one OCR misread apart when either
@@ -70,6 +70,7 @@ def collapse_links(items: list[dict], *, merge_names=True) -> list[dict]:
     since released reports signed both the SERVICE and PRODUCT rows.
     """
     kept: list[dict] = []
+    speech = None
     mentions = {}
     groups: list[tuple[str, list[tuple[str, bool]], int]] = []  # host, (path, from OCR), index in kept
     for item in items:
@@ -83,6 +84,15 @@ def collapse_links(items: list[dict], *, merge_names=True) -> list[dict]:
         own = list(dict.fromkeys(parts for parts in links if not call_link(*parts)))
         if links and not own:
             continue
+        # Only an address the recogniser wrote itself. A product named in Russian speech and its looked-up site stay.
+        if final_segments is not None and own and not verified and item.get("source") == "transcript":
+            if speech is None:
+                speech = " ".join(str(s.get("text") or "") for s in final_segments)
+            name = URL_RE.sub("", text).strip(" ,:—–-")
+            candidates = [host for host, _ in own] + [name]
+            if not any(value and re.search(r"(?<![\w-])" + re.escape(value) + r"(?![\w-]|\.\w)", speech, re.I)
+                       for value in candidates):
+                continue
         if merge_names and item.get("category") in {"PRODUCT", "SERVICE"} and (verified or not own):
             key = site_key(text)
             if key in mentions:

@@ -190,6 +190,30 @@ class MeetingLibraryTests(unittest.TestCase):
         self.assertEqual(detail["overview"]["questions"], ["Who will approve the integration?"])
         self.assertEqual(self.archive.list_meetings()[0]["library_status"], "analysis_ready")
 
+    def test_library_summary_fallback_and_personal_edits(self):
+        directory = self.root / "recordings/one"
+        directory.mkdir(parents=True)
+        (directory / "summary.md").write_text("## About\nThe kite is ready.\n")
+        self.archive.sync_transcript(dict(self.snapshot, recording_dir=str(directory)))
+        journal = self.config / "journal.json"
+        notes = journal.read_text()
+        journal.unlink()
+
+        def check(lines):
+            self.assertEqual(self.archive.detail("example")["overview"]["points"], lines)
+            with patch.object(self.archive, "report_detail", side_effect=AssertionError("rescan on poll")):
+                self.assertEqual(self.archive.list_meetings()[0]["preview"], lines[0])
+
+        with patch.object(self.archive, "report_summary", wraps=self.archive.report_summary) as summary:
+            check(["The kite is ready."])
+            self.assertEqual(summary.call_count, 1)
+        (directory / "summary.md").write_text("## About\nThe kite flew.\n")
+        check(["The kite flew."])
+        journal.write_text(notes)
+        check(["A pilot was discussed."])
+        self.archive.after.edit("example", "summary", "New design.\nTest on Friday.")
+        check(["New design.", "Test on Friday."])
+
     def test_no_speech_is_not_presented_as_a_completed_summary(self):
         self.snapshot["segments"] = []
         (self.config / "journal.json").write_text('{"items": []}')
