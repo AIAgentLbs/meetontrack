@@ -132,12 +132,12 @@
       else if (found.plan === "API key") box.append(keyForm(draft.provider, found.label, true));
       ready = Boolean(model) && (!model.efforts.length || draft.effort) && (!model.speeds.length || draft.speed);
     }
-    const save = node("button", word("Save", "Сохранить")); save.type = "button"; save.className = "quiet-button"; save.disabled = !ready;
+    const save = node("button", t("common.save")); save.type = "button"; save.className = "quiet-button"; save.disabled = !ready;
     save.addEventListener("click", async () => {
       save.disabled = true;
       const payload = {choice: draft};
       if (windowsRecorder) payload.windows_recorder = true;
-      try {await api("/api/ai/choice", payload); await loadAI(true); $("ai-choice-message").textContent = word("Saved.", "Сохранено.");}
+      try {await api("/api/ai/choice", payload); await loadAI(true); $("ai-choice-message").textContent = t("common.saved");}
       catch (error) {$("ai-choice-message").textContent = plainError(error); redraw();}
     });
     box.append(save);
@@ -248,6 +248,10 @@
     aiSettings.append(item, " ");
   }
   $("settings-content").prepend(aiSettings);
+  // Both entry points share one draft, even when the guide opens behind Settings.
+  $("settings-open").addEventListener("click", () => $("settings-content").prepend(aiSettings, $("glossary")));
+  $("settings-close").addEventListener("click", () => $("speech-step").append($("glossary")));
+  $("speech-step").append($("glossary"));
   const settingsText = () => {for (const [id, texts] of Object.entries(settingsLabels)) $(id).textContent = texts[en() ? 0 : 1];};
   settingsText();
   $("getting-started-close").onclick = () => {$("getting-started").hidden = true; $("getting-started-open").setAttribute("aria-expanded","false"); localStorage.setItem("meetontrack-started", "1");};

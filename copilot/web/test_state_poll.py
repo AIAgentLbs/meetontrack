@@ -137,17 +137,54 @@ class PollTests(unittest.TestCase):
                     response("POST", "/api/ai/recorder", body={**payload, "phase": phase, "prepared": "true", "prompt": prepared})
                     self.assertEqual(run.call_args.args[1], prepared)
 
+    def test_offline_recorder_matches_local_server(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = home / ".config/meeting-copilot"
+        root.mkdir(parents=True)
+        archive = server.MeetingArchive(home / "recordings", home / "archive", home / "reports", root)
+        (root / "active-repos.json").write_text('{"repositories":[{"name":"Qoqri"}]}')
+        entries = [{"name": "Зилва", "mishearings": ["sil", "sil va", "vex"]},
+                   {"name": "Nuvoro", "mishearings": ["Зилва", "vex"]}]
+        with patch.object(server, "ARCHIVE", archive):
+            for glossary in (None, entries, []):
+                if glossary is not None:
+                    server.save_preferences(root / "config.json", {"glossary": glossary})
+                for phase, prompt, args in [
+                    ("before_split", "\n\n---\nsil: SIL va, sil, vex, silos", ["0"]),
+                    ("before_split", "Transcript:\n**[0:12] sil:** SIL va, sil, vex, silos\r\n", []),
+                    ("merge", "sil: SIL va, sil, vex, silos", []),
+                ]:
+                    payload = dict(task="summary", system="rules", prompt=prompt, phase=phase)
+                    if args:
+                        payload["hint_tokens"] = args[0]
+                    result = response("POST", "/api/ai/recorder/prepare", body=payload)
+                    offline = subprocess.check_output(
+                        [sys.executable, "-B", str(Path(__file__).with_name("recorder_prompt.py")), phase, *args],
+                        input=prompt.encode(), env={**os.environ, "HOME": str(home), "USERPROFILE": str(home)})
+                    self.assertEqual(offline.decode(), json.loads(result.split(b"\r\n\r\n")[1])["text"])
+                    if glossary and phase != "merge":
+                        self.assertIn("Зилва, Зилва, vex, silos", offline.decode())
+
     def test_recorder_prepares_seeded_glossary_until_cleared(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         archive = server.MeetingArchive(root / "recordings", root / "archive", root / "reports", root)
         (root / "active-repos.json").write_text('{"repositories":[{"name":"Zelmap"}]}')
-        with patch.object(server, "ARCHIVE", archive):
+        config = root / "config.json"
+        config.write_text('{"untouched":true}')
+        with patch.multiple(server, ARCHIVE=archive, CAPTURE_CONFIG_FILE=config):
             def prepared():
                 return response("POST", "/api/ai/recorder/prepare",
                                 body=dict(task="summary", system="rules", prompt="Transcript:\nspeech"))
-            self.assertIn(b"Zelmap", prepared())
-            server.save_preferences(root / "config.json", {"glossary": []})
-            self.assertNotIn(b"Zelmap", prepared())
+            before = prepared()
+            self.assertIn(b"Zelmap", before)
+            for entries in (archive.glossary, []):
+                result = response("POST", "/api/preferences", body={"glossary": entries})
+                self.assertIn(b" 200 ", result.splitlines()[0])
+                self.assertEqual(json.loads(config.read_text()), {"untouched": True, "glossary": entries})
+                if entries:
+                    self.assertEqual(prepared().split(b"\r\n\r\n")[1], before.split(b"\r\n\r\n")[1])
+                else:
+                    self.assertNotIn(b"Zelmap", prepared())
 
     def test_recorder_keeps_expanded_lines_and_merges_notes_verbatim(self):
         glossary = [{"name": "Zelmap", "mishearings": ["xel"]}, {"name": "Zelmora", "mishearings": ["Zelmap"]}]

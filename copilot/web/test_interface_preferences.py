@@ -20,7 +20,7 @@ class InterfacePreferencesTests(unittest.TestCase):
         path.write_text(json.dumps(other))
         save_preferences(path, {"transcript_hidden": True})
         self.assertNotIn("glossary", json.loads(path.read_text()))
-        for entries in ([{"name": "Зилва", "mishearings": ["зил ва"]}, {"name": "Qoqri"}], []):
+        for entries in (interface_preferences(path)["glossary"], [{"name": "Зилва", "mishearings": ["зил ва"]}, {"name": "Qoqri"}], []):
             save_preferences(path, {"glossary": entries})
             self.assertEqual(interface_preferences(path)["glossary"], entries)
             self.assertEqual(json.loads(path.read_text()), {**other, "transcript_hidden": True, "glossary": entries})

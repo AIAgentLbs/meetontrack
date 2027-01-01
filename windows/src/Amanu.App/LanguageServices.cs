@@ -40,6 +40,7 @@ public sealed class LanguageModels(HttpClient httpClient, SecretStore secrets, F
 {
     internal HttpClient Assistant { get; init; } = AmanuRuntime.AssistantHttp;
     internal Func<string?> AssistantPort { get; init; } = AmanuRuntime.RecordedAssistantPort;
+    internal Func<string, bool, CancellationToken, Task<string>> OfflinePrepare { get; init; } = PrepareOfflineAsync;
     internal Func<string, string?> LegacyKey { get; init; } = secrets.Get;
 
     public IReadOnlyList<LanguageModelBackend> For(EgressPurpose purpose) => For(purpose, settings());
@@ -196,7 +197,32 @@ public sealed class LanguageModels(HttpClient httpClient, SecretStore secrets, F
                 merge ? "merge" : "before_split", cancellationToken, prepareOnly: true).ConfigureAwait(false);
             return prepared?.Text ?? prompt;
         }
-        catch (ProcessingFailure) { return prompt; } // Direct models still work offline.
+        catch (ProcessingFailure)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            CheckRoute(EgressPurpose.Summary, expected);
+            return await OfflinePrepare(prompt, merge, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<string> PrepareOfflineAsync(string prompt, bool merge, CancellationToken cancellationToken)
+    {
+        var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ".."));
+        var python = Path.Combine(root, "python", "python.exe");
+        var script = Path.Combine(root, "web", "recorder_prompt.py");
+        if (!File.Exists(python) || !File.Exists(script)) return prompt;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            return await CommandLineTools.RunAsync(python, ["-B", "-X", "utf8", script, merge ? "merge" : "before_split"],
+                prompt, root, timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception error) when (!cancellationToken.IsCancellationRequested &&
+            error is ProcessingFailure or OperationCanceledException or IOException or System.ComponentModel.Win32Exception)
+        {
+            return prompt; // A missing or broken assistant must not disable direct summaries.
+        }
     }
 
     // Null permits the exact same legacy route only after a setup error, never a timeout or a choice conflict.
