@@ -7,16 +7,23 @@ struct CallTreeRequests {
     static let manual = "AXManualAccessibility"
     static let enhanced = "AXEnhancedUserInterface"
     private var asked: [CFTypeRef] = []
+    private var alreadyOn: [CFTypeRef] = []
     private var restore: [() -> Void] = []
 
-    mutating func ask(_ element: CFTypeRef, window: Bool, read: (String) -> Bool?,
+    /// `app` is the owner when the element is a window.
+    mutating func ask(_ element: CFTypeRef, app: CFTypeRef? = nil, read: (String) -> Bool?,
                       set: @escaping (String, Bool) -> Bool) {
         // Windows can change between scans. Never own more writes than we can undo at quit.
         guard restore.count < 33, !asked.contains(where: { CFEqual($0, element) }) else { return }
         asked.append(element)
+        // A window may not report the mode its app already has on.
+        if let app, alreadyOn.contains(where: { CFEqual($0, app) }) { return }
         // Electron routes both app attributes to the same screen-reader mode. Read both before writing.
-        let enhanced = window ? nil : read(Self.enhanced)
-        guard read(Self.manual) != true, enhanced != true else { return }
+        let enhanced = app == nil ? read(Self.enhanced) : nil
+        guard read(Self.manual) != true, enhanced != true else {
+            alreadyOn.append(element)
+            return
+        }
         // Apps that accept the manual switch may not let it be read. Without it Teams shows no controls.
         if set(Self.manual, true) {
             restore.append { _ = set(Self.manual, false) }
@@ -61,9 +68,9 @@ struct CallWindowReader {
         "com.vivaldi.Vivaldi", "org.chromium.Chromium", "ru.yandex.desktop.yandex-browser",
     ]
 
-    private mutating func askTree(_ element: AXUIElement, app: NSRunningApplication, window: Bool = false) throws {
+    private mutating func askTree(_ element: AXUIElement, app: NSRunningApplication, root: AXUIElement? = nil) throws {
         try checkTime(element)
-        requests.ask(element, window: window, read: { key in
+        requests.ask(element, app: root, read: { key in
             var value: CFTypeRef?
             guard !Task.isCancelled, AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success
             else { return nil }
@@ -233,7 +240,7 @@ struct CallWindowReader {
                 if teams || Self.chromium.contains(bundle) {
                     if !teams { try askTree(root, app: app) }
                     // Some Chromium builds expose only browser chrome until the window asks too.
-                    try askTree(window, app: app, window: true)
+                    try askTree(window, app: app, root: root)
                 }
                 let node = try Self.tree(window, service: service, remaining: &remaining, read: copyNode)
                 if service == .teams && !node.contains({ $0.callControl }) {

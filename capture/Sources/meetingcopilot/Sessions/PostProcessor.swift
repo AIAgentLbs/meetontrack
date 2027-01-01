@@ -330,10 +330,14 @@ enum PostProcessor {
 
         let fm = FileManager.default
         let file = dir.appendingPathComponent(SpeakerNames.file)
+        var previous: Data?
         do {
             // Atomically keep the observations before removing the queue's completion marker.
             if fm.fileExists(atPath: file.path) {
-                if let turns = SpeakerNames.read(from: dir)?.pendingTurns {
+                // A failed read stops here. Only a damaged file is dropped.
+                let data = try Data(contentsOf: file)
+                previous = data
+                if let turns = (try? JSONDecoder().decode(SpeakerNames.self, from: data))?.pendingTurns {
                     var observations = SpeakerNames()
                     observations.pendingTurns = turns
                     observations.windowOnly = true
@@ -345,6 +349,8 @@ enum PostProcessor {
             let transcript = dir.appendingPathComponent("transcript.json")
             if fm.fileExists(atPath: transcript.path) { try fm.removeItem(at: transcript) }
         } catch {
+            // The old transcript is still there, so its names must be too.
+            try? previous?.write(to: file, options: .atomic)
             appendSessionLog("not clearing for re-transcription: \(error)", to: dir)
             return false
         }

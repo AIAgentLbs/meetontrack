@@ -131,8 +131,8 @@ struct CallWindowRecordingTests {
     @Test func treeRequestsRestoreOnlyOurChanges() {
         var requests = CallTreeRequests()
         var writes: [String] = []
-        func ask(_ id: String, manual: Bool?, enhanced: Bool? = nil, window: Bool = false, success: Bool = true) {
-            requests.ask(id as NSString, window: window, read: { key in
+        func ask(_ id: String, manual: Bool?, enhanced: Bool? = nil, app: String? = nil, success: Bool = true) {
+            requests.ask(id as NSString, app: app.map { $0 as NSString }, read: { key in
                 key == CallTreeRequests.manual ? manual : enhanced
             }, set: { key, enabled in
                 writes.append("\(id) \(key) \(enabled)")
@@ -141,15 +141,17 @@ struct CallWindowRecordingTests {
         }
         ask("app", manual: false, enhanced: false)
         ask("app", manual: false, enhanced: false)
-        ask("closed", manual: false, window: true)
-        ask("window", manual: false, window: true)
-        ask("window", manual: false, window: true)
+        ask("closed", manual: false, app: "app")
+        ask("window", manual: false, app: "app")
+        ask("window", manual: false, app: "app")
         ask("other", manual: true, enhanced: false)
         ask("reader", manual: false, enhanced: true)
+        ask("reader window", manual: nil, app: "reader")
+        ask("other window", manual: nil, app: "other")
         ask("unknown", manual: nil)
-        ask("on", manual: true, window: true)
-        ask("unreadable", manual: nil, enhanced: false, window: true)
-        ask("failed", manual: false, window: true, success: false)
+        ask("on", manual: true, app: "app")
+        ask("unreadable", manual: nil, enhanced: false, app: "app")
+        ask("failed", manual: false, app: "app", success: false)
         ask("browser", manual: nil, enhanced: false)
         requests.reset()
         requests.reset()
@@ -266,6 +268,27 @@ struct CallWindowRecordingTests {
         let resolved = try #require(SpeakerNames.read(from: dir))
         #expect(resolved.callWindowLines == ["them A:100:800": "Ira Moss"])
         #expect(resolved.pendingTurns?.first?.name == "Ira Moss")
+    }
+
+    @Test func failedRetranscriptionKeepsNames() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let transcript = dir.appendingPathComponent("transcript.json")
+        defer {
+            try? fm.setAttributes([.immutable: false], ofItemAtPath: transcript.path)
+            try? fm.removeItem(at: dir)
+        }
+        try SpeakerNames(speakers: ["them": .init(name: "Linn Vale", source: .manual)]).write(to: dir)
+        try Data("{}".utf8).write(to: transcript)
+        try fm.setAttributes([.immutable: true], ofItemAtPath: transcript.path)
+        #expect(!PostProcessor.markForRetranscription(dir))
+        #expect(SpeakerNames.read(from: dir)?.speakers["them"]?.name == "Linn Vale")
+        try fm.setAttributes([.immutable: false], ofItemAtPath: transcript.path)
+        // A damaged names file must not block a new transcription.
+        try Data("broken".utf8).write(to: dir.appendingPathComponent(SpeakerNames.file))
+        #expect(PostProcessor.markForRetranscription(dir))
+        #expect(!fm.fileExists(atPath: transcript.path))
     }
 
     @Test func liveAndSavedTurnsRespectCorrections() async throws {
