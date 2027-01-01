@@ -29,15 +29,17 @@ struct FarEndNotRecordedTests {
     @Test("Exact zeros read as the grant; faint samples as never heard; neither before 45 s")
     func farEndProblemCauses() {
         let at = start.addingTimeInterval(60)
-        func problem(peak: Float, heard: Date? = nil, now: Date? = nil, measurable: Bool = true)
+        func problem(peak: Float, now: Date? = nil, measurable: Bool = true)
             -> SystemAudioRecorder.FarEndProblem? {
             SystemAudioRecorder.farEndProblem(
                 sessionStartedAt: start, firstBufferAt: start, bufferCount: 500,
-                highestPeak: peak, lastSoundAt: heard, levelMeasurable: measurable, now: now ?? at)
+                highestPeak: peak, levelMeasurable: measurable, now: now ?? at)
         }
         #expect(problem(peak: 0) == .silentTap)
         #expect(problem(peak: 0.0001) == .neverHeard)
-        #expect(problem(peak: 0.3, heard: start.addingTimeInterval(5)) == nil)
+        #expect(problem(peak: AudioLevel.audibleFloor) == nil)
+        #expect(problem(peak: 0.003) == nil)
+        #expect(problem(peak: 0.3) == nil)
         #expect(problem(peak: 0, now: start.addingTimeInterval(30)) == nil)
         #expect(problem(peak: 0, measurable: false) == nil)
         #expect(SystemAudioRecorder.FarEndProblem.silentTap.rawValue == "system_audio_permission")

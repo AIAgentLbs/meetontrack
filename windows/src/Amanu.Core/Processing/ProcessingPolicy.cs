@@ -35,6 +35,8 @@ public static class EngineResolver
 
         var cloud = hasKey(cloudProvider) ? cloudProvider : null;
         var local = localReady(localEngine) ? localEngine : null;
+        if (cloudProvider == TranscriptionSettings.MeetOnTrackCloud && cloud is null && local is null)
+            return new(null, null, CloudUnavailable);
         return cloud is null && local is null
             ? new(null, null, Localization.Localized.T(
                 "Add a cloud key or download a local model in Settings.",
@@ -42,8 +44,12 @@ public static class EngineResolver
             : new(cloud, local, null);
     }
 
+    public static string CloudUnavailable => Localization.Localized.T(
+        "Cloud transcription is unavailable.", "Облачная расшифровка недоступна.");
+
     public static string DisplayName(string engine) => engine switch
     {
+        TranscriptionSettings.MeetOnTrackCloud => "MeetOnTrack Cloud",
         "assemblyai" => "AssemblyAI",
         "openai" => "OpenAI",
         "elevenlabs" => "ElevenLabs",
@@ -53,7 +59,8 @@ public static class EngineResolver
         _ => engine,
     };
 
-    private static string MissingKey(string engine) => Localization.Localized.T(
+    private static string MissingKey(string engine) =>
+        engine == TranscriptionSettings.MeetOnTrackCloud ? CloudUnavailable : Localization.Localized.T(
         $"{DisplayName(engine)} needs a key — add it in Settings.",
         $"Для {DisplayName(engine)} нужен ключ — добавьте его в настройках.");
 
@@ -86,7 +93,9 @@ public static class SpeakerNameValidator
 
 public static class SummaryChunker
 {
-    public static IReadOnlyList<string> Split(string text, int maximumCharacters = 60_000)
+    public const int MaximumCharacters = 60_000;
+
+    public static IReadOnlyList<string> Split(string text, int maximumCharacters = MaximumCharacters)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(maximumCharacters, 1);
         if (text.Length <= maximumCharacters) return [text];

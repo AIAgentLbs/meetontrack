@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block main %}
+<h1>Meetings</h1>
+<form method="get" action="/meetings">
+<label>Search meetings <input type="search" name="q" value="{{ q }}" maxlength="200"></label>
+<button>Search</button>
+</form>
+<ul>
+{% for id,title,date,seconds,excerpt in results %}
+<li><a href="/meetings/{{ id }}">{{ title }}</a>
+{% if date %}<time>{{ date }}</time>{% endif %}
+{% if seconds %}<small>{% if seconds >= 3600 %}{{ seconds // 3600 }} h {% endif %}{{ (seconds % 3600 + 59) // 60 }} min</small>{% endif %}
+{% if excerpt %}<p>{{ excerpt }}</p>{% endif %}</li>
+{% else %}<li>{{ 'No matching meetings.' if q else 'No meetings yet' }}</li>{% endfor %}
+</ul>
+{% if page > 1 %}<a href="{{ url_for('meeting_list', q=q, page=page-1) }}">Previous</a>{% endif %}
+{% if more %}<a href="{{ url_for('meeting_list', q=q, page=page+1) }}">Next</a>{% endif %}
+{% endblock %}

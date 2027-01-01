@@ -7,6 +7,47 @@ from interface_preferences import best_owner_name, fill_owner_name, interface_pr
 
 
 class InterfacePreferencesTests(unittest.TestCase):
+    def test_glossary_seeds_only_from_active_names_until_edited(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "config.json"
+        (root / "repos.json").write_text('{"repositories":[{"name":"Unchosen"}]}')
+        active = root / "active-repos.json"
+        active.write_text(json.dumps({"repositories": [
+            {"name": "Zelmap", "path": "/unused"}, {"name": "zelmap"}, {}, None, {"name": "Фиксю"}]}))
+        self.assertEqual(interface_preferences(path), {"glossary": [{"name": "Zelmap"}, {"name": "Фиксю"}]})
+        self.assertFalse(path.exists())
+        other = {"ai": {"choice": {"provider": "fixture"}}, "untouched": [1]}
+        path.write_text(json.dumps(other))
+        save_preferences(path, {"transcript_hidden": True})
+        self.assertNotIn("glossary", json.loads(path.read_text()))
+        for entries in ([{"name": "Зилва", "mishearings": ["зил ва"]}, {"name": "Qoqri"}], []):
+            save_preferences(path, {"glossary": entries})
+            self.assertEqual(interface_preferences(path)["glossary"], entries)
+            self.assertEqual(json.loads(path.read_text()), {**other, "transcript_hidden": True, "glossary": entries})
+
+    def test_malformed_glossary_is_ignored_on_read_and_refused_on_save(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "config.json"
+        for bad in ("Zelmap", {}, [None], [{"name": " "}], [{"name": "A\nB"}],
+                    [{"name": "Zelmap", "mishearings": "zel map"}], [{"name": "Zelmap", "mishearings": [2]}],
+                    [{"name": "Zelmap", "mishearings": [""]}], [{"name": "Zelmap", "other": 1}]):
+            data = {"glossary": bad, "interface_language": "en"}
+            path.write_text(json.dumps(data))
+            self.assertEqual(interface_preferences(path), {"interface_language": "en"})
+            with self.assertRaises(ValueError):
+                save_preferences(path, {"glossary": bad})
+            self.assertEqual(json.loads(path.read_text()), data)
+        path.write_text('{"glossary":[null, {"name":"Zelmap"}]}')
+        self.assertEqual(interface_preferences(path), {"glossary": [{"name": "Zelmap"}]})
+        for invalid in ("not json", "null", '{"repositories":42}'):
+            (root / "active-repos.json").write_text(invalid)
+            path.write_text("{}")
+            self.assertEqual(interface_preferences(path), {})
+        path.write_text("broken")
+        with self.assertRaises(ValueError):
+            save_preferences(path, {"glossary": [{"name": "Zelmap"}]})
+        self.assertEqual(path.read_text(), "broken")
+
     def test_explicit_choice_only_and_no_other_config_is_exposed(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"

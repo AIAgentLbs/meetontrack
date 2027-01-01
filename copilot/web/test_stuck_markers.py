@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from archive import MeetingArchive
-from recording_health import marker_state, process_started, stuck_markers
+from recording_health import RecordingLocations, marker_state, process_started, stuck_markers
 
 
 class StuckMarkerTests(unittest.TestCase):
@@ -50,7 +50,6 @@ class StuckMarkerTests(unittest.TestCase):
         self.assertEqual({item["reason"] for item in stuck_markers([live, dead, stale, unreadable])},
                          {"dead", "stale"})
 
-    @unittest.skipIf(os.name == "nt", "the Windows recorder writes no start time")
     def test_recycled_pid_is_dead(self):
         started = process_started(os.getpid())
         self.assertIsNotNone(started)
@@ -64,6 +63,50 @@ class StuckMarkerTests(unittest.TestCase):
         self.assertEqual(marker_state(old_mine), "live", "a confirmed owner holds reports back at any age")
         with patch("recording_health.process_started", return_value=None):
             self.assertEqual(marker_state(old_mine), "stale", "unreadable start time: the 12-hour rule")
+
+    def test_active_recording_rejects_a_recycled_pid(self):
+        locations = RecordingLocations(self.config_file(), self.recordings, self.recordings.parent)
+        marker = self.marker("reused", {"pid": os.getpid(), "pid_started": 1000,
+                                        "started": "2026-01-05T09:00:00Z", "files": {"mic": "mic.wav"}})
+        with patch("recording_health.process_started", return_value=2000):
+            self.assertEqual(marker_state(marker), "dead")
+            self.assertIsNone(locations.active())
+        with patch("recording_health.process_started", return_value=1000):
+            self.assertEqual(locations.active()["directory"], str(marker.parent))
+
+    def test_windows_creation_time_keeps_a_long_recording_live(self):
+        import ctypes
+        from ctypes import wintypes
+
+        home = self.recordings.parent
+        self.archive.recording_locations = RecordingLocations(home / "config.json", self.recordings, home)
+        self.recordings = home / "MeetOnTrack Recordings"
+        self.recordings.mkdir()
+        started = 1_800_000_000.25
+        marker = self.marker("long", {"pid": 4321, "pid_started": started})
+        old = time.time() - 13 * 3600
+        os.utime(marker, (old, old))
+
+        def running(handle, code):
+            ctypes.cast(code, ctypes.POINTER(wintypes.DWORD)).contents.value = 259
+            return True
+
+        def times(handle, creation, *unused):
+            ticks = int((started + 11_644_473_600) * 10_000_000)
+            stamp = ctypes.cast(creation, ctypes.POINTER(wintypes.FILETIME)).contents
+            stamp.dwHighDateTime, stamp.dwLowDateTime = divmod(ticks, 2**32)
+            return True
+
+        with patch("recording_health.os", wraps=os) as platform, patch("ctypes.WinDLL", create=True) as dll:
+            platform.name = "nt"
+            kernel = dll.return_value
+            kernel.GetExitCodeProcess.side_effect = running
+            kernel.GetProcessTimes.side_effect = times
+            self.assertTrue(self.archive._capture_active())
+            self.assertEqual(stuck_markers([marker]), [])
+            marker.write_text(json.dumps({"pid": 4321, "pid_started": started - 3600}))
+            self.assertEqual(marker_state(marker), "dead")
+            self.assertEqual(kernel.CloseHandle.call_count, kernel.OpenProcess.call_count)
 
     def test_dead_marker_does_not_hold_reports_back(self):
         self.marker("dead", {"pid": 2_147_483_000, "started": "2026-01-05T09:00:00Z"})

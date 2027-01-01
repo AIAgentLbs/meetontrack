@@ -17,6 +17,7 @@ public static class RecordVerbs
     /// null for arguments that are neither.</summary>
     public static string? PipeLine(string[] arguments) => arguments switch
     {
+        ["retry-final", var directory] when !directory.Contains('\r') && !directory.Contains('\n') => "retry-final " + directory,
         [var verb] => verb,
         [var verb, "--session", var session] when session.Length > 0 && !session.Contains(' ') => verb + " " + session,
         _ => null,

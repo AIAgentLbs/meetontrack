@@ -193,24 +193,27 @@ class SpeakerEdits:
             raise ValueError("Укажите имя длиной до 80 символов без переносов строк")
         return value
 
-    def annotate(self, snapshot: dict, *, not_by_id: frozenset[str] | set[str] = frozenset()) -> dict:
+    def annotate(self, snapshot: dict, *, canonical=None, not_by_id: frozenset[str] | set[str] = frozenset()) -> dict:
         """`not_by_id`: lines whose saved correction belongs to other text with the same start."""
         result = copy.deepcopy(snapshot)
         meeting_id = str(result.get("meeting_id") or "")
         if not meeting_id:
             return result
-        with self.lock:
-            canonical = self._read(meeting_id)
+        if canonical is None:
+            with self.lock:
+                canonical = self._read(meeting_id)
         names = canonical.get("speaker_names", {})
+        # Recorder names come from speakers.json and can be edited there again.
         corrected = {segment_id(s): s for s in canonical.get("segments", [])
-                     if s.get("speaker_identity") == "manual"}
+                     if s.get("speaker_identity") == "manual" and s.get("speaker_confidence") != "recorder-naming"}
         counts = Counter()
         labels = dict(names)
         for segment in result.get("segments", []):
             key = segment_id(segment)
             if key not in not_by_id and (saved := corrected.get(key)):
                 for field in ("speaker", "speaker_id", "speaker_confidence", "speaker_identity"):
-                    segment[field] = saved[field]
+                    if field in saved:
+                        segment[field] = saved[field]
             if segment.get("source") == "microphone" and segment.get("speaker_confidence") == "capture-channel-loss":
                 # Stored by an older version (MEETONTRACK-207): the line is the local user's.
                 for field in ("speaker", "speaker_confidence", "speaker_identity"):

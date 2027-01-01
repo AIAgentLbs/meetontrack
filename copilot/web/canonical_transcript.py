@@ -3,6 +3,7 @@
 import json
 import re
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 
 from meeting_boundaries import epoch
@@ -69,27 +70,34 @@ def _retain_live_voices(segments, live):
         # to either one; keep it unlabelled instead of collapsing the speakers.
         if len(overlap) == 1 and sum(overlap.values()) >= (end - start).total_seconds() * 0.7:
             segment["voice_id"] = next(iter(overlap))
-            if segment.get("speaker_confidence") != "call-window":
-                segment["speaker_confidence"] = "acoustic-diarization"
+            segment.setdefault("speaker_confidence", "acoustic-diarization")
 
 
-def _recorder_names(root):
+def recorder_names(directory):
+    if directory:
+        path = Path(directory) / "speakers.json"
+        try:
+            stat = path.stat()
+            return _recorder_names(path, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        except (OSError, ValueError, AttributeError):
+            pass
+    return "", {}
+
+
+@lru_cache(maxsize=32)
+def _recorder_names(path, inode, size, mtime):
     """Far-end names the recorder's naming pass wrote to speakers.json (MEETONTRACK-197).
 
     Only what the recorder itself applies: manual names, per-line window names
     and high-confidence model names. The microphone is the local user by channel.
     """
-    try:
-        data = json.loads((root / "speakers.json").read_text(encoding="utf-8-sig"))
-        speakers = data.get("speakers") or {}
-    except (OSError, ValueError, AttributeError):
-        return {}
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    speakers = data.get("speakers") or {}
+    me = str((speakers.get("me") or {}).get("name") or "").strip()
     names = {}
     # One far-end channel may carry several people. Keep these names scoped
     # to the exact final utterance, including after a manual correction.
     lines = data.get("callWindowLines")
-    if not isinstance(speakers, dict):
-        return names
     if isinstance(lines, dict):
         for key, name in lines.items():
             label = key.partition(":")[0]
@@ -105,8 +113,8 @@ def _recorder_names(root):
         name = str(entry.get("name") or "").strip()
         if name and len(name) <= 80 and (entry.get("source") == "manual" or
                                          (entry.get("source") == "model" and entry.get("confidence") == "high")):
-            names[label] = (name, "recorder-naming")
-    return names
+            names[label] = (name, entry["source"])
+    return me, names
 
 
 def _invited_name(payload, segments):
@@ -141,7 +149,7 @@ def canonical_segments(payload):
             return None
         segments = []
         voices = {}
-        names = _recorder_names(root)
+        _, names = recorder_names(root)
         invited = {} if names else _invited_name(payload, final["segments"])
         skipped, kept = 0, []  # (recorder item, segment) of every line used
         for item in final["segments"]:
@@ -169,7 +177,10 @@ def canonical_segments(payload):
                 segment["speaker_confidence"] = "acoustic-diarization"
             named = names.get(f"{speaker}:{start}:{end}") or names.get(speaker)
             if named:
-                segment["speaker"], segment["speaker_confidence"] = named
+                segment["speaker"], source = named
+                segment["speaker_confidence"] = "call-window" if source == "call-window" else "recorder-naming"
+                if source == "manual":
+                    segment["speaker_identity"] = "manual"
             segments.append(segment)
             kept.append((item, segment))
         if skipped > max(50, len(final["segments"]) // 20):

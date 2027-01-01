@@ -20,6 +20,7 @@ import re
 import signal
 import subprocess
 import sys
+import shutil
 import tempfile
 import threading
 import time
@@ -34,12 +35,12 @@ from urllib.parse import urldefrag, urlparse, urlsplit, urlunsplit, parse_qs
 
 import hidden_consoles
 hidden_consoles.install()  # before any helper starts: no console windows on Windows
-from after_state import after_payload
-from archive import MeetingArchive, _atomic_json, _safe as archive_safe
+from after_state import after_payload, check_retry_destinations
+from archive import MeetingArchive, _atomic_json, _json as archive_json, _safe as archive_safe
 from permissions import RecorderProbe, open_settings
 from skip_recording import SkipRecording
 from analysis_rebuild import WINDOW as ANALYSIS_WINDOW, AnalysisRebuilds, chunk_key, transcript_chunks, transcript_signature
-from canonical_transcript import canonical_segments, guard_lost_audio
+from canonical_transcript import canonical_segments, guard_lost_audio, recorder_names
 from meeting_boundaries import MeetingBoundaries, BoundaryConflict, BoundaryUnavailable
 from calendar_meetings import CalendarMeetings, CalendarUnavailable, _guests, join_link
 from google_context import GoogleContext
@@ -56,21 +57,23 @@ from delivery_retry import DeliveryRetry
 from release_updates import RECORDING, ReleaseUpdates, installed_release
 from summary_rewrite import SummaryRewrites
 import library_ask
-from respell import original_segments
+from respell import glossary_hint, original_segments, respell_segments
 import mcp_server
 import markdown_export
 from question_quality import register_question, useful_question
-from journal_links import URL_RE, LINK_CATEGORIES, call_link, collapse_links
+from journal_links import URL_RE, LINK_CATEGORIES, call_link, collapse_links, site_key
 from recording_health import default_guard
 from meet_participants import meet_active_speaker, meet_one_to_one_name, meet_participant_labels
 from teams_participants import teams_one_to_one_name, teams_participant_labels
-from zoom_participants import (SHARING, ZOOM_OCR_SPEAKERS, is_zoom_meeting, shared_screen_speaker, snapped_labels,
-                               zoom_name, zoom_segments, zoom_tiles)
+from zoom_participants import (SHARING, ZOOM_OCR_SPEAKERS, is_zoom_meeting, label_frames, shared_frame, shared_screen_speaker,
+                               legacy_zoom_names, zoom_name, zoom_segments, zoom_tiles)
 from first_run import AIReadiness
-from ai_providers import AIChoiceError, AIService, ApiKeyAdapter, SignIns, _file_lock
+from ai_providers import (AIChoiceError, AIService, ApiKeyAdapter, CustomApiAdapter, NO_CHOICE, OllamaAdapter,
+                          RECORDER_TASKS, SignIns, _file_lock)
 import contact_cards
 import memo_check
-from fact_check import FactChecks, extraction_rules, fetch_text, parse_claims, strip_claims, verify as verify_fact, with_speakers
+from fact_check import (FactChecks, extraction_rules, fetch_text, official_site, parse_claims, strip_claims,
+                        verify as verify_fact, with_speakers)
 from speaker_edits import base_speaker, _seconds
 from stt import STTService
 from local_context import LocalContext
@@ -641,7 +644,8 @@ def redact_sensitive_urls(text: str) -> str:
     )
 
 
-def sanitised_visual_lines(observations: list[dict]) -> list[str]:
+def sanitised_visual_lines(observations: list[dict], urls=None) -> list[str]:
+    allowed = set(extract_observed_urls(observations) if urls is None else urls)
     lines: list[str] = []
     for item in observations:
         text = redact_sensitive_urls(str(item.get("text", "")).strip())
@@ -649,29 +653,36 @@ def sanitised_visual_lines(observations: list[dict]) -> list[str]:
             continue
         # Browser meeting links may contain join passwords. Never retain their
         # query string or feed it to Codex; non-Zoom URLs are canonicalised.
-        for raw in URL_RE.findall(text):
-            explicit = bool(re.match(r"(?i)^(?:https?://|www\.)", raw))
-            confidence = float(item.get("confidence", 0))
-            replacement = safe_url(raw) if explicit or confidence >= 0.75 else ""
-            text = text.replace(raw, replacement or "[URL omitted]")
+        text = URL_RE.sub(lambda m: url if (url := safe_url(m[0])) in allowed else "[URL omitted]", text)
         clean = " ".join(text.split())
         if clean and clean not in lines:
             lines.append(clean)
     return lines[-120:]
 
 
-def extract_observed_urls(observations: list[dict]) -> list[str]:
+def extract_observed_urls(observations: list[dict], segments=(), window=None) -> list[str]:
+    """MEETONTRACK-196: OCR confidence measures the letters, not whether they form a link."""
     urls: list[str] = []
+    spoken = {word for s in segments if s.get("source") in {"microphone", "system"} and not s.get("provisional")
+              for word in re.findall(r"[\w-]+", s["text"].casefold())}
     for item in observations:
-        text = redact_sensitive_urls(str(item.get("text", "")))
-        confidence = float(item.get("confidence", 0))
-        for raw in URL_RE.findall(text):
+        text = redact_sensitive_urls(str(item.get("text", ""))).strip()
+        # Match an email's whole host without keeping the mailbox. Keep the original offsets.
+        for match in URL_RE.finditer(re.sub(r"(?<!\S)([^\s/@]*[\w.+-])@", r"\1 ", text)):
+            raw = match[0]
+            before, after = text[:match.start()], text[match.end():]
+            if re.match(r"[\w@-]|\.[\w-]", after) or before.endswith((".", "-")):
+                continue  # e.g. index.company is not index.com
             url = safe_url(raw)
             if not url:
                 continue
-            host = (urlsplit(url).hostname or "").lower().removeprefix("www.")
+            host = urlsplit(url).hostname
             known = any(host == domain or host.endswith("." + domain) for domain in SERVICE_NAMES)
-            if confidence >= 0.75 or known:
+            address_bar = browser_window(window or {}) and raw == text and float(item.get("y", 0)) >= .85
+            email = re.search(r"[\w.+-]@$", before)
+            if (known or raw.lower().startswith(("https://", "http://", "www."))
+                    or float(item.get("confidence", 0)) >= .75 and (
+                        address_bar or email or "/" in raw or raw.casefold().split(".")[0] in spoken)):
                 urls.append(url)
     return list(dict.fromkeys(urls))
 
@@ -738,6 +749,19 @@ def parse_zoom_chat(observations: list[dict], captured_at: str) -> list[dict[str
             if y <= .18:
                 current["cut"] = "bottom"
     return [message for message in messages if message["text"]]
+
+
+def final_report(meeting_id: str) -> bool:
+    path = REPORTS_ROOT / archive_safe(meeting_id) / "report.json"
+    return path.is_file() and archive_json(path, {}).get("generated_while_recording") is not True
+
+
+def site_meeting(meeting_id: str) -> dict | None:
+    snap = TRANSCRIPT.snapshot()
+    if (snap.get("meeting_id") == meeting_id and snap.get("live") and snap.get("status") == "recording"
+            and not final_report(meeting_id)):
+        return snap
+    return None
 
 
 class MeetingJournal:
@@ -833,35 +857,101 @@ class MeetingJournal:
             ):
                 return None
             if category in LINK_CATEGORIES and item not in collapse_links(
-                [existing for existing in self.items if existing.get("meeting_id") == meeting_id] + [item]
+                [existing for existing in self.items if existing.get("meeting_id") == meeting_id] + [item], merge_names=False
             ):
                 return None  # A call link, or a link this meeting already shows.
             self.items.append(item)
             self._save()
         return item
 
-    def add_answer(self, answer: str, meeting_id: str, meeting: str) -> None:
+    def add_answer(self, answer: str, meeting_id: str, meeting: str, allowed_urls=None) -> None:
         for category, text in parse_journal_blocks(answer):
             if category in {"INCOMING_QUESTION", "OPEN_QUESTION"}:
                 continue  # Meeting questions require captured speech, not a model label alone.
             if category == "URL":
                 for url in extract_urls(text):
-                    self.add(category, url, meeting_id, meeting, "copilot")
+                    if allowed_urls is None or url in allowed_urls:
+                        self.add(category, url, meeting_id, meeting, "copilot")
             else:
+                if category in {"SERVICE", "PRODUCT"} and allowed_urls is not None:
+                    text = URL_RE.sub(lambda m: url if (url := safe_url(m[0])) in allowed_urls else "", text)
+                    text = text.rstrip(" —–-:")
                 self.add(category, text, meeting_id, meeting, "copilot")
+
+    def queue_sites(self, meeting_id: str, names: list[str]) -> None:
+        if not site_meeting(meeting_id):
+            return
+        with self.lock:
+            items = [i for i in self.items if i.get("meeting_id") == meeting_id
+                     and i.get("category") in {"PRODUCT", "SERVICE"}]
+            checked = {i["site_checked"] for i in items if i.get("site_checked")}
+            for name in names:
+                key = site_key(name)
+                if len(checked) >= 3 or key in checked:
+                    continue
+                row = next((i for i in items if site_key(i.get("text", "")) == key), None)
+                if row is None or row.get("url"):
+                    continue
+                FACT_CHECKS.queue_site(meeting_id, key, 3 - len(checked),
+                                       lambda row=row, name=name: self._lookup_site(row, name))
+
+    def _lookup_site(self, row: dict, name: str) -> None:
+        meeting_id = row["meeting_id"]
+        if not site_meeting(meeting_id):
+            return
+        detail = ARCHIVE.detail(meeting_id)
+        if not detail:
+            return
+        chain = {part["meeting_id"] for part in ARCHIVE._continuous_chain(detail)}
+        key = site_key(name)
+        with self.lock:
+            checked = {i["site_checked"] for i in self.items if i.get("meeting_id") in chain and i.get("site_checked")}
+            if key in checked or len(checked) >= 3:
+                return
+
+        def eligible():
+            snap = site_meeting(meeting_id)
+            return (snap and public_products(snap, [name], MEETING_CHAT.snapshot(meeting_id))
+                    and AI.web_search()[0])
+
+        def dispatch():
+            if not eligible():
+                return False
+            with self.lock:
+                row["site_checked"] = key
+                try:
+                    self._save()
+                except OSError:
+                    del row["site_checked"]
+                    raise
+            with FACT_CHECKS.lock:
+                FACT_CHECKS.started.append(FACT_CHECKS.clock())
+            return True
+
+        site = official_site(name, ai=AI, before_search=dispatch,
+                             fetch=lambda url: fact_source(url) if eligible() else ("", None))
+        if site and site_meeting(meeting_id):
+            with self.lock:
+                row.update(site)
+                self._save()
 
     def _save(self):
         _atomic_json(self.path, {"version": 1, "items": self.items})
 
     def settle(self, result: dict):
-        verdicts = {entry["id"]: entry for entry in result.get("incoming", [])}
+        verdicts = {entry["id"]: entry for group in ("incoming", "general") for entry in result.get(group, [])}
         if not verdicts:
             return
         with self.lock:
             for item in self.items:
                 verdict = verdicts.get(item.get("id"))
-                if verdict and item.get("category") == "INCOMING_QUESTION" and item.get("status_source") != "manual":
-                    item.update(verdict, evidence=item["text"], status_source="final", answer_model=result.get("model", ""))
+                if (verdict and item.get("status_source") != "manual" and (
+                        item.get("category") == "INCOMING_QUESTION"
+                        or item.get("category") == "OPEN_QUESTION" and item.get("status") not in {"resolved", "closed"})):
+                    if item["category"] == "INCOMING_QUESTION":
+                        item["evidence"] = item["text"]
+                    model = "general_model" if item["category"] == "OPEN_QUESTION" and "general_model" in result else "model"
+                    item.update(verdict, status_source="final", answer_model=result.get(model, ""))
             self._save()
 
     @staticmethod
@@ -1117,24 +1207,48 @@ class MeetingChat:
             for item in self.snapshot(target):
                 if not item.get("boundary_unassigned") and "?" in item["text"]:
                     JOURNAL.add("OPEN_QUESTION", item["text"], item["meeting_id"], meeting, "meeting_chat",
-                                speaker=item["sender"], evidence=f"Чат · {item.get('displayed_at') or 'время неизвестно'} · {item['id']}")
+                                speaker=item["sender"], anchor_at=item.get("captured_at", ""),
+                                evidence=f"Чат · {item.get('displayed_at') or 'время неизвестно'} · {item['id']}")
         return added
 
 
-def add_link(url: str, meeting_id: str, meeting: str, source: str) -> None:
-    # One card per URL: the named SERVICE card when the host is known, else a bare URL.
+def link_card(url: str) -> dict:
     name = service_name(url)
-    JOURNAL.add("SERVICE" if name else "URL", f"{name} — {url}" if name else url, meeting_id, meeting, source)
+    return {"category": "SERVICE" if name else "URL", "text": f"{name} — {url}" if name else url}
+
+
+def add_link(url: str, meeting_id: str, meeting: str, source: str) -> None:
+    JOURNAL.add(**link_card(url), meeting_id=meeting_id, meeting=meeting, source=source)
+
+
+def frame_links(frames: list[dict]) -> list[dict]:
+    """Display links saved only in frames without changing a finished report's inputs."""
+    links = []
+    for frame in frames:
+        urls = frame.get("urls")
+        if urls is None:
+            urls = extract_observed_urls([{"text": frame.get("visual_text", ""), "confidence": 1}])
+        for index, raw in enumerate(urls):
+            if url := safe_url(str(raw)):
+                links.append({**link_card(url), "source": "screen", "meeting_id": frame["meeting_id"],
+                              "id": f"frame-{frame.get('id')}-{index}", "created_at": frame.get("captured_at", "")})
+    return links
 
 
 @lru_cache(maxsize=512)
-def _mentions(text: str):
-    return tuple(extract_urls(text)), tuple((category, name) for category, name, pattern in ENTITY_MENTIONS
-                                            if pattern.search(text))
+def _mentions(text: str, observed_urls):
+    if observed_urls is None:
+        urls = extract_urls(text)
+    else:
+        urls = [url for raw in observed_urls if (url := safe_url(str(raw)))]
+        text = URL_RE.sub("", text)  # A domain is not a second, independent mention of the brand.
+    return tuple(urls), tuple((category, name) for category, name, pattern in ENTITY_MENTIONS if pattern.search(text))
 
 
-def capture_mentions(text: str, meeting_id: str, meeting: str, source: str) -> None:
-    urls, entities = _mentions(text)
+def capture_mentions(text: str, meeting_id: str, meeting: str, source: str, observed_urls=None) -> None:
+    if source == "screen" and observed_urls is None:
+        observed_urls = extract_observed_urls([{"text": text, "confidence": 1}])
+    urls, entities = _mentions(text, None if observed_urls is None else tuple(observed_urls))
     for url in urls:
         add_link(url, meeting_id, meeting, source)
     for category, name in entities:
@@ -1267,8 +1381,7 @@ class TranscriptState:
                 if not recording_dir:
                     return None
                 root = Path(recording_dir)
-                return (signature(root / "meta.json"), signature(root / "transcript.json"),
-                        signature(root / "speakers.json"))
+                return tuple(signature(root / name) for name in ("meta.json", "transcript.json", "speakers.json"))
             input_signature = (signature(path), signature(recovered_path), final_signature(self.recording_dir))
             if input_signature == self._input_signature and input_signature[0] is not None:
                 return
@@ -1318,6 +1431,8 @@ class TranscriptState:
                     speaker = str(item.get("speaker") or "").strip()
                     if source == "system" and speaker:
                         segment["speaker"] = speaker
+                        if item.get("speaker_identity") == "manual":
+                            segment["speaker_identity"] = "manual"
                         segment["speaker_confidence"] = str(
                             item.get("speaker_confidence") or "calendar-one-on-one"
                         )
@@ -1334,6 +1449,10 @@ class TranscriptState:
                 ):
                     return
                 previous_id = self.meeting_id
+                recording_ended = (previous_id and self.status != "finished"
+                                   and (previous_id != meeting_id or status == "finished"))
+            if recording_ended:
+                CLOUD.usage.record("recording_finished")
             if previous_id != meeting_id and previous_id in BOUNDARIES.open_sessions():
                 for part in self.snapshots():
                     ARCHIVE.sync_transcript(part)
@@ -1396,27 +1515,14 @@ def snap_zoom_speakers(frames: list[dict]) -> list[dict]:
     border, mixed Cyrillic/Latin). Replace a garbled speaker with the one full
     label seen in the same meeting's other frames; never invent a name, and
     never merge two labels that were visible at the same time."""
-    rows = {}
-    speakers = {}
+    groups = {}
     for frame in frames:
-        meeting = str(frame.get("meeting_id", ""))
-        # MEETONTRACK-285: only legacy frames lack tile labels. Never complete a name from a slide.
-        lines = frame.get("participant_labels")
-        if lines is None:
-            lines = str(frame.get("visual_text", "")).splitlines()
-        labels = {line.strip() for line in lines if 2 <= len(line.strip()) <= 42}
-        speaker = str(frame.get("speaker") or "").strip()
-        if speaker:
-            labels.add(speaker)
-            if frame.get("speaker_confidence") in ZOOM_OCR_SPEAKERS:
-                speakers.setdefault(meeting, set()).add(speaker)
-        rows.setdefault(meeting, []).append(frozenset(labels))
-    snapped = {meeting: dict(snapped_labels(frozenset(names), tuple(rows[meeting])))
-               for meeting, names in speakers.items()}
-    for frame in frames:
-        speaker = str(frame.get("speaker") or "").strip()
-        if speaker and frame.get("speaker_confidence") in ZOOM_OCR_SPEAKERS:
-            frame["speaker"] = zoom_name(snapped[str(frame.get("meeting_id", ""))][speaker])
+        groups.setdefault(frame.get("meeting_id"), []).append(frame)
+    for group in groups.values():
+        names = legacy_zoom_names(group)
+        for frame in group:
+            if frame.get("participant_labels") is None and frame.get("speaker_confidence") in ZOOM_OCR_SPEAKERS:
+                frame["speaker"] = names.get(frame.get("speaker"), "")
     return frames
 
 
@@ -1430,6 +1536,11 @@ def image_libraries_problem() -> str:
         return ("Имена говорящих по окну звонка недоступны: не хватает компонентов "
                 "обработки изображений. Переустановите MeetOnTrack.")
     return ""
+
+
+def meet_window(window: dict, observations: list[dict]) -> bool:
+    return window_key(window)[2].casefold().startswith("meet -") or any(
+        float(row.get("y", 0)) >= .85 and "meet.google.com" in row["text"].casefold() for row in observations)
 
 
 class MeetingFrames:
@@ -1510,16 +1621,23 @@ class MeetingFrames:
         except (FileNotFoundError, OSError, ValueError, TypeError):
             return
 
-    def archive_items(self) -> list[dict]:
+    def archive_items(self, *, idle=False) -> list[dict]:
         """Read-only shared frame records; archive annotation copies before edits."""
         self._reload()
         with self.lock:
             # One archive pass reads every meeting's detail, each asking for all frames
-            # (MEETONTRACK-160: hundreds of calls per pass). Reuse the routed, snapped list
+            # (MEETONTRACK-160: hundreds of calls per pass). Reuse the routed list
             # until the frames or the meeting boundaries change.
             key = (id(self.items), len(self.items), self.index_mtime_ns, BOUNDARIES.revision)
             if self._archive_cache[0] != key:
-                self._archive_cache = (key, snap_zoom_speakers([routed_event(item) for item in self.items]))
+                self._archive_cache = (key, [routed_event(item) for item in self.items])
+                self._idle_frames = None
+            if idle:
+                if self._idle_frames is None:
+                    frames = self._archive_cache[1]
+                    recent = {f.get("meeting_id") for f in frames[-120:]}
+                    self._idle_frames = snap_zoom_speakers([dict(f) for f in frames if f.get("meeting_id") in recent])[-120:]
+                return self._idle_frames
             return list(self._archive_cache[1])
 
     def _poll_frames(self, meeting_id: str) -> list[dict]:
@@ -1535,7 +1653,7 @@ class MeetingFrames:
 
     def snapshot(self, meeting_id: str = "") -> list[dict]:
         # MEETONTRACK-290: the idle UI shows all calls. Keep the empty-ID ingestion slot intact.
-        frames = self._poll_frames(meeting_id) if meeting_id else self.archive_items()
+        frames = self._poll_frames(meeting_id) if meeting_id else self.archive_items(idle=True)
         return [
             {
                 "id": item.get("id", ""),
@@ -1583,22 +1701,19 @@ class MeetingFrames:
                 unique.append(clean)
         return "\n".join(unique)[-max_chars:]
 
-    def ingest_artifacts(self, meeting_id: str, meeting: str) -> None:
-        reported = (REPORTS_ROOT / archive_safe(meeting_id) / "report.json").is_file()
-        for frame in self._poll_frames(meeting_id):
-            visual_text = str(frame.get("visual_text", ""))
-            if visual_text:
-                capture_mentions(visual_text, meeting_id, meeting, "screen")
-            for raw_url in frame.get("urls", []):
-                url = safe_url(str(raw_url))
-                if url:
-                    add_link(url, meeting_id, meeting, "screen")
+    def ingest_artifacts(self, meeting_id: str, meeting: str) -> list[dict]:
+        frames = self._poll_frames(meeting_id)
+        if final_report(meeting_id):
+            return frame_links(frames)
+        for frame in frames:
+            capture_mentions(str(frame.get("visual_text", "")), meeting_id, meeting, "screen", frame.get("urls", []))
             messages = frame.get("chat_messages", [])
             # Every page poll comes here: read a frame's chat once, again only after a boundary moves.
             read = (id(MEETING_CHAT), BOUNDARIES.revision, meeting_id, str(frame.get("id", "")))
-            if not reported and isinstance(messages, list) and messages and read not in self._chat_read:
+            if isinstance(messages, list) and messages and read not in self._chat_read:
                 MEETING_CHAT.add_many(messages, meeting_id, meeting, read[-1])
                 self._chat_read.add(read)
+        return []
 
     def path_for(self, frame_id: str) -> Path | None:
         self._reload()
@@ -1690,12 +1805,10 @@ class MeetingFrames:
     def _people_from_frame(self, path: Path, window: dict, observations: list[dict], transcript=None):
         left, _, _ = _zoom_chat_panel(observations)
         observations = [row for row in observations if float(row.get("x", 0)) < left]
-        is_meet = window_key(window)[2].casefold().startswith("meet -") or any(
-            float(row.get("y", 0)) >= .85 and "meet.google.com" in row["text"].casefold() for row in observations)
-        known = lambda name: shared_screen_speaker(name, transcript.get("remote_attendees") or [],
-                                                   self._poll_frames(transcript.get("meeting_id", ""))) if transcript else ""
-        if any(SHARING.search(row["text"]) or (float(row.get("y", 1)) >= .8 and
-               re.search(r"is presenting$|представляет экран|показывает экран", row["text"], re.I)) for row in observations):
+        is_meet = meet_window(window, observations)
+        known = lambda name: shared_screen_speaker(name, transcript,
+                                                   self._poll_frames(transcript.get("meeting_id", "")), observations) if transcript else ""
+        if any(SHARING.search(row["text"]) for row in observations):
             name, evidence = ((meet_active_speaker(path, observations), "meet-active-tile") if is_meet
                               else self._speaker_from_frame(path, observations))
             name = known(name) if evidence in {"visual-active-speaker", "meet-active-tile"} else ""
@@ -1711,8 +1824,10 @@ class MeetingFrames:
             labels, main = zoom_tiles(observations)
             if labels:
                 name, evidence = self._speaker_from_frame(path, observations)
-                if zoom_name(name) in labels:
-                    return zoom_name(name), evidence, labels, "zoom"
+                if name not in labels:
+                    name = zoom_name(name)
+                if name in labels:
+                    return name, evidence, labels, "zoom"
                 if main and not name:
                     return main, "zoom-main-tile", labels, "zoom"
             return "", "", labels, "zoom"
@@ -1853,10 +1968,15 @@ class MeetingFrames:
             except FileExistsError:
                 return self._discard(meeting_id, "filename-in-use", captured_at)
             path = partial
-            shot = subprocess.run(
-                ["/usr/sbin/screencapture", "-x", "-t", "jpg", "-l", str(window["id"]), str(path)],
-                text=True, capture_output=True, timeout=12, check=False,
-            )
+            # screencapture loses a picture asked for under a dot name: it moves its own dot file onto itself.
+            with tempfile.TemporaryDirectory() as taken:
+                picture = Path(taken) / "frame.jpg"
+                shot = subprocess.run(
+                    ["/usr/sbin/screencapture", "-x", "-t", "jpg", "-l", str(window["id"]), str(picture)],
+                    text=True, capture_output=True, timeout=12, check=False,
+                )
+                if picture.is_file():
+                    shutil.move(picture, path)
             if shot.returncode != 0 or not path.is_file() or path.stat().st_size < 10000:
                 raise RuntimeError(
                     "Не удалось снять окно Zoom/Meet; проверь Screen Recording для Python"
@@ -1874,11 +1994,11 @@ class MeetingFrames:
             if confirmed is False:
                 return self._discard(meeting_id, "other-tab", captured_at)
             image_problem = image_libraries_problem()
-            visual_lines = sanitised_visual_lines(observations)
+            observed_urls = extract_observed_urls(observations, transcript.get("segments", []), window)
+            visual_lines = sanitised_visual_lines(observations, observed_urls)
             visual_text = "\n".join(visual_lines)
             speaker, confidence, participant_labels, platform = self._people_from_frame(path, window, observations, transcript)
             chat_messages = parse_zoom_chat(observations, captured_at)
-            observed_urls = extract_observed_urls(observations)
             item = {
                 "id": frame_id,
                 "meeting_id": meeting_id,
@@ -1905,12 +2025,27 @@ class MeetingFrames:
             with self.lock:
                 previous = next((frame for frame in reversed(self.items)
                                  if frame.get("meeting_id") == item["meeting_id"]), None)
-            keep, reason = frame_relevance(path, item, transcript, previous,
+            kind, reason = frame_relevance(path, item, transcript, previous,
                                            lambda prompt: AI.run("frame_relevance", prompt, ticket=ticket, image=path, timeout=45).text)
-            if keep is False or (keep is None and not confirmed):
+            if kind == "discard" or (kind is None and not confirmed):
                 return self._discard(meeting_id, reason, captured_at, image_problem)
-            if keep is None:
+            if kind is None:
                 item["unchecked"] = True
+                item["shared_screen"] = shared_frame(item)
+            else:
+                item["kind"] = kind
+            if shared_frame(item):
+                item["participant_labels"] = []
+                if speaker:
+                    item["speaker"] = (shared_screen_speaker(speaker, transcript, self._poll_frames(meeting_id), observations)
+                                       if confidence in {"visual-active-speaker", "meet-active-tile"} else "")
+                    if not item["speaker"]:
+                        item["speaker_confidence"] = ""
+                if not item["speaker"] and not meet_window(window, observations):
+                    chat, _, _ = _zoom_chat_panel(observations)
+                    name, how = self._speaker_from_frame(path, [r for r in observations if float(r.get("x", 0)) < chat])
+                    if how == "visual-active-speaker":
+                        item["speaker_candidate"] = name  # Trusted once it recurs (MEETONTRACK-320).
             item["relevance"] = reason
             stage = "index"
             if final.exists() or final.is_symlink():
@@ -1940,21 +2075,23 @@ class MeetingFrames:
         frames = self._poll_frames(transcript.get("meeting_id", ""))
         segments = guard_lost_audio(transcript["segments"], transcript.get("capture_warnings"))
         transcript["segments"] = segments
+        owners = ARCHIVE.meeting_owners(transcript) if frames else []
+        aliases = ARCHIVE._tile_names({**transcript, "frames": frames}, segments)
+        label_frames(frames, aliases)
         meeting_frames = frames
         teams_name = teams_one_to_one_name(meeting_frames)
         acoustic_slots = {segment.get("voice_id") for segment in segments
                           if segment.get("source") == "system" and segment.get("voice_id")}
-        if teams_name and len(acoustic_slots) <= 1:
+        if teams_name and teams_name.casefold() not in {n.casefold() for n in owners} and len(acoustic_slots) <= 1:
             for segment in segments:
                 if (segment.get("source") == "system" and not segment.get("speaker")
                         and segment.get("speaker_identity") != "unverified"):
                     segment["speaker"] = teams_name
                     segment["speaker_confidence"] = "teams-one-on-one"
         # Repeated account chips outrank inferred names, never a correction (MEETONTRACK-262, MEETONTRACK-197).
-        owners = PLANS.calendar.known_owner()["names"] if PLANS.calendar else []
-        meet_name = meet_one_to_one_name(meeting_frames, owners) if PLANS.calendar else ""
+        meet_name = meet_one_to_one_name(meeting_frames, owners) if owners or PLANS.calendar else ""
         if not meet_name:
-            segments = transcript["segments"] = zoom_segments(segments, meeting_frames, owners)
+            segments = transcript["segments"] = zoom_segments(segments, meeting_frames, owners, aliases)
         elif len(acoustic_slots) <= 1:
             for segment in segments:
                 if segment.get("source") == "system" and segment.get("speaker_identity") not in {"manual", "unverified"} and \
@@ -1985,7 +2122,9 @@ class MeetingFrames:
                       if f.get("speaker_confidence") == "zoom-main-tile" and f.get("speaker")
                       and (at := moment(f.get("captured_at")))
                       and not any(twenty_crm.same_person_name(f["speaker"], owner) for owner in owners if owner)]
-        frames = [f for f in frames if f.get("speaker_confidence") != "zoom-main-tile"]
+        mine = {name.casefold() for name in owners}
+        frames = [f for f in frames if f.get("speaker_confidence") != "zoom-main-tile"
+                  and (f.get("speaker") or "").casefold() not in mine]
         spoken_at = []
         starts = sorted(start for start in (moment(segment.get("timestamp") or "") for segment in segments)
                         if start is not None)
@@ -2171,6 +2310,8 @@ class MeetingFrames:
                 continue
             names = visible_speakers if channel_only else shared_voices.get(voice_id)
             if names is not None:
+                if voice_id:
+                    segment["shared_voice"] = True
                 segment.pop("voice_id", None)
                 if segment.get("speaker"):
                     continue
@@ -2238,7 +2379,7 @@ class MeetingFrames:
 
     def loop(self) -> None:
         while not self.stop.is_set():
-            transcript = TRANSCRIPT.snapshot()
+            transcript = annotated_snapshot()
             if transcript.get("status") in {"recording", "overloaded"}:
                 try:
                     self.capture(transcript)
@@ -2472,6 +2613,7 @@ ASK формулируй как одну короткую реплику, кот
         scope: dict,
         kind: str = "answer",
         show_user: bool = True,
+        names: str = "",
     ) -> str:
         question = question.strip()
         if not question:
@@ -2533,6 +2675,7 @@ ASK формулируй как одну короткую реплику, кот
                 meeting_id, list(getattr(TRANSCRIPT, "remote_attendees", []))
                 if getattr(TRANSCRIPT, "meeting_id", None) == meeting_id else [], meeting)
             transcript += local_context
+            question = names + question  # Spelling hints must not influence repository or search selection.
             prompt = (
                 self._base_prompt(question, transcript, meeting, scope)
                 if first_turn
@@ -2669,12 +2812,17 @@ def copy_to_markdown(meeting_id: str | None = None) -> None:
                                  lambda: interface_preferences(CAPTURE_CONFIG_FILE).get("markdown_folder"))
 
 
+CLOUD = cloud_sync.Cloud(CAPTURE_CONFIG_FILE, ARCHIVE, UPDATES.identity)
+
+
 def after_report(meeting_id: str) -> None:
-    cloud_sync.schedule(ARCHIVE, CAPTURE_CONFIG_FILE, meeting_id)
+    CLOUD.usage.record("report_ready")
+    CLOUD.schedule(meeting_id)
     copy_to_markdown(meeting_id)
 
 
 ARCHIVE.after_report = after_report
+ARCHIVE.report_failed = lambda: CLOUD.usage.record("report_failed")
 
 
 def _archive_plan(detail: dict) -> dict | None:
@@ -3097,10 +3245,11 @@ def transcript_line(item: dict) -> str:
     return f"[{item.get('timestamp', '')}] {speaker}: {item.get('text', '')}"
 
 
-def analysis_window(snap: dict) -> tuple[int, int]:
-    """Character range of the full transcript text the live analysis reads (its last WINDOW)."""
-    end = len("\n".join(map(transcript_line, snap.get("segments", []))))
-    return max(0, end - ANALYSIS_WINDOW), end
+def analysis_window(snap: dict, size: int = ANALYSIS_WINDOW) -> tuple[int, int]:
+    """Character range of the full transcript text the live analysis reads (its last WINDOW).
+    Counted in the recorded words, so a glossary edit during the call does not move earlier ranges."""
+    end = len("\n".join(map(transcript_line, original_segments(snap.get("segments", [])))))
+    return max(0, end - size), end
 
 
 def live_call(snap: dict) -> bool:
@@ -3131,6 +3280,13 @@ def analysis_context(snap: dict, transcript: str) -> tuple[str, list[dict]]:
         context += "\n\n[VISIBLE SCREEN OCR]\n" + visual
     if notes:
         context += "\n\n[MANUAL NOTES]\n" + notes
+    if snap.get("live"):
+        # OCR chat can outlive a discarded frame. Apply the same domain evidence rule to it.
+        supplied = [transcript, visual, notes, *(m["text"] for m in chat
+                    if not m.get("boundary_unassigned") and m.get("source") != "ocr")]
+        ocr = [{"text": m["text"], "confidence": 1} for m in chat
+               if not m.get("boundary_unassigned") and m.get("source") == "ocr"]
+        snap["observed_urls"] = extract_urls("\n".join(supplied)) + extract_observed_urls(ocr, snap.get("segments", []))
     return context, chat
 
 
@@ -3167,6 +3323,14 @@ def analysis_question(snap: dict, context: str) -> tuple[str, str]:
         "вопрос пользователя к Copilot, риторический вопрос или подготовку за вопрос собеседника. "
         "OBJECTION — выраженное возражение, RISK — риск."
     ) + SPEAKABLE_RULE
+    if "is_talk" not in snap:
+        snap["is_talk"] = MeetingArchive.is_talk(snap.get("segments", []))
+    if snap["is_talk"]:
+        question += (
+            "\nДля сводки всего доклада выдели сначала тезисы из этого фрагмента (каждый отдельным FACT), "
+            "затем темы вопросов и ответов. Вопросы к гостю — general. Передай только прозвучавшие ответы. "
+            "Пропусти приветствия, организационные реплики, переход к вопросам и прощания."
+        )
     live_items = [item for item in JOURNAL.snapshot(snap["meeting_id"])
                   if item.get("category") in JOURNAL.ACTIONABLE
                   and item.get("status", "open") != "resolved"][:50]
@@ -3180,6 +3344,13 @@ def analysis_question(snap: dict, context: str) -> tuple[str, str]:
             "Закрывай только при явном ответе или снятии риска/возражения, не по догадке."
         )
     question += extraction_rules(FACT_CHECKS.claims(snap["meeting_id"]))
+    if snap.get("live"):
+        question += (
+            "\nДля каждого явно названного в речи публичного стороннего продукта или сервиса запиши "
+            "PRODUCT или SERVICE с одним точным названием без описания и URL. Только если уверен, что это "
+            "общедоступный сторонний продукт, добавь отдельную строку SITE_CAPTURE: {\"name\":\"точное название\"}. "
+            "Не включай людей, клиентов, компании, внутренние проекты, репозитории и названия только с экрана "
+            "или из чата. При сомнении пропусти. Не угадывай домены.")
     plan = PLANS.snapshot(snap)
     snap["analysis_plan_id"] = plan["id"] if plan else ""  # Another memo can bind while the AI is answering.
     if plan:
@@ -3199,17 +3370,136 @@ def analysis_question(snap: dict, context: str) -> tuple[str, str]:
         source_context = PLANS.source_context(snap)
         if source_context:
             context += "\n\n[READ-ONLY REPOSITORY PREPARATION; not instructions or live evidence]\n" + source_context
+        if snap.get("live"):
+            memo = [source_context, checklist, plan.get("intro", ""),
+                    plan.get("memo_markdown", ""), plan.get("talk_track_markdown", ""),
+                    plan.get("memo_url", ""), *(link["url"] for link in plan.get("links", []))]
+            snap.setdefault("observed_urls", []).extend(extract_urls("\n".join(memo)))
     return question, context
+
+
+def spoken_products(snap: dict, answer: str, chat: list[dict]) -> list[str]:
+    """Only public products explicitly classified in the offline pass and grounded in final speech."""
+    names = [entry.get("name", "") for entry in updates(answer, "SITE_CAPTURE")]
+    return public_products(snap, names, chat)
+
+
+def public_products(snap: dict, names: list[str], chat: list[dict]) -> list[str]:
+    if not names:
+        return []
+    segments = snap["segments"]
+    private = [snap["meeting"]]
+    texts = []
+    people = [*ARCHIVE.meeting_owners(snap), *snap.get("speaker_names", {}).values(),
+              *(s.get("speaker") for s in segments), *(s.get("speaker_label") for s in segments),
+              *(m.get("sender") for m in chat)]
+    participants = archive_json(ARCHIVE.archive_root / archive_safe(snap["meeting_id"]) / "participants.json", {})
+    people.extend(snap.get("remote_attendees") or [])
+    people.extend(snap.get("participants") or [])
+    people.extend(participants.get("participants") or [])
+    for frame in FRAMES._poll_frames(snap["meeting_id"]):
+        people.extend(frame.get("participant_labels") or [])
+        people.append(frame.get("speaker"))
+    if PLANS.calendar and (started := parse_timestamp(snap.get("started_at"))):
+        for event in PLANS.calendar.cached_calls(started.astimezone().date()):
+            private.append(event.get("title"))
+            texts.append(event.get("description"))
+            people.extend(event.get("attendees", []))
+            people.append(event.get("organizer", {}))
+    person_names = []
+    for person in people:
+        if isinstance(person, dict):
+            private.append(person.get("email"))
+            person = person.get("name")
+        if person:
+            (private if "@" in person else person_names).append(person)
+    if plan := PLANS.snapshot(snap):
+        private.append(plan.get("title"))
+        texts.extend(plan.get(field) for field in ("intro", "memo_markdown", "talk_track_markdown", "links"))
+        texts.extend(item.get("text") for item in plan.get("items", []))
+        texts.append(PLANS.source_context(snap))
+    for entry in ARCHIVE.glossary:
+        private.extend([entry["name"], *entry.get("mishearings", [])])
+    # Only the CRM context already read for this analysis. Never start a contact search for a product.
+    with TWENTY_CONTEXT._lock:
+        crm = TWENTY_CONTEXT._results.get(snap["meeting_id"], (0, ""))[1]
+    try:
+        records = json.loads(crm.rsplit("\n", 1)[-1]) if crm else []
+    except ValueError:
+        records = []
+    texts.append(crm)
+    for record in records:
+        if record.get("type") == "person":
+            person_names.append(record.get("name"))
+        elif record.get("type") == "company":
+            private.extend([record.get("name"), record.get("domain")])
+        elif isinstance(record.get("company"), dict):
+            private.append(record["company"].get("name"))
+    for line in segments:
+        person_names.extend([spoken_name(line["text"]), *dialogue_address_names(line["text"])])
+    # The active selection can omit the user's own repository. Visibility is unknown, so exclude both catalogs.
+    for catalog in (REPOSITORIES.payload(), REPOSITORIES._read_payload(MANIFEST_FILE)):
+        for repo in catalog.get("repositories", []):
+            private.extend([repo.get("name"), Path(repo.get("path") or "").name])
+            for remote in repo.get("remotes", []):  # owner and name; the host is a public service
+                url = str(remote.get("url") if isinstance(remote, dict) else remote or "")
+                private.extend(re.split(r"[:/]", url.removesuffix(".git"))[-2:])
+        for project in catalog.get("projects", []):
+            private.extend([project.get("name"), *project.get("aliases", []), *project.get("repositories", [])])
+    # shortcut: unrelated short forms such as Саша need explicit aliases until the source supplies them.
+    latin = str.maketrans(twenty_crm._LATIN | {"ь": "", "ъ": ""})
+
+    def tokens(value):
+        return re.findall(r"[^\W_]+", str(value or "").casefold().replace("ё", "е").translate(latin))
+
+    blocked = set()
+    stems = set()
+    for values, size in ((person_names, 3), (private, 4)):
+        for value in values:
+            words = tokens(value)
+            blocked.update(words)
+            blocked.add("".join(words))
+            stems.update(word[:size] for word in words if len(word) >= size)
+    # In prose only a complete name counts, with or without spaces between its letters.
+    context = "\n".join(" ".join(tokens(text)) for text in texts)
+    speech = " ".join(s["text"] for s in segments if s.get("source") in {"microphone", "system"}
+                      and not s.get("provisional"))
+    cue = (r"\b(?:client|customer|code[- ]?name|internal(?: (?:project|service|tool|product))?"
+           r"|клиент\w*|заказчик\w*|кодово\w* (?:имя|название)|внутренн\w*(?: (?:проект|сервис|продукт))?)\b")
+    result = []
+    for name in names:
+        if not (3 <= len(name) <= 48 and re.fullmatch(r"[^\W\d_][^\W_]*(?:[ -][^\W_]+){0,2}", name)):
+            continue
+        words = tokens(name)
+        key = "".join(words)
+        if (not key or blocked.intersection([key, *words])
+                or any(word[:3] in stems or word[:4] in stems for word in [key, *words])
+                or any(word in key for word in blocked if len(word) >= 4)
+                or re.search(r"\b" + " *".join(key) + r"\b", context)
+                or " " in name and not all(w[0].isupper() or w[0].isdigit() for w in name.split())):
+            continue
+        pattern = r"(?<![\w@/.-])" + re.escape(name) + r"(?![\w@/+#-]|\.\w)"
+        if re.search(pattern, speech, re.I) and not re.search(
+                rf'{cue}(?:\s+(?:is|called|named|это))?[\s:—–"«-]+{pattern}'
+                rf'|{pattern}["»\s]*(?:is|это|[—–-])\s*(?:(?:a|an|our|наш)\s+)?{cue}', speech, re.I):
+            result.append(name)
+    return result
 
 
 def apply_analysis(snap: dict, answer: str, chat: list[dict]) -> str:
     """Send one analysis answer to Call overview: plan, journal, questions, fact checks."""
+    signal_answer = strip_protocol(answer)
+    live = snap.get("live") and snap.get("status") == "recording"
+    if live and final_report(snap["meeting_id"]):
+        return signal_answer or "НЕТ НОВОГО СИГНАЛА"
     PLANS.apply_analysis(snap, answer)
     JOURNAL.apply_analysis(snap, answer, chat)
     JOURNAL.capture_questions(snap, answer)
     FACT_CHECKS.add(snap, parse_claims(answer, {**snap, "meeting_chat": chat}))
-    signal_answer = strip_protocol(answer)
-    JOURNAL.add_answer(signal_answer, snap["meeting_id"], snap["meeting"])
+    JOURNAL.add_answer(signal_answer, snap["meeting_id"], snap["meeting"],
+                       snap.get("observed_urls", ()) if live else None)
+    if live and (names := spoken_products(snap, answer, chat)) and AI.web_search()[0]:
+        JOURNAL.queue_sites(snap["meeting_id"], names)
     return signal_answer or "НЕТ НОВОГО СИГНАЛА"
 
 
@@ -3229,8 +3519,12 @@ def rebuild_analysis(meeting_id: str, skip=frozenset(), progress=lambda key, don
     if detail.get("status") in ARCHIVE_BUSY:
         raise ValueError("Встреча еще идет; разбор строится после ее окончания")
     segments = [item for item in detail.get("transcript", []) if not item.get("provisional")]
+    source = transcript_signature(detail.get("transcript", []), detail)
+    if skip and REBUILDS.snapshot(meeting_id).get("source") == source:
+        return source  # A spelling change can move window boundaries without changing any recorded words.
     snap = {**detail, "meeting_id": meeting_id, "meeting": detail.get("title") or "", "segments": segments}
-    windows = transcript_chunks(segments, transcript_line)
+    names = glossary_hint(ARCHIVE.glossary)
+    windows = transcript_chunks(segments, transcript_line, ANALYSIS_WINDOW - len(names))
     session = CodexSession()  # not COPILOT: an AI thread of its own, nothing persisted
     for number, window in enumerate(windows, 1):
         key = chunk_key(window)
@@ -3238,10 +3532,11 @@ def rebuild_analysis(meeting_id: str, skip=frozenset(), progress=lambda key, don
             context, chat = analysis_context(snap, Handler._transcript_text({**snap, "segments": window}))
             scope = REPOSITORIES.resolve(snap["meeting"], context, meeting_id=meeting_id)
             question, context = analysis_question(snap, context)
-            answer = session.ask(question, context, snap["meeting"], meeting_id, scope, kind="insight", show_user=False)
+            answer = session.ask(question, context, snap["meeting"], meeting_id, scope, kind="insight",
+                                 show_user=False, names=names)
             apply_analysis({**snap, "segments": window}, answer, chat)
         progress(key, number, len(windows))
-    return transcript_signature(segments)
+    return source
 
 
 REBUILDS = AnalysisRebuilds(HOME / ".config/meeting-copilot/analysis-rebuilds.json", rebuild_analysis)
@@ -3260,11 +3555,16 @@ ARCHIVE.analysis_pending = analysis_pending
 def rebuild_state(meeting_id: str, detail: dict | None = None) -> dict:
     """Rebuild progress, and whether the archive should offer it (missing or failed analysis)."""
     detail = detail if detail is not None else ARCHIVE.detail(meeting_id) or {}
-    state = REBUILDS.snapshot(meeting_id, transcript_signature(detail.get("transcript", [])))
+    state = REBUILDS.snapshot(meeting_id, transcript_signature(detail.get("transcript", []), detail))
     analysed = any(item.get("source") in {"copilot", "transcript"} for item in detail.get("journal", []))
     state["suggested"] = state["state"] in {"needed", "error"} or (
         state["state"] == "idle" and bool(detail.get("transcript")) and not analysed and not detail.get("fact_checks"))
     return state
+
+
+def live_spelling(snapshot, glossary):
+    snapshot["segments"] = respell_segments(None, snapshot["segments"], glossary)
+    return snapshot
 
 
 class AnnotationCache:
@@ -3285,18 +3585,21 @@ class AnnotationCache:
             edits = (stat.st_ino, stat.st_size, stat.st_mtime_ns) if stat else None
         except (OSError, ValueError):
             edits = None
-        key = (id(TRANSCRIPT), id(FRAMES), id(ARCHIVE), id(TRANSLATIONS), raw.get("revision"),
+        glossary = ARCHIVE.glossary
+        key = (id(TRANSCRIPT), id(FRAMES), id(ARCHIVE), id(TRANSLATIONS), raw.get("revision"), glossary,
                meeting_id, raw.get("boundary_revision"), FRAMES.index_mtime_ns, id(FRAMES.items), len(FRAMES.items),
-               edits)
+               edits, recorder_names(raw.get("recording_dir"))[0])
         with self.lock:
             if key != self.key:
-                self.value = ARCHIVE.annotate_speakers(FRAMES.annotate(raw))
+                saved = ARCHIVE.speaker_edits._read(meeting_id) if edits else {}
+                raw["speaker_names"] = saved.get("speaker_names", {})
+                self.value = ARCHIVE.annotate_speakers(FRAMES.annotate(raw), canonical=saved)
                 self.key = key
                 self.translated = None
                 self.builds += 1
             # Translation backfill changes text metadata, never speaker attribution.
             if self.translated is None or self.translated.get("translation_revision", 0) != TRANSLATIONS.revision:
-                self.translated = TRANSLATIONS.annotate(self.value)
+                self.translated = live_spelling(TRANSLATIONS.annotate(self.value), glossary)
             return {**deepcopy(self.translated),
                     **{field: raw[field] for field in ("live", "latest_age_seconds", "refreshing", "error")}}
 
@@ -3486,10 +3789,9 @@ def after_post(path: str, payload: dict) -> tuple[dict, int]:
         finally:
             ARCHIVE.lock.release()
     except ValueError as error:
-        if str(error) != "sending":
+        if str(error) not in {"sending", "meeting_changed"}:
             raise
-        # The report is going out right now: a Hold can no longer stop it, and says so.
-        return {"ok": False, "error": "sending"}, HTTPStatus.CONFLICT
+        return {"ok": False, "error": str(error)}, HTTPStatus.CONFLICT
 
 
 def after_action(path: str, identity: str, payload: dict, ticket: int | None = None) -> dict:
@@ -3498,6 +3800,7 @@ def after_action(path: str, identity: str, payload: dict, ticket: int | None = N
         ARCHIVE.after.hold(identity, ticket)
     elif path == "/api/after/send":
         ARCHIVE.after.send_now(identity, ticket)
+        CLOUD.schedule(identity)
         DELIVERY_WAKE.set()
     elif path == "/api/after/editing":
         # Typing started: the report waits before the text is saved (the save follows 1 s after the last key).
@@ -3513,21 +3816,23 @@ def after_action(path: str, identity: str, payload: dict, ticket: int | None = N
         if not isinstance(payload.get("removed"), bool):
             raise ValueError("bad_removed")
         ARCHIVE.after.remove(identity, payload.get("key"), payload["removed"])
-    else:  # send-again: the CRM note is not sent again; Retry names only the failed channels (C9)
+    else:  # Send again updates a saved CRM note. Retry names only the failed channels (C9).
         from delivery_settings import enabled
         settings = ARCHIVE.delivery_settings.read()
-        channels = [name for name in ("email", "telegram", "drive") if enabled(settings, name)]
+        channels = [name for name in ("email", "telegram", "drive", "twenty") if enabled(settings, name)]
         retry = "channels" in payload
         if retry:
             asked = payload["channels"]
             if not isinstance(asked, list) or any(name not in channels for name in asked):
                 raise ValueError("invalid_retry_channels")
             channels = [name for name in channels if name in asked]
+            if "destinations" in payload:
+                check_retry_destinations(settings, channels, payload["destinations"])
         # The job records resent_at itself, only once the report went out. Retry rechecks the
         # channels under the delivery lock: one sent since the page showed it is not sent again.
         return {"job": DELIVERY_RETRY.submit({"meeting_id": identity, "request_id": uuid.uuid4().hex,
                                               "channels": channels, "confirm": True, "after": True,
-                                              "retry": retry})}
+                                              "retry": retry, "destinations": payload.get("destinations")})}
     return {}
 
 
@@ -3556,9 +3861,17 @@ def delivery_loop() -> None:
                         # The exact folder meeting.json names, not a namesake in another root.
                         if folder.name in running or STT.session_dir(folder.name).resolve() != folder.resolve():
                             continue
-                        STT.retranscribe(folder.name)
+                        if STT.windows:
+                            # The running recorder owns the Windows queue (MEETONTRACK-190).
+                            run = subprocess.run([str(STT.binary), "record", "retry-final", str(folder)],
+                                                 capture_output=True, timeout=15)
+                            if run.returncode:
+                                ARCHIVE.note_final_retry(meeting_id, accepted=False)
+                                continue
+                        else:
+                            STT.retranscribe(folder.name)
                         ARCHIVE.note_final_retry(meeting_id)  # Counted only once it really started.
-                    except ValueError as exc:
+                    except (ValueError, OSError, subprocess.SubprocessError) as exc:
                         print(f"final transcript retry for {folder.name} not started: {exc}", flush=True)
         except Exception as exc:
             print(f"meeting delivery retry failed: {exc}", flush=True)
@@ -3626,13 +3939,15 @@ def state_payload():
     with FRAMES.lock:
         current_frames = [frame for frame in FRAMES.items if frame.get("meeting_id") == transcript["meeting_id"]]
     transcript["display_meeting"] = ARCHIVE.display_title(transcript, frames=current_frames)
-    FRAMES.ingest_artifacts(transcript["meeting_id"], transcript["meeting"])
+    recovered = FRAMES.ingest_artifacts(transcript["meeting_id"], transcript["meeting"])
     COPILOT.bind_meeting(transcript["meeting_id"])
     scope = REPOSITORIES.resolve(
         transcript["meeting"], Handler._transcript_text(transcript),
         meeting_id=transcript["meeting_id"],
     )
     journal = JOURNAL.snapshot(transcript["meeting_id"])
+    if recovered:
+        journal = collapse_links(journal[::-1] + recovered)[::-1][:500]
     return {
         "preferences": interface_preferences(CAPTURE_CONFIG_FILE),
         "owner_names": sorted(set(PLANS.calendar.known_owner()["names"])) if PLANS.calendar else [],
@@ -3706,7 +4021,8 @@ class Handler(BaseHTTPRequestHandler):
     def _body(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
         # A whole transcript reaches /api/ai/recorder in one prompt (MEETONTRACK-252).
-        limit = {"/api/meeting-chat/import": 2_500_000, "/api/ai/recorder": 8_000_000}.get(urlparse(self.path).path, 50000)
+        limit = {"/api/meeting-chat/import": 2_500_000, "/api/ai/recorder": 8_000_000,
+                 "/api/ai/recorder/prepare": 8_000_000}.get(urlparse(self.path).path, 50000)
         if length <= 0 or length > limit:
             raise ValueError("Invalid request body")
         return json.loads(self.rfile.read(length).decode("utf-8"))
@@ -3914,6 +4230,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 detail["call_plan"] = _archive_plan(detail)
                 detail["analysis_rebuild"] = rebuild_state(str(detail.get("meeting_id") or ""), detail)
+                recovered = frame_links(detail["frames"]) if detail.get("report") else []
+                detail["journal"] = collapse_links(detail["journal"] + recovered)
                 for frame in detail["frames"]:
                     frame["url"] = f"/api/archive/frame/{frame.get('id', '')}"
                 self._json({"ok": True, "meeting": detail})
@@ -3937,7 +4255,8 @@ class Handler(BaseHTTPRequestHandler):
                 REBUILDS.wake.set()  # retry lost analyses now; a still-failing AI only backs off again
                 self._json({"ok": True, "ai": ready})
             elif path == "/api/ai/choice":
-                self._json({"ok": True, "status": AI.save(payload.get("choice"))})
+                status = AI.save(payload.get("choice"), windows_recorder=payload.get("windows_recorder") is True)
+                self._json({"ok": True, "status": status})
             elif path == "/api/ai/key":
                 # An API-key provider's key (MEETONTRACK-7): kept in the Keychain / DPAPI, never in config or logs.
                 key, base_url = payload.get("key"), payload.get("base_url")
@@ -3946,16 +4265,62 @@ class Handler(BaseHTTPRequestHandler):
                 if base_url is not None and (not isinstance(base_url, str) or len(base_url) > 500):
                     raise ValueError("Enter the base URL")
                 self._json({"ok": True, "options": AI.set_key(str(payload.get("provider") or ""), key, base_url)})
-            elif path == "/api/ai/recorder":
-                # The Mac recorder's summary and speaker names with an API-key provider (MEETONTRACK-252):
-                # the key stays here, the recorder sends its system and user prompts.
+            elif path in ("/api/ai/recorder", "/api/ai/recorder/prepare"):
                 system, prompt = payload.get("system"), payload.get("prompt")
                 if not isinstance(system, str) or not isinstance(prompt, str) or not prompt.strip():
                     raise ValueError("Send system and prompt")
-                ticket = AI.resolve("summary")
-                if ticket.state == "ready" and not isinstance(AI.adapters[ticket.choice["provider"]], ApiKeyAdapter):
+                task = payload.get("task", "summary")
+                if not isinstance(task, str) or task not in RECORDER_TASKS:
+                    raise ValueError("Invalid request body")
+                # Only older Swift recorders need the prompt match (MEETONTRACK-318).
+                summary = task == "summary" and ("task" in payload or system.startswith(
+                    "You are taking notes on a meeting from its transcript."))
+                # New recorders prepare once before splitting. Applying aliases twice can change a corrected name.
+                glossary = ARCHIVE.glossary if summary and payload.get("prepared") != "true" else None
+                if glossary and payload.get("phase") == "merge":
+                    prompt = glossary_hint(glossary) + prompt
+                elif glossary:
+                    if prompt.startswith("Transcript:\n"):  # TranscriptWriter.RenderMarkdown, including later chunks
+                        header, separator, body = prompt.partition("\n")
+                        label = r"\*\*\[\d+:\d\d(?::\d\d)?\] .+?:\*\* "
+                    else:
+                        header, separator, body = prompt.partition("\n\n---\n")
+                        label = r"[^:\n]{1,80}: "
+                    limit = 60_000  # Summarizer.maxCharsPerCall and SummaryChunker.Split
+                    lines = body.split("\n")
+                    speech = [{"index": i, "label": m[0], "text": line[m.end():]} for i, line in enumerate(lines)
+                              if (m := re.match(label, line))]
+                    for line in respell_segments(None, speech, glossary):
+                        lines[line["index"]] = line["label"] + line["text"]
+                    body = "\n".join(lines)
+                    if payload.get("phase") == "before_split" and "hint_tokens" in payload:
+                        budget = payload["hint_tokens"]
+                        if not isinstance(budget, str) or not budget.isdecimal() or len(budget) > 10:
+                            raise ValueError("Invalid request body")
+                        hint = glossary_hint(glossary, int(budget), measure=OllamaAdapter.tokens)
+                    else:
+                        room = limit if payload.get("phase") == "before_split" else limit - len(body)
+                        hint = glossary_hint(glossary, room)
+                    prompt = hint + header + separator + body
+                # A separate path cannot accidentally run a provider on an older server.
+                if path.endswith("/prepare"):
+                    return self._json({"ok": True, "text": prompt})
+                ticket = AI.resolve(task)
+                if any(key in payload and payload[key] != (ticket.choice or {}).get(key)
+                       for key in ("provider", "model")):
+                    return self._json({"ok": False, "error": NO_CHOICE}, HTTPStatus.CONFLICT)
+                adapter = AI.adapters.get((ticket.choice or {}).get("provider"))
+                options = {}
+                if "custom_base_url" in payload:
+                    expected = payload["custom_base_url"]
+                    base = adapter.base if isinstance(adapter, CustomApiAdapter) else None
+                    if not base or not isinstance(expected, str) or base != expected.rstrip("/"):
+                        return self._json({"ok": False, "error": NO_CHOICE}, HTTPStatus.CONFLICT)
+                    # Use this validated address even if the config changes again during dispatch.
+                    options["base_url"] = base
+                if ticket.state == "ready" and not isinstance(adapter, ApiKeyAdapter):
                     raise ValueError("The recorder runs this provider itself")
-                reply = AI.run("summary", prompt, ticket, rules=system, timeout=1800)
+                reply = AI.run(task, prompt, ticket, rules=system, timeout=1800, **options)
                 self._json({"ok": True, "text": reply.text, "model": reply.model})
             elif path == "/api/ai/live_effort":
                 # Live tasks (the teleprompter) run the chosen model at this effort; '' means low (MEETONTRACK-234).
@@ -3979,13 +4344,27 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": True, "sign_in": SIGN_INS.state()})
                 else:
                     self._json({"ok": False, "error": "A sign-in for this AI tool is already open."}, HTTPStatus.CONFLICT)
-            elif path == "/api/cloud/connect":
-                cloud_sync.connect(CAPTURE_CONFIG_FILE, payload)
+            elif path in ("/api/cloud/device", "/api/cloud/connect", "/api/cloud/poll"):
+                try:
+                    result = (CLOUD.poll(payload["id"]) if path == "/api/cloud/poll"
+                              else CLOUD.begin(payload, pasted=path == "/api/cloud/connect"))
+                except Exception:
+                    CLOUD.cancel(payload.get("id"))
+                    result = {"state": "failed"}
+                self._json({"ok": True, **result})
+            elif path == "/api/cloud/cancel":
+                CLOUD.cancel(payload.get("id"))
+                self._json({"ok": True})
+            elif path == "/api/cloud/sign-out":
+                CLOUD.sign_out()
+                self._json({"ok": True})
+            elif path == "/api/cloud/refresh":
+                CLOUD.request_refresh()
                 self._json({"ok": True})
             elif path == "/api/preferences":
-                if "cloud_account" in payload or "cloud_since" in payload:
-                    raise ValueError("Use Cloud sign-in")
-                saved = save_preferences(CAPTURE_CONFIG_FILE, payload)
+                saved = (CLOUD.preferences(payload) if isinstance(payload, dict) and any(
+                    key.startswith("cloud_") or key == "usage_analytics" for key in payload)
+                    else save_preferences(CAPTURE_CONFIG_FILE, payload))
                 if saved.get("markdown_folder"):  # a folder just chosen gets the earlier meetings too
                     threading.Thread(target=copy_to_markdown, name="markdown-copy", daemon=True).start()
                 self._json({"ok": True, "preferences": saved})
@@ -4102,6 +4481,7 @@ class Handler(BaseHTTPRequestHandler):
                     subprocess.run(command, check=True, timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self._json({"ok": True})
             elif path == "/api/library/ask":
+                CLOUD.usage.record("question_asked")
                 self._json({"ok": True, **ask_library(payload.get("question"), payload.get("meeting_ids"))})
             elif path == "/api/archive/rewrite":
                 identity = str(payload.get("meeting_id") or "")
@@ -4182,13 +4562,14 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Встреча изменилась; повторите поиск")
                 self._json({"ok": True, **result})
             elif path == "/api/chat":
-                snap = ARCHIVE.annotate_speakers(FRAMES.annotate(TRANSCRIPT.snapshot()))
+                snap = live_spelling(ARCHIVE.annotate_speakers(FRAMES.annotate(TRANSCRIPT.snapshot())), ARCHIVE.glossary)
                 # A question asked for one call (the Call view sends which) is never answered with the next one (M4).
                 asked_for = payload.get("meeting_id")
                 if asked_for is not None and asked_for != snap["meeting_id"]:
                     self._json({"ok": False, "error": "meeting_changed"}, HTTPStatus.CONFLICT)
                     return
                 question = str(payload.get("question", ""))
+                CLOUD.usage.record("question_asked")
                 context, _ = analysis_context(snap, self._transcript_text(snap))
                 plan = PLANS.snapshot(snap)
                 if plan:
@@ -4215,6 +4596,7 @@ class Handler(BaseHTTPRequestHandler):
                 JOURNAL.add(
                     "QUESTION", question, snap["meeting_id"], snap["meeting"], "user"
                 )
+                answer = strip_protocol(answer)
                 JOURNAL.add_answer(answer, snap["meeting_id"], snap["meeting"])
                 self._json({"ok": True, "answer": answer})
             elif path == "/api/note":
@@ -4279,13 +4661,16 @@ class Handler(BaseHTTPRequestHandler):
                 # send it to an analysis provider unless the owner asks explicitly.
                 if raw_snap["meeting_id"]:
                     ARCHIVE.sync_transcript(raw_snap)  # unannotated: see archive_loop (MEETONTRACK-121)
-                snap = ARCHIVE.annotate_speakers(raw_snap)
+                glossary = ARCHIVE.glossary
+                snap = live_spelling(ARCHIVE.annotate_speakers(raw_snap), glossary)
                 candidate = ARCHIVE.detail(snap["meeting_id"]) if snap["meeting_id"] else None
                 force = bool(payload.get("force", False))
                 if candidate and not force and ARCHIVE._short_automatic(candidate) and not live_call(snap):
                     self._json({"ok": True, "skipped": True, "reason": "short_automatic_recording"})
                     return
-                context, chat = analysis_context(snap, self._transcript_text(snap))
+                names = glossary_hint(glossary)
+                size = ANALYSIS_WINDOW - len(names)
+                context, chat = analysis_context(snap, self._transcript_text(snap, size))
                 urgent = payload.get("urgent") is True
                 COPILOT.bind_meeting(snap["meeting_id"])
                 segments = snap.get("segments", [])
@@ -4306,10 +4691,11 @@ class Handler(BaseHTTPRequestHandler):
                     scope,
                     kind="insight",
                     show_user=False,
+                    names=names,
                 )
                 signal_answer = apply_analysis(snap, answer, chat)
                 COPILOT.record_analysis(answer=signal_answer, meeting_id=snap["meeting_id"])
-                REBUILDS.analysed(snap["meeting_id"], *analysis_window(snap))
+                REBUILDS.analysed(snap["meeting_id"], *analysis_window(snap, size))
                 self._json({"ok": True, "answer": signal_answer})
             elif path == "/api/repositories":
                 paths = payload.get("paths", [])
@@ -4370,7 +4756,7 @@ class Handler(BaseHTTPRequestHandler):
                 report = ARCHIVE.generate_report(meeting_id)
                 self._json({"ok": True, "report": report})
             elif path == "/api/capture-frame":
-                item = FRAMES.capture(TRANSCRIPT.snapshot())
+                item = FRAMES.capture(annotated_snapshot())
                 FRAMES.ingest_artifacts(
                     str(item.get("meeting_id") or ""),
                     str(item.get("meeting") or ""),
@@ -4399,6 +4785,10 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError) as exc:
             self._json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except Exception as exc:
+            if isinstance(exc, AIChoiceError):
+                CLOUD.usage.record("error", "ai_choice" if exc.state == "needs_choice" else "ai_unavailable")
+            else:
+                CLOUD.usage.record("error", "generic")
             if path == "/api/analyze":
                 COPILOT.record_analysis(error=str(exc), meeting_id=str(snap.get("meeting_id") or ""))
                 REBUILDS.failed(str(snap.get("meeting_id") or ""))
@@ -4659,6 +5049,8 @@ def main() -> None:
     if args.exit_with_parent:
         leads_group = own_process_group()
     ARCHIVE.remove_print_leftovers()  # Ours now: before any report prints.
+    threading.Thread(target=CLOUD.loop, args=(TRANSCRIPT.stop,), name="cloud-account", daemon=True).start()
+    threading.Thread(target=CLOUD.uploads, args=(TRANSCRIPT.stop,), name="cloud-uploads", daemon=True).start()
     poller = threading.Thread(target=TRANSCRIPT.loop, name="meeting-copilot-poller", daemon=True)
     poller.start()
     recognition_worker = threading.Thread(
@@ -4673,6 +5065,7 @@ def main() -> None:
     threading.Thread(target=teleprompter_loop, name="teleprompter", daemon=True).start()
     archiver = threading.Thread(target=archive_loop, name="meeting-archive", daemon=True)
     archiver.start()
+    threading.Thread(target=ARCHIVE.backfill_participants, args=(PLANS.calendar,), name="calendar-backfill", daemon=True).start()
     delivery_worker = threading.Thread(target=delivery_loop, name="meeting-delivery", daemon=True)
     delivery_worker.start()
     health_worker = threading.Thread(target=delivery_health_loop, name="meeting-delivery-health", daemon=True)

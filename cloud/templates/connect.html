@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block main %}
+{% if computers is defined %}
+<h1>Connected computers</h1>
+{% for id,name,last in computers %}
+<form method="post">
+<p><bdi>{{ name or 'App token' }}</bdi><br>Last used {{ last }} UTC</p>
+<button name="id" value="{{ id }}">Disconnect</button>
+</form>
+{% else %}<p>No connected computers.</p>{% endfor %}
+{% elif expired %}
+<p>This code is no longer valid. Start again in the app.</p>
+{% elif decision %}
+<p>{{ 'Connected. Return to the app.' if decision == 'connect' else 'Connection declined.' }}</p>
+{% elif user %}
+<h1>Connect the app</h1>
+<p>{{ user[0] }}</p>
+{% if workspaces|length == 1 %}<p>Workspace {{ workspaces[current_workspace] }}</p>{% endif %}
+<p><strong>Only connect a computer you have in front of you.</strong></p>
+<p>Check that <bdi>{{ computer }}</bdi> shows <code>{{ code }}</code>.</p>
+<form method="post">
+<input type="hidden" name="code" value="{{ code }}">
+<input type="hidden" name="workspace" value="{{ user[1] }}">
+<button name="decision" value="connect">Connect</button>
+<button class="plain" name="decision" value="deny">Decline</button>
+</form>
+{% else %}
+<h1>Sign in or create an account</h1>
+<form method="post" action="/login">
+<input type="hidden" name="code" value="{{ code }}">
+<label>Email <input type="email" name="email" required autocomplete="email"></label>
+<button>Email a sign-in link</button>
+</form>
+{% endif %}
+{% endblock %}

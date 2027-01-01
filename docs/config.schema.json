@@ -12,6 +12,10 @@
       "additionalProperties": true,
       "properties": {
         "choice": { "$ref": "#/$defs/choice" },
+        "windows_choice_confirmed": {
+          "type": "boolean",
+          "description": "Set only on Save from Windows recorder setup. Until then an explicit legacy Ollama selection stays local even if another tool is selected in the assistant."
+        },
         "live_effort": {
           "type": "string",
           "description": "Effort level live tasks (the teleprompter) use with the chosen model. Empty or not offered by the model: low when offered, else the choice's own effort (owner decision 2026-12-08, MEETONTRACK-234: low by default, a setting in the app)."
@@ -25,6 +29,17 @@
       }
     },
     "recordings_dir": { "description": "Owner: Swift Mac app / C# recorder." },
+    "glossary": {
+      "description": "The Python server uses these spellings as hints and corrects only the listed mishearings (MEETONTRACK-239). Until saved, the names come from active-repos.json. An empty list turns off the hints and corrections.",
+      "type": "array",
+      "items": {
+        "type": "object", "required": ["name"], "additionalProperties": false,
+        "properties": {
+          "name": { "$ref": "#/$defs/glossaryTerm" },
+          "mishearings": { "type": "array", "items": { "$ref": "#/$defs/glossaryTerm" } }
+        }
+      }
+    },
     "stt": {
       "description": "Owner: Python web server (copilot/web/stt.py, Getting started); the Swift Mac app reads it and writes it once only to carry over old transcription settings (Transcription/STTChoice.swift migrateLegacy). One speech recognition choice used for live and final transcripts. Values come from the engine's own discovery (meetingcopilot stt-options --json); no component may hold or fill in a default engine, model or language.",
       "type": "object",
@@ -33,7 +48,15 @@
     },
     "transcription": { "description": "Owner: Swift Mac app / C# recorder. `enabled` (transcribe automatically) and API key locations stay here; `engine`, `cloud`, `model`, `language`, `openai.model` and `assemblyai.speech_model` are read only by the one-time migration to stt.choice." },
     "live_transcription": { "description": "Owner: Swift Mac app / C# recorder. `enabled` turns the live transcript on or off; the model is stt.choice." },
-    "summary": { "description": "Owner: Swift Mac app. Its old backend/model keys feed ai.choice once (see ai.purposes)." },
+    "summary": {
+      "description": "Owner: Swift Mac app / C# recorder. Its old backend/model keys feed ai.choice once (see ai.purposes).",
+      "properties": {
+        "windows_use_choice": {
+          "type": "boolean",
+          "description": "Windows setup enabled summaries from backend none. Wait for a complete ai.choice, even with an older picker. Cleared when summaries are switched off."
+        }
+      }
+    },
     "speaker_names": { "description": "Owner: Swift Mac app. Its old backend/model keys feed ai.choice once (see ai.purposes)." },
     "auto_record": { "description": "Owner: Swift Mac app / C# recorder. Also read by the Python web server." },
     "interface_language": { "description": "Owner: Swift Mac app. Also read by the Python web server." },
@@ -61,6 +84,10 @@
     "window": { "description": "Owner: Swift Mac app." }
   },
   "$defs": {
+    "glossaryTerm": {
+      "type": "string", "minLength": 1, "maxLength": 80,
+      "pattern": "^(?!\\s)(?!.*\\s$)[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]+$"
+    },
     "task": {
       "description": "The AI tasks, all run on ai.choice. Python runs the first four, fact_check, memo and memo_check; Swift runs summary and speaker_names. fact_check searches the web only through a provider that can (Codex, Claude Code); with any other it checks the connected knowledge base only. memo writes the pre-call memo from connected sources, offline (no web search). memo_check compares a finished call with its memo, offline. A task the choice cannot do (frame_relevance needs a model discovery reports as accepting images; live_analysis with selected repositories needs Codex or Claude Code) is unavailable with its reason; no other task is affected and nothing falls back to another model.",
       "enum": ["live_analysis", "live_translation", "frame_relevance", "summary_rewrite", "summary", "speaker_names", "fact_check", "memo", "memo_check", "teleprompter"]

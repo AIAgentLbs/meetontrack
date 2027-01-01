@@ -67,9 +67,9 @@ class DeliveryHealth:
 
     channels = {"drive": "drive_status", "gmail": "mail_status", "telegram": "telegram_status",
                 "twenty": "twenty_status"}
-    # Email failures that no automatic retry can fix: the person must sign in again.
-    mail_auth_reasons = {"authorization_expired", "authorization_required", "authorization_missing",
-                         "permission_missing", "smtp_auth_failed"}
+    # Failures that no automatic retry can fix: the person must sign in again.
+    auth_reasons = {"authorization_expired", "authorization_required", "authorization_missing",
+                    "permission_missing", "smtp_auth_failed"}
 
     def __init__(self, reports_root: Path, state_file: Path, retry_days: int = 3,
                  archive_root: Path | None = None, meeting_header=_read):
@@ -143,6 +143,7 @@ class DeliveryHealth:
                     continue
                 if report.get("delivery_on_request") and raw in {None, "not_configured", "pending"}:
                     continue  # An old meeting's report waits for the person's button, not a retry.
+                error = report.get(field.replace("_status", "_error"))
                 state, reason = "pending", "pending"
                 if not generated:
                     state, reason = "failed", "metadata_invalid"
@@ -161,8 +162,8 @@ class DeliveryHealth:
                     state, reason = "action_required", "needs_choice"
                 elif raw == "waiting_for_end":
                     state, reason = "waiting", "waiting_for_end"
-                elif raw == "auth_required" or (channel == "gmail" and raw == "failed" and (
-                        report.get("mail_error") or {}).get("reason") in self.mail_auth_reasons):
+                elif raw == "auth_required" or (channel in {"gmail", "drive"} and raw == "failed"
+                        and isinstance(error, dict) and error.get("reason") in self.auth_reasons):
                     state, reason = "action_required", "auth_required"
                 elif raw not in {None, "not_configured", "pending"}:
                     state, reason = "failed", "delivery_failed"

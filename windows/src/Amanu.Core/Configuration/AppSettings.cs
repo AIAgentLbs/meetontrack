@@ -154,7 +154,8 @@ public sealed class AutoRecordSettings
 
 public sealed class TranscriptionSettings
 {
-    public static readonly IReadOnlyList<string> CloudEngines = ["assemblyai", "openai", "elevenlabs"];
+    public const string MeetOnTrackCloud = "meetontrack_cloud";
+    public static readonly IReadOnlyList<string> CloudEngines = ["assemblyai", "openai", "elevenlabs", MeetOnTrackCloud];
     public static readonly IReadOnlyList<string> LocalEngines = ["parakeet", "whisper", "gigaam"];
 
     [JsonPropertyName("enabled")]
@@ -212,6 +213,10 @@ public sealed class SummarySettings
 
     [JsonPropertyName("backend")]
     public string Backend { get; set; } = "auto";
+
+    [JsonPropertyName("windows_use_choice")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool WindowsUseChoice { get; set; }
 
     [JsonPropertyName("language")]
     public string? Language { get; set; }

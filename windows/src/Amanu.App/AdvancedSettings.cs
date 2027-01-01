@@ -61,6 +61,11 @@ internal sealed class AdvancedSettings
     private Grid Row(SettingEntry entry)
     {
         var grid = new Grid { Margin = new Thickness(0, 12, 0, 0) };
+        // A legacy selector would promise a change that the shared choice overrides.
+        if (entry.Path is "summary.backend" or "summary.model" or "summary.openai_model" or "summary.openai_base_url"
+            or "summary.ollama_model" or "summary.ollama_base_url")
+            refreshers.Add(() => grid.Visibility = MeetingEgress.Effective(runtime.Settings).Shared
+                ? Visibility.Collapsed : Visibility.Visible);
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(300) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 240 });
         grid.RowDefinitions.Add(new RowDefinition());

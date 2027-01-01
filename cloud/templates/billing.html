@@ -1,0 +1,52 @@
+<section>
+<h2>{% if plan.name == 'none' %}No active plan{% else %}{{ plan.name|title }}{% endif %}
+{% if plan.name == 'team' %} · {{ plan.seats }} seats{% endif %}</h2>
+{% if plan.active %}
+<p>{% if plan.name == 'trial' %}Trial ends on{% elif plan.cancel_at_period_end %}Cancels on{% else %}Renews on{% endif %} {{ plan.until|date }}.</p>
+{% elif plan.name == 'none' and plan.until %}<p>Ended on {{ plan.until|date }}.</p>
+{% elif plan.name != 'none' %}<p>No active plan</p>{% endif %}
+{% if plan.status == 'past_due' %}
+<p role="alert">Payment failed. {% if owner %}Use "Manage or cancel subscription" to update your payment method.{% else %}Contact the workspace owner.{% endif %}</p>
+{% endif %}
+<p>Storage used {{ usage.storage_bytes|filesizeformat }} of {{ limits.storage_bytes|filesizeformat }}<br>
+Transcription used {{ '%g'|format((usage.transcription_seconds / 3600)|round(2)) }} of {{ limits.transcription_seconds // 3600 }} hours
+{% if plan.name == 'trial' or (plan.name == 'none' and plan.status == 'none' and plan.until) %}during the trial{% else %}this month{% endif %}</p>
+{% if owner %}
+{% if invoices is none %}<p role="alert">Billing is unavailable. Please try again.</p>{% endif %}
+{% if subscribed %}
+{% include 'portal.html' %}
+{% elif offers %}
+{% for name in ['personal', 'team'] if name in offers %}
+<form method="post" action="/billing/checkout">
+<input type="hidden" name="workspace" value="{{ current_workspace }}">
+<input type="hidden" name="plan" value="{{ name }}">
+<label>{{ name|title }}
+<select name="interval">
+{% if name == 'personal' %}
+<option value="month">$19 per month</option>
+<option value="year">$190 per year</option>
+{% else %}
+<option value="month">$25 per seat per month</option>
+<option value="year">$250 per seat per year</option>
+{% endif %}
+</select></label>
+{% if name == 'team' %}<label>Seats<input name="seats" type="number" min="2" value="2" required></label>{% endif %}
+<label><span><input type="checkbox" name="agree" value="yes" required> I agree to the <a href="https://meetontrack.com/terms.html">Terms</a> and to automatic renewal at this price until I cancel. Please start my subscription now.</span></label>
+<button>Choose {{ name|title }}</button>
+</form>
+{% endfor %}
+<p>Ingecta Corp. sells the plans at the price shown plus tax. Stripe shows the total before payment, and the plan renews automatically at this price until you cancel online in Account. Access lasts through the paid period, and you can request a refund within 14 days of payment.</p>
+{% endif %}
+{% if invoices %}
+<h2>Invoices</h2>
+<ul>{% for invoice in invoices %}
+<li class="invoice">
+{% if invoice.hosted_invoice_url %}<a href="{{ invoice.hosted_invoice_url }}">{{ invoice.created|date }}</a>
+{% else %}<span>{{ invoice.created|date }}</span>{% endif %}
+<span>{{ '%.2f'|format(invoice.amount_due / 100) }} {{ invoice.currency|upper }}</span>
+<span>{{ invoice.status|capitalize }}</span>
+</li>
+{% endfor %}</ul>
+{% endif %}
+{% endif %}
+</section>

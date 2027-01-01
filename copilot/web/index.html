@@ -111,16 +111,30 @@
           <button type="button" class="quiet-button" id="markdown-off" data-i18n="markdown.off" hidden>Не копировать</button>
           <p id="markdown-status" role="status"></p>
         </section>
-        <section id="cloud-settings" aria-labelledby="cloud-heading" hidden>
+        <section id="cloud-settings" class="delivery-settings" aria-labelledby="cloud-heading" hidden>
           <h3 id="cloud-heading">MeetOnTrack Cloud</h3>
-          <p id="cloud-account"></p>
-          <label><span data-i18n="cloud.server">Адрес сервера</span> <input type="url" id="cloud-url"></label>
-          <button type="button" class="quiet-button" id="cloud-login" data-i18n="cloud.login">Войти по email</button>
-          <label><span data-i18n="cloud.token">Токен приложения из личного кабинета</span>
-            <input id="cloud-token" type="password" autocomplete="off"></label>
-          <button type="button" class="quiet-button" id="cloud-connect" data-i18n="cloud.connect">Подключить</button>
-          <label class="switch-label"><input type="checkbox" id="cloud-sync" disabled>
+          <div id="cloud-connected" hidden>
+            <a id="cloud-account" target="_blank" rel="noopener noreferrer"></a>
+            <p id="cloud-plan"></p>
+            <p id="cloud-used"></p>
+            <button type="button" class="quiet-button" id="cloud-sign-out" data-i18n="cloud.logout">Выйти</button>
+          </div>
+          <div id="cloud-sign-in">
+            <button type="button" class="quiet-button" id="cloud-login" data-i18n="cloud.login">Войти по email</button>
+            <a id="cloud-code" target="_blank" rel="noopener noreferrer" aria-live="polite" hidden></a>
+            <button type="button" class="quiet-button" id="cloud-cancel" data-i18n="common.cancel" hidden>Отмена</button>
+          </div>
+          <label class="switch-label"><input type="checkbox" id="cloud-usage" checked>
+            <span data-i18n="cloud.usage">После входа отправлять статистику использования без содержимого встреч</span></label>
+          <label class="switch-label"><input type="checkbox" id="cloud-sync">
             <span data-i18n="cloud.sync">Загружать аудио, текст, отчет и снимки экрана новых встреч для всех участников рабочего пространства</span></label>
+          <details id="cloud-own">
+            <summary data-i18n="cloud.own">Свой сервер</summary>
+            <label><span data-i18n="cloud.server">Адрес сервера</span> <input type="url" id="cloud-url" placeholder="https://cloud.meetontrack.com"></label>
+            <label><span data-i18n="cloud.token">Токен приложения из личного кабинета</span>
+              <input id="cloud-token" type="password" autocomplete="off"></label>
+            <button type="button" class="quiet-button" id="cloud-connect" data-i18n="cloud.connect">Подключить</button>
+          </details>
           <p id="cloud-status" role="status"></p>
         </section>
         <section id="kb-settings" aria-labelledby="kb-heading">

@@ -143,6 +143,92 @@ class MemoCheckTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0], "memo_check")
         self.assertEqual(result["model"], "synthetic-model-7")
 
+    def test_general_questions_share_the_memo_call_but_have_their_own_windows(self):
+        first = {"category": "OPEN_QUESTION", "id": "a", "source": "meeting_chat",
+                 "text": "How do agents exchange messages?", "evidence": "Чат · 10:00 · chat-1"}
+        second = {"category": "OPEN_QUESTION", "id": "b", "source": "transcript",
+                  "text": "Как запустить задачу?", "anchor_at": "2026-11-20T10:09:00Z"}
+        lines = [
+            {"speaker": "Lee", "timestamp": "2026-11-20T10:05:00Z", "text": "They use a shared queue."},
+            {"speaker": "Ира", "timestamp": "2026-11-20T10:19:00Z", "text": "Нажмите кнопку запуска."},
+        ]
+        detail = {"transcript": lines, "journal": [first, second], "meeting_chat": [
+            {"id": "chat-1", "sender": "Pat", "text": first["text"], "captured_at": "2026-11-20T10:00:00Z"}]}
+        prompts = []
+        answers = [dict(id=q["id"], status="answered", segment=i, quote=lines[i]["text"])
+                   for i, q in enumerate((first, second))]
+        result = memo_check.check(detail, PLAN, lambda p: prompts.append(p) or json.dumps({"general": answers}))
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("q1: What budget", prompts[0])
+        self.assertIn(first["text"], prompts[0])
+        self.assertIn(second["text"], prompts[0])
+        self.assertEqual([(a["id"], a["answer_quote"]) for a in result["general"]],
+                         [("a", lines[0]["text"]), ("b", lines[1]["text"])])
+        # An oversized transcript must not produce a memo verdict from the windows alone.
+        long_call = {**detail, "transcript": lines + [dict(lines[1], timestamp="2026-11-20T11:00:00Z",
+                                                            text="unrelated " * 300)]}
+        with patch.object(memo_check, "MAX_PROMPT", 2200):
+            partial = memo_check.check(long_call, PLAN, lambda p: prompts.append(p) or json.dumps({"general": answers}))
+        self.assertEqual(len(prompts), 2)
+        self.assertNotIn("unrelated", prompts[-1])
+        self.assertEqual(partial, {"state": "failed", "reason": "too_long", "general": result["general"]})
+        # If both parts fit separately, keep the full memo and batch all general questions once.
+        from ai_providers import Reply
+        prompts.clear()
+        def run(prompt):
+            prompts.append(prompt)
+            if '"general"' in prompt:
+                return Reply(json.dumps({"general": answers}), "window-model", "")
+            return Reply(answer(), "memo-model", "")
+
+        with patch.object(memo_check, "MAX_PROMPT", 2200):
+            split = memo_check.check(detail, {**PLAN, "memo_markdown": "m" * 800}, run)
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual((split["model"], split["general_model"]), ("memo-model", "window-model"))
+        self.assertEqual(split["general"], result["general"])
+        answers[0]["id"], answers[1]["id"] = "b", "a"
+        result = memo_check.check(detail, PLAN, lambda p: json.dumps({"general": answers}))
+        self.assertEqual(result["general"], [])  # one before the question, one too late
+
+    def test_general_question_stays_open_without_a_verified_answer(self):
+        question = {"id": "a", "category": "OPEN_QUESTION", "source": "transcript",
+                    "text": "How do agents exchange messages?", "anchor_at": "2026-11-20T10:00:00Z"}
+        spoken = {"speaker": "Lee", "timestamp": "2026-11-20T10:04:00Z", "text": "They use a shared queue."}
+        for line, quote in [
+                (spoken, "They use HTTP."), (spoken, "hared queue"), (spoken, ""),
+                (dict(spoken, text="Agents exchange messages."), "Agents exchange messages."),
+                (dict(spoken, text=question["text"]), question["text"].rstrip("?")),
+                (dict(spoken, text="Как общаются агенты?"), "Как общаются агенты?"),
+                (dict(spoken, text="I will tell you later."), "I will tell you later."),
+                (dict(spoken, text="Я расскажу об этом позже."), "Я расскажу об этом позже."),
+                (dict(spoken, timestamp=question["anchor_at"]), spoken["text"]),
+                (dict(spoken, timestamp="2026-11-20T10:10:01Z"), spoken["text"]),
+                (dict(spoken, timestamp=""), spoken["text"]), (dict(spoken, speaker=""), spoken["text"]),
+                (dict(spoken, provisional=True), spoken["text"]), (dict(spoken, source="meeting_chat"), spoken["text"])]:
+            with self.subTest(line=line, quote=quote):
+                result = memo_check.check({"journal": [question], "transcript": [line, spoken]}, None,
+                    lambda p: json.dumps({"general": [{"id": "a", "status": "answered", "segment": 0, "quote": quote}]}))
+                self.assertEqual(result["general"], [])
+        for change in ({"status": "resolved"}, {"status": "closed"}, {"status_source": "manual"}, {"anchor_at": ""}):
+            self.assertIsNone(memo_check.check({"journal": [{**question, **change}], "transcript": [spoken]},
+                                               None, lambda p: self.fail("unexpected check")))
+
+    def test_final_pass_keeps_open_questions_and_concurrent_answers(self):
+        import server
+        with tempfile.TemporaryDirectory() as folder:
+            journal = server.MeetingJournal(Path(folder) / "journal.json")
+            first, second = [journal.add("OPEN_QUESTION", text, "m1", "Talk", "transcript",
+                                         anchor_at="2026-11-20T10:00:00Z")
+                             for text in ("When does the pilot start?", "Who is in charge?")]
+            detail = {"journal": journal.snapshot("m1"), "transcript": SEGMENTS}
+            journal.set_status("m1", first["id"], "resolved", source="analysis", evidence="A live answer")
+            before = journal.snapshot("m1")
+            journal.settle(memo_check.check(detail, None, lambda p: json.dumps({"general": [
+                {"id": first["id"], "status": "answered", "segment": 1, "quote": SEGMENTS[1]["text"]},
+                {"id": second["id"], "status": "open", "segment": 0, "quote": SEGMENTS[0]["text"]},
+            ]})))
+            self.assertEqual(journal.snapshot("m1"), before)
+
     def test_split_call_does_not_take_the_earlier_part_memo(self):
         """The memo lookup keeps the logical call boundaries (C, Codex P1)."""
         import server
@@ -242,6 +328,69 @@ class MemoCheckReportTests(unittest.TestCase):
 
     def page(self) -> str:
         return (self.reports / "m1" / "index.html").read_text(encoding="utf-8")
+
+    def test_chat_question_answered_aloud_minutes_later(self):
+        import server
+        from ai_providers import Reply
+
+        meeting = self.archive.archive_root / "m1" / "meeting.json"
+        data = json.loads(meeting.read_text())
+        end = datetime.fromisoformat(data["updated_at"])
+        asked = end - timedelta(minutes=45)
+        said = iso(asked + timedelta(minutes=4))
+        question = "Как агенты передают сообщения друг другу?"
+        quote = "The sender writes to a queue and the recipient reads from it."
+        data.update(started_at=iso(end - timedelta(minutes=136)), segments=[
+            {"source": "system", "timestamp": iso(asked - timedelta(minutes=1)),
+             "text": "Unrelated speech. " * 120},
+            {"source": "system", "speaker": "Anna Petrova", "timestamp": said, "text": quote},
+        ])
+        meeting.write_text(json.dumps(data))
+        journal = server.MeetingJournal(self.archive.config_root / "journal.json")
+        chat = server.MeetingChat(self.archive.config_root / "meeting-chat.json")
+        self.archive.memo_checker = server.check_call
+        with patch.object(server, "JOURNAL", journal), patch.object(server, "ARCHIVE", self.archive), \
+                patch.object(server.AI, "run") as run:
+            chat.add_many([{"sender": "Иван", "text": question, "captured_at": iso(asked)}], "m1", "Talk", "f")
+            item, = journal.snapshot("m1")
+            run.return_value = Reply(json.dumps({"general": [
+                {"id": item["id"], "status": "answered", "segment": 1, "quote": quote,
+                 "speaker": "Invented", "at": "wrong"}]}), "synthetic-model", "")
+            with patch.object(memo_check, "MAX_PROMPT", 2000):
+                self.archive.finalize_history()
+            run.assert_called_once()
+            task, prompt = run.call_args.args
+            self.assertEqual(task, "memo_check")
+            self.assertIn(question, prompt)
+            self.assertIn("[1] Anna Petrova: " + quote, prompt)
+            self.assertNotIn("Unrelated speech", prompt)
+            saved, = server.MeetingJournal(journal.path).snapshot("m1")
+            self.assertEqual((saved["status"], saved["answer_quote"], saved["answer_speaker"], saved["answer_at"]),
+                             ("resolved", quote, "Anna Petrova", said))
+            self.assertEqual((saved["speaker"], saved["answer_model"]), ("Иван", "synthetic-model"))
+            self.assertIn(f"«{quote}»", self.page())
+            self.assertIn("Anna Petrova · " + datetime.fromisoformat(said).astimezone().strftime("%H:%M:%S"), self.page())
+            detail = self.archive.report_detail("m1")
+            self.assertNotIn(question, detail["overview"]["questions"])
+            self.assertNotIn(question, self.archive.outcome_markdown(detail))
+            self.archive.generate_report("m1")
+            run.assert_called_once()
+
+    def test_chat_check_timeout_still_builds_one_report_with_the_question_open(self):
+        import server
+        journal = server.MeetingJournal(self.archive.config_root / "journal.json")
+        asked = iso(datetime.fromisoformat(self.at) - timedelta(seconds=30))
+        question = "Which team is responsible?"
+        journal.add("OPEN_QUESTION", question, "m1", "Talk", "meeting_chat", anchor_at=asked)
+        self.archive.memo_checker = server.check_call
+        with patch.object(server, "JOURNAL", journal), patch.object(server, "ARCHIVE", self.archive), \
+                patch.object(server.AI, "run", side_effect=TimeoutError) as run:
+            self.archive.generate_report("m1")
+            self.archive.generate_report("m1")
+            run.assert_called_once()
+        self.assertEqual(self.report()["memo_check"]["reason"], "timeout")
+        self.assertNotIn("Отвечено на звонке", self.page())
+        self.assertIn(question, self.archive.outcome_markdown(self.archive.report_detail("m1")))
 
     def test_report_runs_check_once(self):
         self.ready = False

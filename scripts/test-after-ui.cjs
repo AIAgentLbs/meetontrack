@@ -105,14 +105,18 @@ async function functions(browser) {
   assert.match(send.failed.channels[1], /^Telegram: not delivered, next try at \d\d:\d\d$/);
   assert.equal(send.send_now.headline, 'The report goes as soon as the final transcript is ready.');
   assert.deepEqual([send.no_channels.actions, send.no_channels.recipients], [[], '']);
-  // Nothing to resend without an e-mail, Telegram or Drive channel (ruling C11); Retry only for a channel it can resend.
+  // A delivered CRM note can be updated even when it was the only channel.
   const crmOnly = await page.evaluate(() => {
-    const crm = status => ({ channel: 'twenty', to: '', status, at: null, retry_at: null });
-    return [afterSend({ send: { state: 'edited', channels: [crm('sent')] } }).actions,
+    const crm = (status, can_update = false) => ({ channel: 'twenty', to: '', status, can_update, at: null, retry_at: null });
+    return [afterSend({ send: { state: 'edited', channels: [crm('sent', true)] } }).actions,
+      afterSend({ send: { state: 'edited', channels: [crm('sent')] } }).actions,
       afterSend({ send: { state: 'failed', channels: [crm('failed')] } }).actions,
+      afterSend({ send: { state: 'failed', channels: [crm('failed', true)] } }).actions,
+      afterSend({ send: { state: 'failed', channels: [crm('unknown', true)] } }).actions,
       afterSend(null).headline];
   });
-  assert.deepEqual(crmOnly, [[], [], 'The report goes by itself once the final transcript is ready, usually in 2-3 minutes.']);
+  assert.deepEqual(crmOnly, [['send_again'], [], [], ['retry'], ['retry'],
+    'The report goes by itself once the final transcript is ready, usually in 2-3 minutes.']);
 
   // An e-mail channel with no address reads plainly, never "e-mail " with nothing after it.
   const noAddress = await page.evaluate(() => {
@@ -571,7 +575,7 @@ async function interactions(browser) {
   // Edited: Send again with its note above it.
   page = await afterPage(browser, 'edited');
   assert.equal(await text(page, '#after-send .after-again'),
-    'The e-mail and the Telegram message arrive a second time, the CRM note stays as it was.');
+    'The e-mail and the Telegram message arrive a second time.');
   await page.click('#after-send button:has-text("Send again")');
   await until(() => posts(page, '/api/after/send-again').length, 'send again');
   assert.deepEqual(posts(page, '/api/after/send-again').map(post => post.body), [{ meeting_id: 'm1' }]);

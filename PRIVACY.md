@@ -1,10 +1,14 @@
 # Privacy
 
 MeetOnTrack keeps your data on your computer unless a feature below sends it out.
-The UI listens on the loopback interface only. Product-usage statistics are not
-collected or sent. There is no telemetry switch, installation tracking
-identifier, event queue or usage-reporting sender. The app contacts GitHub to
-check for a new version; you can turn those checks off.
+The UI listens on the loopback interface only. The app contacts GitHub to check
+for a new version; you can turn those checks off.
+
+The app sends no usage statistics unless you sign in to MeetOnTrack Cloud. After
+that it sends the app version, Mac or Windows, and events from a fixed list, such
+as a finished recording or an error code, never titles, names, text, audio or
+file paths. You can turn this off in Settings. The list is in
+[cloud_usage.py](copilot/web/cloud_usage.py).
 
 Local transcription keeps audio on the computer. If you choose a cloud speech
 provider, call audio is sent to it.

@@ -38,12 +38,12 @@ import uuid
 from first_run import ai_failure, pick_codex
 from private_dirs import private_dir
 
-# The AI tasks. summary and speaker_names run in the Swift recorder; Python lists and checks them.
+# Both recorders supply the prompts for summary and speaker_names.
 PURPOSES = ("live_analysis", "live_translation", "frame_relevance", "summary_rewrite", "summary", "speaker_names",
             "fact_check", "memo", "memo_check", "teleprompter")
 LIVE_PURPOSES = {"teleprompter"}  # run at `ai.live_effort` (owner 2026-12-08, MEETONTRACK-234)
 NEEDS_IMAGE = {"frame_relevance"}
-RECORDER_TASKS = {"summary", "speaker_names"}  # run by the Swift recorder (Summary/LLMBackend.swift)
+RECORDER_TASKS = {"summary", "speaker_names"}
 CHOICE_KEYS = ("provider", "model", "effort", "speed")
 STANDARD = "standard"  # an explicit "no speed tier" when a model offers tiers
 WINDOWS = os.name == "nt"
@@ -904,7 +904,7 @@ class ApiKeyAdapter:
     """One provider behind an API key: models from GET /models, answers from POST /chat/completions.
     Stateless like Ollama, so a kept conversation is held here."""
     reads_files, web_search, takes_rules = False, False, True
-    recorder = not WINDOWS  # the Mac recorder reaches these through POST /api/ai/recorder (MEETONTRACK-252)
+    recorder = True  # Both recorders use POST /api/ai/recorder (MEETONTRACK-252, MEETONTRACK-259).
     key_required = True
     SESSIONS, HISTORY = 8, 40
 
@@ -940,10 +940,11 @@ class ApiKeyAdapter:
         key = self.key()
         return f"{self.base}|{hashlib.sha256(key.encode()).hexdigest()[:16] if key else ''}"
 
-    def _request(self, path, payload=None, timeout=20):
+    def _request(self, path, payload=None, timeout=20, *, base_url=None):
         headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {self.key()}"} if self.key() else {})}
         data = None if payload is None else json.dumps(payload).encode("utf-8")
-        with urllib.request.urlopen(urllib.request.Request(self.base + path, data=data, headers=headers),
+        base = self.base if base_url is None else base_url
+        with urllib.request.urlopen(urllib.request.Request(base + path, data=data, headers=headers),
                                     timeout=timeout) as response:
             return json.loads(response.read(OUTPUT_LIMIT).decode("utf-8"))
 
@@ -975,7 +976,7 @@ class ApiKeyAdapter:
         return _available(self, sorted(models, key=lambda model: model["id"]), "API key")
 
     def call(self, choice, prompt, *, executable="", env=None, timeout, roots=(), image=None, resume="",
-             keep_session=False, web=False, rules=""):
+             keep_session=False, web=False, rules="", base_url=None):
         if web:
             raise AIChoiceError("unavailable", f"{self.label} cannot search the web here.")
         if roots:
@@ -992,7 +993,7 @@ class ApiKeyAdapter:
         history = ([pinned] if pinned else []) + list(turns)
         try:
             reply = self._request("/chat/completions", {"model": choice["model"], "messages": history + [sent]},
-                                  timeout=timeout)
+                                  timeout=timeout, base_url=base_url)
         except urllib.error.HTTPError as error:
             raise RuntimeError(ai_failure(f"HTTP {error.code} " + error.read(4096).decode("utf-8", "replace"))) from None
         except (OSError, ValueError) as error:
@@ -1095,8 +1096,12 @@ class AISettings:
             return adopted
         return written if isinstance(written, dict) else None
 
-    def set_choice(self, choice):
-        self._update(lambda section: section.__setitem__("choice", choice))
+    def set_choice(self, choice, *, windows_recorder=False):
+        def save(section):
+            section["choice"] = choice
+            if windows_recorder:
+                section["windows_choice_confirmed"] = True
+        self._update(save)
 
     def live_effort(self):
         """`ai.live_effort`: the effort live tasks use with the chosen model; '' when not set."""
@@ -1277,7 +1282,7 @@ class AIService:
     def status_all(self):
         return {purpose: self.status(purpose) for purpose in PURPOSES}
 
-    def save(self, choice):
+    def save(self, choice, *, windows_recorder=False):
         """Save the one choice. It must be runnable as such; a task it cannot do (screenshots
         without image input) is reported by that task's status, not refused here."""
         choice = _normal(choice)
@@ -1286,7 +1291,7 @@ class AIService:
         state, reason = choice_problem(self.options(choice["provider"]), choice)
         if state != "ready":
             raise ValueError(reason)
-        self.settings.set_choice(choice)
+        self.settings.set_choice(choice, windows_recorder=windows_recorder)
         return self.status()
 
     def web_search(self, choice=None):

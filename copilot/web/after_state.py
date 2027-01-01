@@ -35,8 +35,9 @@ class AfterState:
         self.clock = clock
         self.pause = pause
         self.lock = threading.Lock()
-        self._blocked: dict[str, float | None] = {}
-        self._sending: set[str] = set()  # reports between begin_send and end_send: a Hold can no longer stop them
+        self._blocked: dict[str, tuple[float | None, float]] = {}
+        self._requested: set[str] = set()  # A new press, never a historical send_now_at (MEETONTRACK-178).
+        self._sending: set[tuple[str, int]] = set()  # Cloud and ordinary delivery can overlap.
         # Hold and Send now apply in the order they arrived: identity -> ticket of the last one applied.
         self._order: dict[str, int] = {}
         self._tickets = itertools.count(1)
@@ -89,12 +90,17 @@ class AfterState:
                 if ticket < self._order.get(identity, 0):
                     return  # a later Hold or Send now already applied: this older press changes nothing
                 self._order[identity] = ticket
+            if update["held"]:
+                self._requested.discard(identity)
+            elif state["send_now_at"] is None:
+                self._blocked.setdefault(identity, (None, 0))  # A hold can predate this process.
+                self._requested.add(identity)
             state.update(update)
         return apply
 
     def hold(self, identity: str, ticket: int | None = None) -> None:
         def apply(state: dict) -> None:
-            if identity in self._sending:
+            if any(mid == identity for mid, _ in self._sending):
                 raise ValueError("sending")
             self._ordered(identity, ticket, {"held": True, "send_now_at": None})(state)
         self._change(identity, apply)
@@ -144,12 +150,12 @@ class AfterState:
         with self.lock:
             if not self._gate(self._read(identity), ready_at)["open"]:
                 return None
-            self._sending.add(identity)
+            self._sending.add((identity, threading.get_ident()))
             return self.clock()
 
     def end_send(self, identity: str) -> None:
         with self.lock:
-            self._sending.discard(identity)
+            self._sending.discard((identity, threading.get_ident()))
 
     def _gate(self, state: dict, ready_at: float | None) -> dict:
         now = self.clock()
@@ -164,19 +170,25 @@ class AfterState:
             return {"open": False, "reason": "showing", "send_at": ready_at + self.pause}
         return {"open": True, "reason": "", "send_at": None}
 
-    def blocked(self, identity: str, ready_at: float | None) -> None:
+    def requested(self, identity: str) -> bool:
+        with self.lock:
+            return identity in self._requested
+
+    def blocked(self, identity: str, ready_at: float | None, *, retry_at: float = 0) -> None:
         # ponytail: memory only; the 60 s full retry scan covers a restart.
         with self.lock:
-            self._blocked[identity] = ready_at
+            self._blocked[identity] = (ready_at, retry_at)
 
     def cancel(self, identity: str) -> None:
         with self.lock:
             self._blocked.pop(identity, None)
+            self._requested.discard(identity)
 
     def due(self) -> set[str]:
         with self.lock:
             waiting = dict(self._blocked)
-        opened = {identity for identity, ready_at in waiting.items() if self.gate(identity, ready_at)["open"]}
+        opened = {identity for identity, (ready_at, retry_at) in waiting.items()
+                  if self.clock() >= retry_at and self.gate(identity, ready_at)["open"]}
         with self.lock:
             for identity in opened:
                 self._blocked.pop(identity, None)
@@ -186,6 +198,32 @@ class AfterState:
 # report.json status field of each channel, in the order the screen lists them.
 CHANNELS = (("email", "mail_status"), ("telegram", "telegram_status"),
             ("twenty", "twenty_status"), ("drive", "drive_status"))
+UPDATE_STATUS = {"mail_status": "mail_update_status", "telegram_status": "telegram_update_status",
+                 "twenty_status": "twenty_update_status"}
+
+
+def channel_status(report, field):
+    return report.get(UPDATE_STATUS.get(field)) or report.get(field)
+
+
+def retry_destination(settings, channel):
+    """The address to show and the identity to recheck, even for two chats with the same name."""
+    from archive import _digest
+    if channel == "email":
+        address = str(settings.get("email_to") or "").strip()
+        return address, address
+    bot, chat = settings.get("telegram_bot"), settings.get("telegram_chat_id")
+    if bot and isinstance(chat, int):
+        label = settings.get("telegram_chat_name") or str(chat)
+        return f"@{bot} → {label}", _digest([bot, chat, label])
+    target = str(settings.get("telegram_target") or "me").strip()
+    return target, _digest([settings.get("telegram_account"), settings.get("telegram_config"), target])
+
+
+def check_retry_destinations(settings, channels, shown):
+    for channel in {"email", "telegram"}.intersection(channels):
+        if not isinstance(shown, dict) or shown.get(channel) != retry_destination(settings, channel)[1]:
+            raise ValueError("meeting_changed")
 
 
 def _iso(epoch: float | None) -> str | None:
@@ -217,17 +255,20 @@ def after_payload(archive, meeting_id: str, settings: dict, now: float) -> dict 
     retrying = bool(window) and (datetime.now().astimezone() - window).total_seconds() \
         <= archive.delivery_retry_days * 86400
     channels = []
+    destinations = {}
+    failed_update = False
     for name, field in CHANNELS:
-        status = report.get(field)
-        went = status in {"sent", "uploaded"}
+        status = channel_status(report, field)
+        saved_note = name == "twenty" and bool(report.get("twenty_note_id"))
+        went = report.get(field) in {"sent", "uploaded"}
         if status == "skipped":
             continue  # MEETONTRACK-291: the person's "No CRM": this call needs no CRM record.
         # The sender's own rule: a channel turned on after the call began does not send it by itself.
         if not enabled(settings, name) or status == "not_configured" or not (
-                went or auto_send_allowed(settings, name, detail.get("started_at"))):
+                went or saved_note or auto_send_allowed(settings, name, detail.get("started_at"))):
             continue
         row = {"channel": name, "to": "", "status": "failed", "at": None, "retry_at": None}
-        if went:
+        if status in {"sent", "uploaded"}:
             row.update(status="sent", at=report.get("delivery_checked_at") or None)
         elif status in {None, "pending", "waiting_for_end"}:
             row["status"] = "held" if after["held"] else "waiting"
@@ -235,17 +276,25 @@ def after_payload(archive, meeting_id: str, settings: dict, now: float) -> dict 
             row["status"] = "needs_choice"
         elif status == "unknown":
             row["status"] = "unknown"  # may already have arrived; never retried on its own (MEETONTRACK-122)
-        elif status != "auth_required" and retrying:
+        elif status != "auth_required" and retrying and not saved_note and not went:
             row["retry_at"] = report.get("delivery_retry_at") or None
         # A delivered row names where it went (recorded then); older deliveries recorded none.
-        if name == "email":
-            row["to"] = str((report.get("mail_to") if went else settings.get("email_to")) or "")
-        elif name == "telegram":
-            target = str((report.get("telegram_to") if went else settings.get("telegram_target")) or "")
-            row["to"] = "" if target == "me" else target
+        if name in {"email", "telegram"}:
+            if status == "sent":
+                row["to"] = str(report.get("mail_to" if name == "email" else "telegram_to") or "")
+            else:
+                row["to"], destination = retry_destination(settings, name)
+                if row["status"] in {"failed", "unknown"}:
+                    destinations[name] = destination
+            if name == "telegram" and row["to"] == "me":
+                row["to"] = ""
         elif name == "twenty":
+            # Notes from before MEETONTRACK-180 do not say which workspace they are in: never written again.
+            row["can_update"] = saved_note and bool(report.get("twenty_note_workspace"))
             target = report.get("twenty_target")
             row["to"] = str(target.get("name") or "") if isinstance(target, dict) else ""
+        if (went or row.get("can_update")) and row["status"] in {"failed", "unknown"}:
+            failed_update = True
         channels.append(row)
 
     # A CRM record the person must choose never goes on its own, so it does not hold "sent" back.
@@ -266,6 +315,8 @@ def after_payload(archive, meeting_id: str, settings: dict, now: float) -> dict 
         state = "edited" if edited and matches else "sent"
     elif not ready:
         state = "draft"
+    elif matches and failed_update:
+        state = "failed"  # A manual edit was already attempted, even inside the automatic send pause.
     elif gate["reason"] == "changes":
         state = "changes"
     elif not matches:
@@ -286,9 +337,9 @@ def after_payload(archive, meeting_id: str, settings: dict, now: float) -> dict 
         "started_at": detail.get("started_at") or "", "ended_at": detail.get("ended_at") or "",
         "duration_seconds": detail.get("duration_seconds") or 0,
         # Codes the page words itself (MEETONTRACK-189 P1-10): "far_end_not_recorded".
-        "capture_problems": list(detail.get("capture_problems") or []),
+        "capture_problems": list(detail.get("whole_call_capture_problems", detail.get("capture_problems")) or []),
         "send": {"state": state, "send_at": _iso(gate["send_at"]), "send_now": after["send_now_at"] is not None,
-                 "channels": channels},
+                 "channels": channels, "destinations": destinations},
         "summary": {"lines": archive.report_summary(detail), "edited": after["summary"] is not None, "final": ready},
         "next_steps": {"lines": archive.report_next_steps(detail), "edited": after["next_steps"] is not None,
                        "final": ready},

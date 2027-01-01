@@ -74,9 +74,13 @@ class CallWindowTests(unittest.TestCase):
             (recording / "speakers.json").write_text(json.dumps(names))
             bridge.refresh()
             self.assertEqual(bridge.snapshot()["segments"][0]["speaker"], "Corrected")
+        # Lost far-end audio drops a window name, never a name typed by a person (MEETONTRACK-208).
         gap = {"reason": "system-audio-lost", "started_at": self.start}
-        lost = canonical_segments(dict(final, capture_warnings=[gap]))
-        self.assertNotIn("speaker", lost[0])
+        lost = lambda: canonical_segments(dict(final, capture_warnings=[gap]))[0].get("speaker")
+        self.assertEqual(lost(), "Corrected")
+        del names["speakers"]["them"]
+        (recording / "speakers.json").write_text(json.dumps(names))
+        self.assertIsNone(lost())
 
     def test_prior_voice_rename_outranks_a_late_window_mark(self):
         earlier = dict(self.payload, segments=[{"source": "system", "timestamp": "2026-10-16T08:59:59Z",

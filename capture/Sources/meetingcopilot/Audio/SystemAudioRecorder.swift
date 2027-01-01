@@ -84,7 +84,6 @@ final class SystemAudioRecorder: @unchecked Sendable {
     private struct LockedState: @unchecked Sendable {
         var file: AVAudioFile?
         var firstBufferAt: Date?
-        var lastSoundAt: Date?
         var levelMeasurable = true
         var bufferCount = 0
         var highestPeak: Float = 0
@@ -98,7 +97,7 @@ final class SystemAudioRecorder: @unchecked Sendable {
 
     /// Wall-clock time of the last buffer louder than the noise floor — the
     /// far end saying something. nil means nothing audible yet.
-    var lastSoundAt: Date? { state.withLock { $0.lastSoundAt } }
+    var lastSoundAt: Date? { state.withLock { $0.lastAudibleAt } }
 
     /// Read the watchdog's recovery signal without waiting on the file queue.
     var pendingRecoveryAttempts: Int? {
@@ -141,7 +140,7 @@ final class SystemAudioRecorder: @unchecked Sendable {
         /// Nothing but exact zeros: the System Audio Recording grant is the
         /// usual cause.
         case silentTap = "system_audio_permission"
-        /// Samples arrive, but none has ever reached the speech threshold.
+        /// Samples arrive, but none has ever reached the audible floor.
         case neverHeard = "never_heard"
     }
 
@@ -157,7 +156,7 @@ final class SystemAudioRecorder: @unchecked Sendable {
             Self.farEndProblem(
                 sessionStartedAt: sessionStartedAt, firstBufferAt: s.firstBufferAt,
                 bufferCount: s.bufferCount, highestPeak: s.highestPeak,
-                lastSoundAt: s.lastSoundAt, levelMeasurable: s.levelMeasurable, now: now)
+                levelMeasurable: s.levelMeasurable, now: now)
         }
     }
 
@@ -166,12 +165,11 @@ final class SystemAudioRecorder: @unchecked Sendable {
         firstBufferAt: Date?,
         bufferCount: Int,
         highestPeak: Float,
-        lastSoundAt: Date?,
         levelMeasurable: Bool,
         now: Date
     ) -> FarEndProblem? {
         // "Can't measure" is not "silent".
-        guard levelMeasurable, lastSoundAt == nil,
+        guard levelMeasurable, highestPeak < AudioLevel.audibleFloor,
               now.timeIntervalSince(sessionStartedAt) >= neverHeardAfter else { return nil }
         return isDigitallySilent(
             firstBufferAt: firstBufferAt, bufferCount: bufferCount,
@@ -557,7 +555,6 @@ final class SystemAudioRecorder: @unchecked Sendable {
             if let peak {
                 if peak >= AudioLevel.audibleFloor { s.lastAudibleAt = delivered }
                 s.highestPeak = max(s.highestPeak, peak)
-                if peak >= AudioLevel.speechThreshold { s.lastSoundAt = delivered }
             } else {
                 s.levelMeasurable = false
             }

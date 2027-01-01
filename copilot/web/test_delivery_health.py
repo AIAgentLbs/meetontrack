@@ -136,6 +136,11 @@ class DeliveryHealthTests(unittest.TestCase):
         self.save()
         self.assertEqual(self.refresh(2)["channels"]["twenty"]["issues"], [])
 
+    def test_drive_permissions_need_sign_in_without_exposing_diagnostics(self):
+        self.report.update(drive_status="failed", drive_error={"provider": "google_oauth", "reason": "permission_missing"})
+        self.save()
+        self.assertEqual(self.refresh()["channels"]["drive"]["issues"], [{"meeting_id": "test", "reason": "auth_required"}])
+
     def test_failures_no_retry_can_fix_stay_actionable(self):
         self.report.update(mail_status="failed", mail_error={"provider": "gws", "reason": "authorization_expired"})
         self.save()

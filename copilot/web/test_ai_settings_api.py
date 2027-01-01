@@ -157,7 +157,9 @@ class AISettingsAPITests(unittest.TestCase):
     def test_panel_shows_the_check_snapshot_for_the_saved_choice(self):
         source = (Path(server.__file__).parent / "getting-started.js").read_text(encoding="utf-8")
         self.assertIn("checked = (aiState.check?.purposes || {})[purpose]", source)
-        self.assertIn('await api("/api/ai/choice", {choice: draft}); await loadAI(true);', source)
+        self.assertIn("const payload = {choice: draft}", source)
+        self.assertIn("if (windowsRecorder) payload.windows_recorder = true", source)
+        self.assertIn('await api("/api/ai/choice", payload); await loadAI(true);', source)
         self.assertIn("if (aiState.check) current.ai = aiState.check;", source)
         self.assertNotIn("drafts[", source)  # one choice, no per-task rows
         for purpose in server.AI.PURPOSES:  # every task has a label, or its readiness never shows

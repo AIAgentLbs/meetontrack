@@ -179,7 +179,7 @@ struct STTAdoptionTests {
 
     @Test("A session waiting for a choice keeps its attempts and its audio")
     func deferredSessionKeepsAttempts() async throws {
-        let dir = try Self.session()
+        let dir = try Self.session(level: 0.1)
         defer { try? FileManager.default.removeItem(at: dir.deletingLastPathComponent()) }
         let coordinator = TranscriptionCoordinator(
             onStop: { nil }, resolve: { .needsChoice(STTChoice.needsChoiceMessage) })
@@ -199,7 +199,21 @@ struct STTAdoptionTests {
         #expect(!SessionClaim.isHeld(dir))
     }
 
-    private static func session() throws -> URL {
+    @Test("Silent tracks are a capture failure even without a speech choice")
+    func silentSessionNeedsNoChoice() async throws {
+        let dir = try Self.session(level: 0)
+        defer { try? FileManager.default.removeItem(at: dir.deletingLastPathComponent()) }
+        SessionState.update(dir, with: [TranscriptionDeferred.key: ["kind": "needs_choice"]])
+        let coordinator = TranscriptionCoordinator(onStop: { nil }, resolve: { .needsChoice(STTChoice.needsChoiceMessage) })
+        await #expect(throws: TranscriptionCoordinator.NoAudioCaptured.self) {
+            try await coordinator.transcribeNow(dir)
+        }
+        let failure = try #require(SessionState.value(dir, SessionState.Key.transcriptionFailed) as? String)
+        #expect(failure.hasPrefix("no_audio_captured"))
+        #expect(SessionState.value(dir, TranscriptionDeferred.key) == nil)
+    }
+
+    private static func session(level: Float) throws -> URL {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("meetontrack-deferred-\(UUID().uuidString)", isDirectory: true)
         let dir = root.appendingPathComponent("2026-10-21 10-00", isDirectory: true)
@@ -209,6 +223,7 @@ struct STTAdoptionTests {
             let file = try AVAudioFile(forWriting: dir.appendingPathComponent(name), settings: format.settings)
             let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000)!
             buffer.frameLength = 16_000
+            buffer.floatChannelData![0].update(repeating: level, count: Int(buffer.frameLength))
             try file.write(from: buffer)
         }
         try JSONSerialization.data(withJSONObject: [

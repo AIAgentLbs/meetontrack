@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 namespace Amanu.Core.Sessions;
@@ -126,7 +128,9 @@ public sealed partial class SessionStore(string rootDirectory, int processId)
                 continue;
             }
 
-            if (marker is null || processIsAlive(marker.Pid))
+            if (marker is null || (processIsAlive(marker.Pid) &&
+                (marker.PidStarted is not double recorded || ProcessStarted(marker.Pid) is not double actual ||
+                 Math.Abs(actual - recorded) < 1)))
             {
                 continue;
             }
@@ -156,9 +160,23 @@ public sealed partial class SessionStore(string rootDirectory, int processId)
         return candidate;
     }
 
+    private static double? ProcessStarted(int pid)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            return (process.StartTime.ToUniversalTime() - DateTime.UnixEpoch).TotalSeconds;
+        }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return null;
+        }
+    }
+
     private object Marker(SessionHandle session) => new Dictionary<string, object?>
     {
         ["pid"] = processId,
+        ["pid_started"] = ProcessStarted(processId),
         ["started"] = session.StartedAt,
         ["title"] = session.Title,
         ["trigger"] = TriggerName(session.Trigger),
@@ -199,6 +217,41 @@ public sealed partial class SessionStore(string rootDirectory, int processId)
             ["system"] = systemOffsetMs,
         },
     };
+
+    public static void SetTranscriptionDeferred(string directory, string? reason)
+    {
+        const string key = "transcription_deferred";
+        try
+        {
+            var path = Path.Combine(directory, MetaName);
+            if (JsonNode.Parse(File.ReadAllText(path)) is not JsonObject meta) return;
+            var previous = meta[key] as JsonObject;
+            var needsChoice = previous?["kind"]?.ToString() == "needs_choice";
+            if (reason is null)
+            {
+                if (!needsChoice) return;
+                meta.Remove(key);
+            }
+            else
+            {
+                if (needsChoice && previous?["reason"]?.ToString() == reason) return;
+                meta[key] = JsonSerializer.SerializeToNode(new { kind = "needs_choice", reason, at = DateTimeOffset.UtcNow });
+            }
+            WriteJsonAtomically(path, meta);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            try
+            {
+                File.AppendAllText(Path.Combine(directory, "transcribe.log"),
+                    $"{DateTimeOffset.UtcNow:O} {key}: {error.Message}{Environment.NewLine}");
+            }
+            catch (Exception logging) when (logging is IOException or UnauthorizedAccessException)
+            {
+                Trace.TraceWarning("{0}: {1}", key, error.Message);
+            }
+        }
+    }
 
     private static void WriteJsonAtomically(string path, object value)
     {
@@ -260,7 +313,8 @@ public sealed partial class SessionStore(string rootDirectory, int processId)
         string? Title,
         string Trigger,
         string? ProcessFamily,
-        TrackFiles Files);
+        TrackFiles Files,
+        double? PidStarted = null);
 
     private sealed record TrackFiles(string Mic, string System);
 }

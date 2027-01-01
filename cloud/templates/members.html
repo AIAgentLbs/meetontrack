@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block main %}
+{% if invitation %}
+<h1>Join workspace</h1>
+<p>Workspace {{ invited_by }}</p>
+<form method="post" action="/invite">
+<input type="hidden" name="token" value="{{ invitation }}">
+<button>Join as {{ email }}</button>
+</form>
+{% else %}
+<h1>Members</h1>
+{% if owner %}
+{% if plan.seats %}<p>Seats used {{ used }} of {{ plan.seats }}</p>{% endif %}
+{% if plan.seats and used > plan.seats %}
+<p role="alert">There are more members and invitations than paid seats. Nobody has been removed.</p>
+{% elif plan.name == 'team' and plan.active and used == plan.seats %}
+<p>No seats are available.</p>
+{% elif plan.name == 'team' and plan.active %}
+<form method="post" action="/members/invite">
+<input type="hidden" name="workspace" value="{{ current_workspace }}">
+<label>Email <input type="email" name="email" required maxlength="254"></label>
+<button>Invite</button>
+</form>
+{% else %}
+<p>Invitations need an active Team plan.</p>
+{% endif %}
+{% if plan.name in ('team', 'personal') and (not plan.active or used >= plan.seats) %}
+{% include 'portal.html' %}
+{% endif %}
+{% endif %}
+<ul>
+{% for address,role in people %}
+<li>
+<bdi>{{ address }}</bdi> <small>{{ role|title }}</small>
+{% if address != last_owner and (owner or address == email) %}
+<form method="post" action="{{ '/members/leave' if address == email else '/members/remove' }}">
+<input type="hidden" name="workspace" value="{{ current_workspace }}">
+<input type="hidden" name="email" value="{{ address }}">
+<button class="plain">{{ 'Leave workspace' if address == email else 'Remove' }}</button>
+<small>{{ 'Your' if address == email else "This member's" }} private meetings are deleted. Shared meetings stay.</small>
+</form>
+{% endif %}
+</li>
+{% endfor %}
+</ul>
+{% if owner %}
+<h2>Pending invitations</h2>
+{% for address in pending %}
+<form method="post" action="/members/withdraw">
+<input type="hidden" name="workspace" value="{{ current_workspace }}">
+<bdi>{{ address }}</bdi>
+<button class="plain" name="email" value="{{ address }}">Withdraw</button>
+</form>
+{% else %}<p>No pending invitations.</p>{% endfor %}
+{% endif %}
+{% endif %}
+{% endblock %}

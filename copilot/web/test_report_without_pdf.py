@@ -200,6 +200,8 @@ class ReportWithoutPdfTests(unittest.TestCase):
         self.create(PDF)
         self.refuse = False
         self.assertTrue((self.report / "meeting-report.pdf").is_file())
+        report = self.report / "report.json"
+        due = datetime.fromisoformat(json.loads(report.read_text())["delivery_retry_at"])
         path = self.root / "archive/FIRST-CALL/meeting.json"
         stored = json.loads(path.read_text())
         stored["segments"].append({"source": "system", "timestamp": stored["segments"][-1]["timestamp"],
@@ -209,6 +211,8 @@ class ReportWithoutPdfTests(unittest.TestCase):
              patch.object(self.archive, "_gws_call", side_effect=self.gws):
             with self.assertRaises(archive.ReportPdfError):
                 self.archive.generate_report("FIRST-CALL")
+            self.assertEqual(len(self.sends()), 1, "A manual reprint must wait for the failed send's deadline")
+            self.assertTrue(self.archive._retry_report(report, self.archive.delivery_settings.read(), due))
         self.assertFalse((self.report / "meeting-report.pdf").exists())
         self.assertEqual(len(self.sends()), 2)
         self.assertEqual(self.attached[0], "meeting-report.html")
