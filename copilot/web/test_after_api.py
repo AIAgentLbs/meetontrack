@@ -218,6 +218,19 @@ class AfterAPITests(unittest.TestCase):
         self.archive.memo_plan = lambda detail: {"items": [{"kind": "question", "id": "q1", "text": "Budget?"}]}
         self.assertEqual(self.payload()["memo_check"], {"state": "unavailable", "reason": "not_checked"})
 
+    def test_short_automatic_call_has_no_after_draft(self):
+        self.ready = False
+        path = self.archive.archive_root / "m1/meeting.json"
+        call = json.loads(path.read_text())
+        call.pop("final_transcript")
+        call["started_at"] = iso(datetime.fromisoformat(call["latest_at"]) - timedelta(seconds=20))
+        path.write_text(json.dumps(dict(call, recording_trigger="manual")))
+        self.assertEqual(self.state(), "draft")
+        path.write_text(json.dumps(dict(call, recording_trigger="mic-activity")))
+        self.assertIsNone(self.payload())
+        self.serve()
+        self.assertEqual(self.request("GET", "/api/after?meeting_id=m1")[0], 410)
+
     def test_unknown_meeting(self):
         self.assertIsNone(after_payload(self.archive, "nope", SETTINGS, self.now))
 

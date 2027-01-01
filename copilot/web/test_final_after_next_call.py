@@ -510,6 +510,33 @@ class FinalOnlyDeliveryTests(unittest.TestCase):
         path = self.root / "reports/FIRST-CALL/report.json"
         return json.loads(path.read_text()) if path.exists() else {}
 
+    def test_final_text_filters_only_unconfirmed_speech_links(self):
+        rows = [
+            ("transcript", "SERVICE", "Flint — https://Flint.co"),
+            ("transcript", "URL", "https://lost.example"),
+            ("transcript", "SERVICE", "Leafwing"),
+            ("transcript", "URL", "https://kite.example/start"),
+            ("meeting_chat", "URL", "https://chat.example"),
+            ("screen", "SERVICE", "Reed — https://reed.example"),
+            ("user_note", "URL", "https://manual.example"),
+            ("transcript", "PRODUCT", "Notion"),  # heard as «Ноушен»
+            ("copilot", "PRODUCT", "Bluefinch"),
+        ]
+        items = [dict(id=str(i), meeting_id="FIRST-CALL", source=source, category=category, text=text)
+                 for i, (source, category, text) in enumerate(rows)]
+        items[-1].update(url="https://lookup.example", url_source="web")
+        (self.config / "journal.json").write_text(json.dumps({"items": items}))
+        self.assertEqual(self.archive.detail("FIRST-CALL")["journal"], items)
+        self.final[0]["text"] = "Nira Flintwood uses LEAFWING, kite.example, Ноушен и Блюфинч."
+        self.write_final(self.final)
+        self.finalize()
+        detail = self.archive.report_detail("FIRST-CALL")
+        self.assertEqual(detail["journal"], items[2:])
+        self.assertNotIn("Flint.co", self.archive._report_html(detail, []))
+        # A delivered report from before the filter signed the full journal.
+        detail["report"]["source_signature"] = self.archive.source_signature({**detail, "journal": items})
+        self.assertFalse(self.archive.needs_report("FIRST-CALL", detail))
+
     def test_nothing_is_sent_before_the_final_transcript_and_once_after_it(self):
         self.finalize()
         self.archive.retry_pending_deliveries()

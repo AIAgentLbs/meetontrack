@@ -620,6 +620,23 @@ struct AIChoiceTests {
         #expect(backend.prepare == nil)
     }
 
+    @Test("A direct summary uses the bundled spelling pass when the service is offline")
+    func offlineGlossary() async throws {
+        var settings = config(["provider": "codex", "model": "fixture", "effort": "", "speed": ""])
+        settings["glossary"] = [["name": "Zelmap", "mishearings": ["zel map"]] as [String: Any]]
+        let backend = try ready(LLMBackend.resolve(config: settings, tool: { _ in "/fixture" },
+            offlinePrepare: { prompt, budget in
+                #expect(prompt == "\n\n---\nme: zel map")
+                #expect(budget == 27)
+                return "Zelmap\n\n---\nme: Zelmap"
+            }, recorder: { _, _, preparing in
+                #expect(preparing)
+                throw URLError(.cannotConnectToHost)
+            }))
+        let prepared = try await backend.prepare?("rules", "\n\n---\nme: zel map", 27)
+        #expect(prepared?.text == "Zelmap\n\n---\nme: Zelmap")
+    }
+
     @Test("Expansion is measured before splitting and every corrected line survives")
     func correctedChunksFit() async throws {
         let corrected = (0..<200).map { "me: Zelmap " + String($0) + String(repeating: "w", count: 60) }

@@ -279,6 +279,13 @@ const translations = {
     "status.error.resume_failed": "Запись не продолжилась, откройте программу записи",
     "language.label": "Язык интерфейса",
     "owner.label": "Ваше имя",
+    "common.save": "Сохранить",
+    "common.saved": "Сохранено.",
+    "glossary.heading": "Словарь имен и названий",
+    "glossary.name": "Имя или название",
+    "glossary.mishearings": "Ошибочные варианты распознавания",
+    "glossary.add": "Добавить имя или название",
+    "glossary.help": "Укажите слова, которые распознаются неправильно.",
     "owner.hint": "Так подписываются ваши реплики. Сначала берется из имен вашей почты Google, можно поменять.",
     "aria.transcript_view": "Вид левой панели",
     "aria.workspace_filter": "Чат и сигналы встречи",
@@ -682,6 +689,13 @@ const translations = {
     "status.error.resume_failed": "The recording did not resume, open the recorder",
     "language.label": "Interface language",
     "owner.label": "Your name",
+    "common.save": "Save",
+    "common.saved": "Saved.",
+    "glossary.heading": "Name glossary",
+    "glossary.name": "Name",
+    "glossary.mishearings": "Mishearings",
+    "glossary.add": "Add name",
+    "glossary.help": "Enter the words that speech recognition gets wrong.",
     "owner.hint": "Your own lines are signed with it. It starts from the names on your Google mail; change it if you like.",
     "aria.transcript_view": "Left pane view",
     "aria.workspace_filter": "Meeting chat and signals",
@@ -2120,6 +2134,7 @@ elements.speakerAssignmentSave.addEventListener("click", () => void saveSpeakerE
 
 function renderTranscript(transcript) {
   if (activeTranscript?.meeting_id !== transcript.meeting_id) recognitionResumeError = "";
+  const previous = activeTranscript;
   activeTranscript = transcript;
   elements.copyDialog.disabled = !transcript.segments.length;
   const translated = transcript.segments.filter((segment) => segment.translation_en);
@@ -2163,7 +2178,8 @@ function renderTranscript(transcript) {
   // In Call the transcript is stamped in elapsed call time, the bar's clock (G1); elsewhere in clock time.
   const start = ["call", "after"].includes(document.body.dataset.view) ? callStartIso({ ...window.appState, transcript }) : "";
   const signature = `${transcript.meeting_id}:${transcript.updated_at}:${transcript.segments.length}:${transcript.translation_revision || 0}:${transcript.speaker_revision || 0}:${start}`;
-  if (signature === transcriptSignature) return;
+  // A glossary edit changes the displayed words without changing the recording revision.
+  if (signature === transcriptSignature && transcript.segments.every((line, i) => line.text === previous.segments[i].text)) return;
   transcriptSignature = signature;
 
   const audioDropoutActive = transcript.capture_warnings?.some((warning) => !warning.ended_at);
@@ -4493,11 +4509,81 @@ function showCloud(preferences) {
   }) : "";
 }
 
+// MEETONTRACK-318. A line holds one literal, including spaces and punctuation.
+const glossary = document.querySelector("#glossary");
+const glossaryRows = document.querySelector("#glossary-rows");
+const glossaryAdd = document.querySelector("#glossary-add");
+const glossarySave = glossary.querySelector('[type="submit"]');
+const glossaryStatus = document.querySelector("#glossary-status");
+let glossaryVersion = "";
+let glossaryDirty = false;
+
+function editGlossary() {
+  glossaryDirty = true;
+  glossaryStatus.textContent = "";
+}
+function glossaryRow(entry) {
+  const row = document.querySelector("#glossary-row").content.firstElementChild.cloneNode(true);
+  for (const label of row.querySelectorAll("[data-i18n]")) label.textContent = t(label.dataset.i18n);
+  row.querySelector("input").value = entry.name;
+  row.querySelector("textarea").value = (entry.mishearings || []).join("\n");
+  row.querySelector("button").onclick = () => {
+    const next = row.nextElementSibling || row.previousElementSibling;
+    row.remove();
+    editGlossary();
+    (next?.querySelector("input") || glossaryAdd).focus();
+  };
+  return row;
+}
+function showGlossary(entries) {
+  if (glossaryDirty) return;
+  const version = JSON.stringify(entries, ["name", "mishearings"]);
+  if (glossaryVersion === version) return;
+  glossaryVersion = version;
+  glossaryRows.replaceChildren(...entries.map(glossaryRow));
+  glossaryAdd.disabled = glossarySave.disabled = false;
+  glossaryStatus.textContent = "";
+}
+glossary.addEventListener("input", editGlossary);
+glossaryAdd.onclick = () => {
+  const row = glossaryRow({ name: "" });
+  glossaryRows.append(row);
+  editGlossary();
+  row.querySelector("input").focus();
+};
+glossary.onsubmit = async event => {
+  event.preventDefault();
+  const entries = [];
+  for (const row of glossaryRows.children) {
+    const input = row.querySelector("input");
+    const variants = row.querySelector("textarea");
+    const name = input.value.trim();
+    const mishearings = variants.value.split("\n").map(line => line.trim()).filter(Boolean);
+    const invalidName = !name || [...name].length > 80;
+    if (invalidName || mishearings.some(term => [...term].length > 80)) {
+      (invalidName ? input : variants).focus();
+      glossaryStatus.textContent = t("delivery.dismiss_failed");
+      return;
+    }
+    entries.push(mishearings.length ? { name, mishearings } : { name });
+  }
+  glossarySave.disabled = true;
+  glossaryDirty = false;
+  await savePreference({ glossary: entries }, glossaryStatus);
+  glossarySave.disabled = false;
+  if (glossaryStatus.textContent) glossaryDirty = true;
+  else if (!glossaryDirty) {
+    glossaryVersion = JSON.stringify(entries);
+    glossaryStatus.textContent = t("common.saved");
+  }
+};
+
 function applyPreferences(preferences) {
   // No en/ru saved (absent or the native "auto"): keep this browser's language, as before.
   const language = preferences.interface_language;
   if (["en", "ru"].includes(language)) switchUiLanguage(language);
   showCloud(preferences);
+  showGlossary(preferences.glossary || []);
   if (typeof preferences.transcript_hidden === "boolean" && preferences.transcript_hidden !== transcriptHidden) {
     applyTranscriptHidden(preferences.transcript_hidden);
   }
@@ -4531,7 +4617,7 @@ function savePreference(change, status) {
     try {
       await post("/api/preferences", change);
     } catch (error) {
-      status.textContent = plainError(error);
+      status.textContent = change.glossary && error.status === 400 ? t("delivery.dismiss_failed") : plainError(error);
     } finally {
       preferenceSaves--;
       preferenceEpoch++;

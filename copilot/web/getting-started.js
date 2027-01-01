@@ -248,6 +248,10 @@
     aiSettings.append(item, " ");
   }
   $("settings-content").prepend(aiSettings);
+  // Both entry points share one draft, even when the guide opens behind Settings.
+  $("settings-open").addEventListener("click", () => $("settings-content").prepend(aiSettings, $("glossary")));
+  $("settings-close").addEventListener("click", () => $("speech-step").append($("glossary")));
+  $("speech-step").append($("glossary"));
   const settingsText = () => {for (const [id, texts] of Object.entries(settingsLabels)) $(id).textContent = texts[en() ? 0 : 1];};
   settingsText();
   $("getting-started-close").onclick = () => {$("getting-started").hidden = true; $("getting-started-open").setAttribute("aria-expanded","false"); localStorage.setItem("meetontrack-started", "1");};

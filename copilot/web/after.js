@@ -174,7 +174,10 @@ function afterFetch() {
     const seq = ++afterSeq;
     try {
       const response = await fetch(`/api/after?meeting_id=${encodeURIComponent(id)}`, { cache: "no-store", signal: AbortSignal.timeout(8000) });
-      if (response.status === 404) window.afterData = { id, seq, data: null };
+      if (response.status === 410 && window.appState?.transcript?.meeting_id === id && document.body.dataset.view === "after") {
+        window.afterData = undefined;
+        openView("home");
+      } else if (response.status === 404) window.afterData = { id, seq, data: null };
       else if (response.ok) window.afterData = { id, seq, data: await response.json() };
     } catch {}
   })().finally(() => {

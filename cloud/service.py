@@ -1,6 +1,7 @@
 """MeetOnTrack Cloud (MEETONTRACK-272). One SQLite database and a private S3 bucket."""
 import argparse
 import base64
+import fcntl
 import hashlib
 import json
 import mimetypes
@@ -11,9 +12,11 @@ import sqlite3
 import tempfile
 import threading
 import time
+import weakref
 from contextlib import closing
 from itertools import chain
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import boto3
 from flask import Flask, Response, abort, g, redirect, render_template, request
@@ -68,7 +71,7 @@ OVERHEAD = 12 + 16  # AES-GCM nonce and tag
 FILE = re.compile(r'index\.html|transcript\.txt|assets/frame-\d+\.jpg|audio-\d+\.(wav|m4a|mp3|caf|flac|ogg)')
 
 
-def initialize(db):
+def initialize(db, database=None):
     db.execute("PRAGMA secure_delete=ON")
     db.executescript(SCHEMA + device.SCHEMA + events.SCHEMA + team.SCHEMA)
     db.execute("BEGIN IMMEDIATE")
@@ -95,6 +98,8 @@ WHEN old.audio_prefix IS NOT NULL BEGIN
   INSERT INTO uploads(prefix,expires) VALUES(old.audio_prefix,0);
 END""")
     events.purge(db)
+    billing.init_db(db)
+    speech.init_db(db, database)
 
 
 def keyring(value):
@@ -184,8 +189,20 @@ def download(s3, bucket, path, key_id, keys):
     return response
 
 
+def database_lock(database, exclusive=False):
+    # SQLite closes between requests. Keep a separate lock across idle time and atomic replacement.
+    lock = open(str(Path(database).resolve()) + ".lock", "a")
+    try:
+        fcntl.flock(lock, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        raise
+    return lock
+
+
 def create_app(database=DATABASE):
     app = Flask(__name__)
+    weakref.finalize(app, database_lock(database).close)
     env = os.environ
     url = env["CLOUD_URL"].rstrip("/")
     dev = env.get("DEV_LOGIN") == "1"
@@ -201,10 +218,8 @@ def create_app(database=DATABASE):
             s3.create_bucket(Bucket=bucket)
         s3.put_bucket_encryption(Bucket=bucket, ServerSideEncryptionConfiguration={
             "Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]})
-    with sqlite3.connect(database) as db:
-        initialize(db)
-        billing.init_db(db)
-    db.close()
+    with closing(sqlite3.connect(database)) as db, db:
+        initialize(db, database)
 
     def connection():
         db = sqlite3.connect(database, timeout=60)
@@ -691,26 +706,118 @@ def maintain(app, maintenance):
         time.sleep(60)
 
 
+def configuration_errors(env):
+    prices = ["STRIPE_PRICE_PERSONAL_MONTH", "STRIPE_PRICE_PERSONAL_YEAR"]
+    team_prices = ["STRIPE_PRICE_TEAM_MONTH", "STRIPE_PRICE_TEAM_YEAR"]
+    if any(env.get(name) for name in team_prices):
+        prices.extend(team_prices)
+    required = ["SMTP_HOST", "SMTP_FROM", "SMTP_USER", "SMTP_PASSWORD", "S3_BUCKET",
+                "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "STRIPE_SECRET_KEY",
+                "STRIPE_WEBHOOK_SECRET", "STRIPE_PORTAL_CONFIGURATION_ID", *prices,
+                "SPEECH_KEY", "SPEECH_MODEL"]
+    errors = {name for name in required if not env.get(name, "").strip()}
+    for name in prices:
+        if any(other != name and env.get(name) == env.get(other) for other in prices):
+            errors.add(name)
+    if env.get("DEV_LOGIN", "") not in ("", "0"):
+        errors.add("DEV_LOGIN")
+    if env.get("SPEECH_ENGINE", "assemblyai") not in ("assemblyai", "elevenlabs"):
+        errors.add("SPEECH_ENGINE")
+    for name in ("CLOUD_URL", "SPEECH_URL", "S3_ENDPOINT"):
+        value = env.get(name, "")
+        try:
+            url = urlsplit(value)
+            if (not url.hostname or url.username is not None or url.port == 0
+                    or url.query or url.fragment or re.search(r"[\s\\]", value)
+                    or (url.scheme != "https" and not (name == "S3_ENDPOINT" and url.scheme == "http"))
+                    or (name == "CLOUD_URL" and (url.path not in ("", "/") or not value.startswith("https://")))):
+                errors.add(name)
+        except ValueError:
+            errors.add(name)
+    try:
+        if not 1 <= int(env.get("SMTP_PORT", "465")) <= 65535:
+            errors.add("SMTP_PORT")
+    except ValueError:
+        errors.add("SMTP_PORT")
+    try:
+        keyring(env.get("CLOUD_ENCRYPTION_KEY", ""))
+    except ValueError:
+        errors.add("CLOUD_ENCRYPTION_KEY")
+    return sorted(errors)
+
+
+def validate_snapshot(db, destination):
+    tables = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    if not {"users", "workspaces", "members", "meetings", "sessions"} <= tables:
+        raise ValueError("Missing core cloud tables")
+
+    initialize(db, destination)
+    if (db.execute("PRAGMA integrity_check").fetchone() != ("ok",)
+            or db.execute("PRAGMA foreign_key_check").fetchone()):
+        raise ValueError("Database integrity check failed")
+
+    def columns(connection):
+        return set(connection.execute("""SELECT t.name, c.name FROM pragma_table_list t, pragma_table_info(t.name) c
+            WHERE t.schema='main' AND t.type IN ('table','virtual') AND t.name NOT LIKE 'sqlite_%'"""))
+
+    with closing(sqlite3.connect(":memory:")) as reference:
+        initialize(reference)
+        if not columns(reference) <= columns(db):
+            raise ValueError("Incompatible cloud schema")
+    db.execute("INSERT INTO search(search) VALUES('integrity-check')")
+
+
+def snapshot(source, destination, restore=False):
+    with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
+        path = Path(temp) / "snapshot.sqlite"
+        with closing(sqlite3.connect(path)) as target, target:
+            source.backup(target, pages=256)
+            if restore:
+                validate_snapshot(target, destination)
+        path.chmod(0o600)
+        path.replace(destination)
+
+
 def main(database=DATABASE):
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("check")
     commands.add_parser("stats")
     commands.add_parser("backup").add_argument("file", type=Path)
+    restore = commands.add_parser("restore")
+    restore.add_argument("file", type=Path)
+    restore.add_argument("--force", action="store_true", help="replace a non-empty offline database")
     args = parser.parse_args()
-    with closing(sqlite3.connect(Path(database).resolve().as_uri() + "?mode=rw", uri=True)) as db:
-        with db:
-            events.purge(db)
-        if args.command == "stats":
-            events.stats(db)
-            return
-        if args.file.resolve() == Path(database).resolve():
-            parser.error("Choose a separate backup file")
-        with tempfile.TemporaryDirectory(dir=args.file.parent) as temp:
-            path = Path(temp) / "backup.sqlite"
-            with closing(sqlite3.connect(path)) as target:
-                db.backup(target, pages=256)
-            path.chmod(0o600)
-            path.replace(args.file)
+    if args.command == "check":
+        errors = configuration_errors(os.environ)
+        if errors:
+            raise SystemExit("\n".join(errors))
+        return
+    live = Path(database).resolve()
+    restoring = args.command == "restore"
+    try:
+        with database_lock(live, restoring):
+            if args.command != "stats" and args.file.resolve() == live:
+                parser.error("Choose a separate backup file")
+            if restoring:
+                if live.exists() and live.stat().st_size and not args.force:
+                    parser.error("Use --force to replace a non-empty database")
+                if any(Path(str(live) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+                    parser.error("Recover SQLite sidecar files before restoring")
+                with closing(sqlite3.connect(args.file.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                    snapshot(db, live, restore=True)
+                return
+            with closing(sqlite3.connect(live.as_uri() + "?mode=rw", uri=True)) as db:
+                with db:
+                    events.purge(db)
+                if args.command == "stats":
+                    events.stats(db)
+                else:
+                    snapshot(db, args.file)
+    except BlockingIOError:
+        parser.error("Stop the service and other database commands before restoring")
+    except (OSError, sqlite3.Error, ValueError) as error:
+        parser.error(str(error))
 
 
 if __name__ == "__main__":

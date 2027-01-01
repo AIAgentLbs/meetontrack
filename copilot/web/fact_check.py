@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 from chat_import import chat_segments
 from google_context import json_payload
 from private_dirs import private_dir
+from respell import recorded_wording, respell_segments
 from speaker_edits import _seconds, segment_id
 
 CLAIM_RE = re.compile(r"(?m)^CLAIM_CAPTURE\s*[:—-]\s*(\{[^\n]*\})\s*$")
@@ -88,8 +89,11 @@ def parse_claims(answer: str, transcript: dict) -> list[dict]:
             keys = SPEAKER_KEYS
             if segment.get("source") == "meeting_chat":
                 keys += ("segment_id", "displayed_at")
+            claim = (" ".join(str(item.get("claim") or "").split()) or quote)[:300]
+            recorded = recorded_wording(claim, transcript, segment)
             claims.append({
-                "claim": (" ".join(str(item.get("claim") or "").split()) or " ".join(quote.split()))[:300],
+                "claim": claim,
+                **({"recorded_claim": recorded} if recorded != claim else {}),
                 "quote": quote,
                 "query": " ".join(str(item.get("query") or "").split())[:80],
                 "segment": {key: str(segment[key]) for key in keys if segment.get(key)},
@@ -415,17 +419,30 @@ class FactChecks:
         with self.lock:
             return [dict(item) for item in reversed(self.items) if meeting_id and item.get("meeting_id") == meeting_id][:200]
 
-    def claims(self, meeting_id: str) -> list[str]:
-        return [item["claim"] for item in reversed(self.snapshot(meeting_id))]
+    @staticmethod
+    def _claims(items, glossary):
+        if glossary is None:
+            return [item["claim"] for item in items]
+        prior = [{"text": item.get("recorded_claim", item["claim"]), "item": item} for item in items]
+        return [line["item"]["claim"] if line["item"].get("segment", {}).get("source") == "meeting_chat" else line["text"]
+                for line in respell_segments(None, prior, glossary)]
+
+    def claims(self, meeting_id: str, glossary=None) -> list[str]:
+        return self._claims(reversed(self.snapshot(meeting_id)), glossary)
 
     def add(self, transcript: dict, claims: list[dict]) -> int:
         meeting_id = str(transcript.get("meeting_id") or "")
+        if not meeting_id or not claims:
+            return 0
         added = 0
         with self.lock:
             # Same words, case and punctuation aside. Anything looser merged other names and contradictions;
             # the analysis is told the known claims, so it rarely repeats one in other words.
-            known = {words(item.get("claim")) for item in self.items if item.get("meeting_id") == meeting_id}
-            for claim in claims if meeting_id else []:
+            previous = [item for item in self.items if item.get("meeting_id") == meeting_id and item.get("claim")]
+            known = {words(item["claim"]) for item in previous}
+            if "glossary" in transcript:
+                known.update(map(words, self._claims(previous, transcript["glossary"])))
+            for claim in claims:
                 key = words(claim["claim"])
                 if not key or key in known:
                     continue

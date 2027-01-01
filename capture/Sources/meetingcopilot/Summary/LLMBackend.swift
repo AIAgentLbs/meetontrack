@@ -44,6 +44,7 @@ struct LLMBackend {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         task: String = "summary",
         currentConfig: (() -> [String: Any]?)? = nil,
+        offlinePrepare: @escaping (String, Int?) async throws -> String = prepareOffline,
         recorder: ((AIChoice, [String: String], Bool) async throws -> LLMReply)? = nil
     ) -> LLMBackendResolution {
         switch AIChoice.resolve(in: config) {
@@ -104,10 +105,29 @@ struct LLMBackend {
             backend.checkRoute = checkRoute
             // A missing glossary can still have repository seeds (MEETONTRACK-318).
             if task == "summary", (config?["glossary"] as? [Any])?.isEmpty != true {
-                backend.prepare = { try await post($0, $1, phase: "before_split", hintTokens: $2) }
+                backend.prepare = { system, prompt, budget in
+                    do { return try await post(system, prompt, phase: "before_split", hintTokens: budget) }
+                    catch {
+                        try Task.checkCancellation()
+                        try checkRoute()
+                        let text = try await offlinePrepare(prompt, budget)
+                        return LLMReply(text: text, model: choice.model)
+                    }
+                }
             }
             return .ready(backend)
         }
+    }
+
+    // The local service can be down while a direct model still works.
+    private static func prepareOffline(_ prompt: String, _ budget: Int?) async throws -> String {
+        guard let payload = Runtime.appBundle?.resourceURL?.appendingPathComponent("payload") else {
+            throw URLError(.cannotConnectToHost)
+        }
+        var args = ["-B", "-X", "utf8", payload.appendingPathComponent("web/recorder_prompt.py").path, "before_split"]
+        if let budget { args.append(String(budget)) }
+        return try await run(executable: payload.appendingPathComponent("python/bin/python3").path,
+                             arguments: args, input: prompt, timeout: 5)
     }
 
     // MARK: - Codex

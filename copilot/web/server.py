@@ -57,7 +57,8 @@ from delivery_retry import DeliveryRetry
 from release_updates import RECORDING, ReleaseUpdates, installed_release
 from summary_rewrite import SummaryRewrites
 import library_ask
-from respell import glossary_hint, original_segments, respell_segments
+from recorder_prompt import prepare_summary
+from respell import glossary_hint, original_segments, recorded_wording, respell_segments
 import mcp_server
 import markdown_export
 from question_quality import register_question, useful_question
@@ -68,7 +69,7 @@ from teams_participants import teams_one_to_one_name, teams_participant_labels
 from zoom_participants import (SHARING, ZOOM_OCR_SPEAKERS, is_zoom_meeting, label_frames, shared_frame, shared_screen_speaker,
                                legacy_zoom_names, zoom_name, zoom_segments, zoom_tiles)
 from first_run import AIReadiness
-from ai_providers import (AIChoiceError, AIService, ApiKeyAdapter, CustomApiAdapter, NO_CHOICE, OllamaAdapter,
+from ai_providers import (AIChoiceError, AIService, ApiKeyAdapter, CustomApiAdapter, NO_CHOICE,
                           RECORDER_TASKS, SignIns, _file_lock)
 import contact_cards
 import memo_check
@@ -817,6 +818,7 @@ class MeetingJournal:
         question: str = "",
         answer: str = "",
         answer_quote: str = "",
+        recorded: str = "",
     ) -> dict | None:
         clean = text.strip()
         if not clean or not register_question({"category": category, "source": source, "text": clean}):
@@ -831,6 +833,8 @@ class MeetingJournal:
             "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "logical_event": True,
         }
+        if recorded and recorded != clean:
+            item["recorded_text"] = recorded
         if meeting_time_seconds is not None:
             item["meeting_time_seconds"] = max(0, int(meeting_time_seconds))
             item["timecode"] = format_timecode(item["meeting_time_seconds"])
@@ -849,7 +853,8 @@ class MeetingJournal:
         with self.lock:
             if source in {"copilot", "screen", "transcript", "meeting_chat"} and any(
                 existing.get("category") == category
-                and existing.get("text") == clean
+                and (existing.get("text") == clean or
+                     existing.get("recorded_text", existing.get("text")) == (recorded or clean))
                 and existing.get("meeting_id") == meeting_id
                 and (category != "INCOMING_QUESTION" or existing.get("anchor_at", "") == anchor_at)
                 and (source != "meeting_chat" or existing.get("speaker", "") == speaker)
@@ -864,7 +869,7 @@ class MeetingJournal:
             self._save()
         return item
 
-    def add_answer(self, answer: str, meeting_id: str, meeting: str, allowed_urls=None) -> None:
+    def add_answer(self, answer: str, meeting_id: str, meeting: str, allowed_urls=None, transcript=None) -> None:
         for category, text in parse_journal_blocks(answer):
             if category in {"INCOMING_QUESTION", "OPEN_QUESTION"}:
                 continue  # Meeting questions require captured speech, not a model label alone.
@@ -876,7 +881,8 @@ class MeetingJournal:
                 if category in {"SERVICE", "PRODUCT"} and allowed_urls is not None:
                     text = URL_RE.sub(lambda m: url if (url := safe_url(m[0])) in allowed_urls else "", text)
                     text = text.rstrip(" —–-:")
-                self.add(category, text, meeting_id, meeting, "copilot")
+                recorded = recorded_wording(text, transcript) if transcript and category in {"ASK", "FACT"} else ""
+                self.add(category, text, meeting_id, meeting, "copilot", recorded=recorded)
 
     def queue_sites(self, meeting_id: str, names: list[str]) -> None:
         if not site_meeting(meeting_id):
@@ -998,6 +1004,7 @@ class MeetingJournal:
                             quote, str(transcript.get("meeting_id") or ""),
                             str(transcript.get("meeting") or ""), "transcript",
                             evidence=quote, speaker=str(segment.get("speaker") or ""), anchor_at=anchor,
+                            recorded=recorded_wording(quote, transcript, segment),
                             reply=data.get("reply", "") if incoming else "", question=question,
                             answer=data.get("answer") or proof, answer_quote=proof)
             captured += int(item is not None)
@@ -1038,13 +1045,18 @@ class MeetingJournal:
             try:
                 if not target or status not in {"resolved", "clarify"} or not quote:
                     raise ValueError("invalid target, status or evidence")
+                # A corrected question is still the question, never evidence of its own answer.
+                original = target.get("recorded_text", target["text"])
+                shown = respell_segments(None, [{"text": original}], transcript.get("glossary", ()))[0]["text"]
+                if quote in _normal(target["text"]) or quote in _normal(shown):
+                    raise ValueError("unverified evidence")
                 if target.get("category") == "INCOMING_QUESTION":
                     if not self._owner_quote(transcript.get("segments", []), evidence, target.get("anchor_at")):
                         raise ValueError("no matching owner speech")
                 else:
                     chat_match = next((message for message in chat or [] if quote in
                                        _normal(str(message.get("text") or ""))), None)
-                    if len(quote) < 12 or (quote not in speech and not chat_match) or quote in _normal(target["text"]):
+                    if len(quote) < 12 or (quote not in speech and not chat_match):
                         raise ValueError("unverified evidence")
                     if chat_match:
                         evidence = f"Чат · {chat_match['sender']} · {chat_match.get('displayed_at') or 'время неизвестно'} · {chat_match['id']}: {evidence}"
@@ -3335,15 +3347,18 @@ def analysis_question(snap: dict, context: str) -> tuple[str, str]:
                   if item.get("category") in JOURNAL.ACTIONABLE
                   and item.get("status", "open") != "resolved"][:50]
     if live_items:
+        prior = [{"text": item["question"] if item.get("question") and item["question"] != item["text"]
+                  else item.get("recorded_text", item["text"])} for item in live_items]
+        shown = respell_segments(None, prior, snap.get("glossary", ()))
         question += (
             "\nОткрытые пункты реестра:\n" + "\n".join(
-                f"{item['id']} [{item['category']}]: {item.get('question') or item['text']}" for item in live_items
+                f"{item['id']} [{item['category']}]: {line['text']}" for item, line in zip(live_items, shown)
             ) + '\nЕсли есть прямой ответ/снятие риска или уточнение, добавь SIGNAL_UPDATE: '
             '{"id":"...","status":"resolved"|"clarify","evidence":"дословная цитата ответа из текущей стенограммы или чата","answer":"суть ответа"}. '
             "Для INCOMING_QUESTION учитывай только ответ самого пользователя после вопроса во всём окне, включая ранее прочитанные реплики. "
             "Закрывай только при явном ответе или снятии риска/возражения, не по догадке."
         )
-    question += extraction_rules(FACT_CHECKS.claims(snap["meeting_id"]))
+    question += extraction_rules(FACT_CHECKS.claims(snap["meeting_id"], snap.get("glossary")))
     if snap.get("live"):
         question += (
             "\nДля каждого явно названного в речи публичного стороннего продукта или сервиса запиши "
@@ -3497,7 +3512,7 @@ def apply_analysis(snap: dict, answer: str, chat: list[dict]) -> str:
     JOURNAL.capture_questions(snap, answer)
     FACT_CHECKS.add(snap, parse_claims(answer, {**snap, "meeting_chat": chat}))
     JOURNAL.add_answer(signal_answer, snap["meeting_id"], snap["meeting"],
-                       snap.get("observed_urls", ()) if live else None)
+                       snap.get("observed_urls", ()) if live else None, transcript=snap)
     if live and (names := spoken_products(snap, answer, chat)) and AI.web_search()[0]:
         JOURNAL.queue_sites(snap["meeting_id"], names)
     return signal_answer or "НЕТ НОВОГО СИГНАЛА"
@@ -3563,7 +3578,12 @@ def rebuild_state(meeting_id: str, detail: dict | None = None) -> dict:
 
 
 def live_spelling(snapshot, glossary):
-    snapshot["segments"] = respell_segments(None, snapshot["segments"], glossary)
+    # Keep only aliases actually applied to this analysis, even if Settings changes while the model runs.
+    snapshot["glossary"] = glossary
+    changes = {}
+    snapshot["segments"] = respell_segments(None, snapshot["segments"], glossary, changes=changes)
+    if changes:
+        snapshot["recorded_spellings"] = [{"name": heard, "mishearings": [name]} for heard, name in changes.values()]
     return snapshot
 
 
@@ -3599,7 +3619,8 @@ class AnnotationCache:
                 self.builds += 1
             # Translation backfill changes text metadata, never speaker attribution.
             if self.translated is None or self.translated.get("translation_revision", 0) != TRANSLATIONS.revision:
-                self.translated = live_spelling(TRANSLATIONS.annotate(self.value), glossary)
+                self.translated = TRANSLATIONS.annotate(self.value)
+                self.translated["segments"] = respell_segments(None, self.translated["segments"], glossary)
             return {**deepcopy(self.translated),
                     **{field: raw[field] for field in ("live", "latest_age_seconds", "refreshing", "error")}}
 
@@ -4178,7 +4199,11 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     ARCHIVE.lock.release()
                 if payload is None:
-                    self._json({"ok": False, "error": "not_found"}, HTTPStatus.NOT_FOUND)
+                    # MEETONTRACK-323: a 404 while the recorder is still saving must stay on After.
+                    detail = ARCHIVE.detail(meeting_id)
+                    discarded = detail and ARCHIVE._short_automatic(detail)
+                    AFTER_CACHE.pop(meeting_id, None)
+                    self._json({"ok": False, "error": "not_found"}, HTTPStatus.GONE if discarded else HTTPStatus.NOT_FOUND)
                 else:
                     AFTER_CACHE[meeting_id] = payload
                     self._json(payload)
@@ -4277,31 +4302,8 @@ class Handler(BaseHTTPRequestHandler):
                     "You are taking notes on a meeting from its transcript."))
                 # New recorders prepare once before splitting. Applying aliases twice can change a corrected name.
                 glossary = ARCHIVE.glossary if summary and payload.get("prepared") != "true" else None
-                if glossary and payload.get("phase") == "merge":
-                    prompt = glossary_hint(glossary) + prompt
-                elif glossary:
-                    if prompt.startswith("Transcript:\n"):  # TranscriptWriter.RenderMarkdown, including later chunks
-                        header, separator, body = prompt.partition("\n")
-                        label = r"\*\*\[\d+:\d\d(?::\d\d)?\] .+?:\*\* "
-                    else:
-                        header, separator, body = prompt.partition("\n\n---\n")
-                        label = r"[^:\n]{1,80}: "
-                    limit = 60_000  # Summarizer.maxCharsPerCall and SummaryChunker.Split
-                    lines = body.split("\n")
-                    speech = [{"index": i, "label": m[0], "text": line[m.end():]} for i, line in enumerate(lines)
-                              if (m := re.match(label, line))]
-                    for line in respell_segments(None, speech, glossary):
-                        lines[line["index"]] = line["label"] + line["text"]
-                    body = "\n".join(lines)
-                    if payload.get("phase") == "before_split" and "hint_tokens" in payload:
-                        budget = payload["hint_tokens"]
-                        if not isinstance(budget, str) or not budget.isdecimal() or len(budget) > 10:
-                            raise ValueError("Invalid request body")
-                        hint = glossary_hint(glossary, int(budget), measure=OllamaAdapter.tokens)
-                    else:
-                        room = limit if payload.get("phase") == "before_split" else limit - len(body)
-                        hint = glossary_hint(glossary, room)
-                    prompt = hint + header + separator + body
+                if glossary:
+                    prompt = prepare_summary(prompt, glossary, payload.get("phase"), payload.get("hint_tokens", ...))
                 # A separate path cannot accidentally run a provider on an older server.
                 if path.endswith("/prepare"):
                     return self._json({"ok": True, "text": prompt})
