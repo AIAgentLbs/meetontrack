@@ -56,6 +56,15 @@ struct CallWindowTests {
         #expect(CallWindow.parse(.meet, Node("AXWindow", "Inbox", children: [tree])).participants.isEmpty)
     }
 
+    @Test func meetKeepsUnusableTileInTheRoster() {
+        let window = CallWindow.parse(.meet, Node("AXWebArea", children: [
+            tile("Uma Pine (You)"), tile("Ira Moss"), tile("Rye 2", mark: "v5h6Xc"),
+        ]))
+        var timeline = CallSpeakers()
+        timeline.record(window, at: 750)
+        #expect(timeline.turns.isEmpty)
+    }
+
     @Test func meetSkipsLargeChatBeforeReadingTiles() throws {
         let chat = Node("AXGroup", "In-call messages", children: Array(
             repeating: Node("AXStaticText", "Chat text"), count: CallWindowReader.nodeLimit))

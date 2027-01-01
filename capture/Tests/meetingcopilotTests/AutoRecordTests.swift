@@ -131,7 +131,19 @@ struct AutoStopCountdownTests {
         #expect(stops == (automatic ? [scenario] : []))
     }
 
-    @Test(arguments: ["call-ended", "calendar-event-ended"])
+    @Test func windowCountdownNeedsAConfirmedMicRelease() {
+        var countdown = AutoStopCountdown()
+        let reasons = ["call-window-closed"]
+        #expect(countdown.update(reasons: reasons, now: start, micActive: true) == nil)
+        #expect(countdown.update(reasons: reasons, now: start.addingTimeInterval(5), micActive: nil) == nil)
+        #expect(countdown.update(reasons: reasons, now: start.addingTimeInterval(10), micActive: true) == nil)
+        #expect(countdown.update(reasons: reasons, now: start.addingTimeInterval(15), micActive: false) == nil)
+        let stop = countdown.update(reasons: [], now: start.addingTimeInterval(20), micActive: true)
+        #expect(stop?.reason == "call-window-closed")
+        #expect(stop?.elapsed == 20)
+    }
+
+    @Test(arguments: ["call-ended", "calendar-event-ended", "call-window-closed"])
     @MainActor
     func nextCallCutsCountdownShort(_ reason: String) throws {
         let root = FileManager.default.temporaryDirectory
@@ -161,6 +173,10 @@ struct AutoStopCountdownTests {
         }
         let quiet = calendar ? AutoRecordController.calendarEndQuiet : settings.stopDelay
         clock = first.startedAt.addingTimeInterval(settings.minDuration + quiet + 1)
+        if reason == "call-window-closed" {
+            first.callWindow.end.observe(.seen, at: clock.addingTimeInterval(-9))
+            for i in -8...0 { first.callWindow.end.observe(.missing, at: clock.addingTimeInterval(Double(i))) }
+        }
         controller.tick()
         #expect(controller.countdown.pending?.reason == reason)
         active = true
@@ -465,6 +481,17 @@ struct AutoRecordTests {
         #expect(AutoRecordController.shouldDiscard(
             trigger: .micActivity, reason: "call-ended",
             duration: minimum - 1, settings: settings, countdownElapsed: AutoStopCountdown.duration))
+    }
+
+    @Test(arguments: [5.0, 120.0])
+    func windowStopSubtractsActualWait(_ elapsed: TimeInterval) {
+        let minimum = settings.minDuration + 8 + elapsed
+        #expect(AutoRecordController.shouldDiscard(
+            trigger: .micActivity, reason: "call-window-closed", duration: minimum - 1,
+            settings: settings, countdownElapsed: elapsed))
+        #expect(!AutoRecordController.shouldDiscard(
+            trigger: .micActivity, reason: "call-window-closed", duration: minimum,
+            settings: settings, countdownElapsed: elapsed))
     }
 
     /// "app-quit" and "max-duration" say only that we stopped the recording,

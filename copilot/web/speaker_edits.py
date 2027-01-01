@@ -221,6 +221,8 @@ class SpeakerEdits:
             identity, label = base_speaker(segment)
             if segment.get("speaker_confidence") == "call-window" and segment.get("voice_id") in names:
                 identity = segment["voice_id"]  # An earlier hand rename of this voice still wins.
+            elif "unnamed-" + identity in names:
+                identity = "unnamed-" + identity
             segment["segment_id"] = key
             target = identity
             labels.setdefault(target, label if target == identity else "Собеседник")
@@ -251,10 +253,14 @@ class SpeakerEdits:
             annotated = self._editing_snapshot(snapshot)
             if speaker_id == "unassigned" or speaker_id not in {p["id"] for p in annotated.get("speakers", [])}:
                 raise ValueError("Выберите спикера. Неразмеченные реплики сначала нужно распределить")
-            annotated["speaker_names"][speaker_id] = name
+            # A voice shared with window speakers only represents the remaining turns here.
+            shared = any(s.get("voice_id") == speaker_id and s["speaker_id"].startswith("named-")
+                         for s in annotated["segments"])
+            target = "unnamed-" + speaker_id if shared else speaker_id
+            annotated["speaker_names"][target] = name
             for segment in annotated["segments"]:
                 if segment["speaker_id"] == speaker_id:
-                    segment.update(speaker=name, speaker_label=name,
+                    segment.update(speaker_id=target, speaker=name, speaker_label=name,
                                    speaker_identity="manual", speaker_confidence="manual")
             self._write(meeting_id, annotated)
             return self.annotate(annotated)

@@ -46,11 +46,17 @@ struct CallWindow {
 
     private(set) var participants: [String] = []
     private(set) var speaking: [String] = []
+    private(set) var unnamedCount = 0
+    private(set) var unnamedSpeaking = false
     private(set) var me: String?
     private(set) var byMute = false
 
     private mutating func add(_ name: String, talking: Bool = false, mine: Bool = false, listed: Bool = true) {
-        guard Self.valid(name) else { return }
+        guard Self.valid(name) else {
+            if listed { unnamedCount += 1 }
+            if talking { unnamedSpeaking = true }
+            return
+        }
         if listed, !participants.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
             participants.append(name)
         }
@@ -82,6 +88,7 @@ struct CallWindow {
             let inCall = root.contains { $0.callControl }
             var muted: [String: Bool]? = [:]
             result.teams(root, inCall: inCall, muted: &muted)
+            guard result.unnamedCount == 0 else { break }
             let others = result.participants.filter { $0 != result.me }
             if inCall, result.speaking.isEmpty, root.contains({
                 ["hold-button", "transfer-button", "consultative-transfer-button"].contains($0.id)
@@ -172,8 +179,8 @@ struct CallWindow {
 
     private static func meetName(_ text: String) -> String? {
         let name = text.removing(#"\s*\((?:presenting|presentation|you)[^)]*\)$"#)
-        guard valid(name), !meetWords.contains(name.lowercased()),
-              !name.matches(#"^[a-z]{3}-[a-z]{4}-[a-z]{3}$|says in chat|⌘|\.\.|\s[-–—|]\s"#) else { return nil }
+        guard !name.isEmpty, !meetWords.contains(name.lowercased()),
+              !name.matches(#"^\d{1,2}:\d{2}$|^[a-z]{3}-[a-z]{4}-[a-z]{3}$|says in chat|⌘|\.\.|\s[-–—|]\s"#) else { return nil }
         let words = name.split(whereSeparator: \.isWhitespace)
         if words.count > 5 || (words.count > 1 && words.contains {
             $0.first?.isLowercase == true && !particles.contains(String($0))

@@ -31,15 +31,16 @@ struct CallSpeakers: Sendable {
         if let me = reading.me { owners.insert(Self.key(me)) }
         let people = reading.participants
         // A shrinking stage can hide someone with an open microphone.
-        lastSeen[people.count] = start
+        let count = people.count + reading.unnamedCount
+        lastSeen[count] = start
         lastSeen = lastSeen.filter { start - $0.value < 60_000 }
-        let shrank = lastSeen.keys.contains { $0 > people.count }
-        if reading.byMute && shrank { return }
+        let shrank = lastSeen.keys.contains { $0 > count }
+        if reading.unnamedSpeaking || (reading.byMute && shrank) { return }
         let others = reading.speaking.filter { !owners.contains(Self.key($0)) }
         let name: String
         if others.count == 1 {
             name = others[0]
-        } else if others.isEmpty, people.count == 2, !shrank,
+        } else if others.isEmpty, count == 2, !shrank,
                   people.filter({ owners.contains(Self.key($0)) }).count == 1,
                   let other = people.first(where: { !owners.contains(Self.key($0)) }) {
             name = other

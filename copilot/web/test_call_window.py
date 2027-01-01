@@ -90,6 +90,50 @@ class CallWindowTests(unittest.TestCase):
         current = self.archive.annotate_speakers(self.payload)
         self.assertEqual([s["speaker_label"] for s in current["segments"]], ["Typed", "Typed"])
 
+        # Reverse the order: once the editor shows three speakers, each rename is local.
+        for order in ((2, 0), (0, 2)):
+            with self.subTest(order=order):
+                mixed = dict(self.payload, meeting_id=f"mixed-{order[0]}",
+                             segments=self.payload["segments"] + earlier["segments"])
+                self.archive.sync_transcript(mixed)
+                expected = ["Ira Moss", "Uma Pine", "Собеседник 1"]
+                for index in order:
+                    shown = self.archive.annotate_speakers(mixed)
+                    target = shown["segments"][index]["speaker_id"]
+                    expected[index] = "Linn Vale" if index == 2 else "Rye Ash"
+                    edited = self.archive.speaker_edits.rename(mixed, target, expected[index])
+                    self.assertEqual(len(edited["speakers"]), 3)
+                    refreshed = self.archive.annotate_speakers(mixed)
+                    self.assertEqual([s["speaker_label"] for s in refreshed["segments"]], expected)
+                later = dict(earlier["segments"][0], timestamp="2026-10-16T09:00:10Z")
+                fresh = self.archive.annotate_speakers(dict(mixed, segments=self.payload["segments"] + [later]))
+                self.assertEqual([s["speaker_label"] for s in fresh["segments"]], expected)
+
+    def test_final_window_name_can_change_and_be_cleared_on_identical_lines(self):
+        recording = self.root / "recordings" / "sample"
+        recording.mkdir(parents=True)
+        (recording / "meta.json").write_text(json.dumps({"started": self.start}))
+        (recording / "transcript.json").write_text(json.dumps({"engine": "test", "segments": [
+            {"speaker": "them", "start_ms": i * 1000, "end_ms": i * 1000 + 500, "text": "Test words"}
+            for i in range(2)]}))
+        final = dict(self.payload, recording_dir=str(recording), status="finished")
+        names = {"speakers": {}, "callWindowLines": {"them:0:500": "Linn Vale", "them:1000:1500": "Uma Pine"}}
+        path = recording / "speakers.json"
+        path.write_text(json.dumps(names))
+        final["segments"] = canonical_segments(final)
+        final["segments"][0]["speaker"] = "Ira Moss"
+        final["segments"][1]["speaker_confidence"] = "calendar-one-on-one"
+        self.archive.sync_transcript(final)
+        self.assertTrue(self.archive.import_final_transcript(final))
+        lines = self.archive.detail("sample")["transcript"]
+        self.assertEqual([s.get("speaker") for s in lines], ["Linn Vale", "Uma Pine"])
+        names["speakers"]["them"] = {"name": None, "source": "manual"}
+        path.write_text(json.dumps(names))
+        self.assertTrue(self.archive.import_final_transcript(dict(final, segments=lines)))
+        lines = self.archive.detail("sample")["transcript"]
+        self.assertEqual([s.get("speaker") for s in lines], [None, "Uma Pine"])
+        self.assertEqual(lines[1]["speaker_confidence"], "calendar-one-on-one")
+
     def test_window_names_reach_model_and_report_per_line(self):
         live = self.archive.annotate_speakers(self.frames.annotate(self.payload))
         first, second = live["segments"]

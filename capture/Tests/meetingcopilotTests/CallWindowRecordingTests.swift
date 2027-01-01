@@ -43,6 +43,17 @@ struct CallWindowRecordingTests {
         #expect(timeline.turns.last?.name == "Ira Moss")
     }
 
+    @Test func unusableParticipantBlocksFallbackAndAmbiguousSpeech() {
+        var timeline = CallSpeakers(owners: ["Uma Pine"])
+        let names = ["Uma Pine", "Ira Moss", "Rye 2"]
+        timeline.record(zoom(names, active: []), at: 750)
+        timeline.record(zoom(names, active: ["Rye 2", "Ira Moss"]), at: 1_750)
+        timeline.record(zoom(Array(names.prefix(2)), active: []), at: 2_750)
+        #expect(timeline.turns.isEmpty)
+        timeline.record(zoom(names, active: ["Ira Moss"]), at: 3_750)
+        #expect(timeline.turns.last?.name == "Ira Moss")
+    }
+
     @Test func teamsSingleOpenMicNeedsTheWholeStage() {
         func stage(_ muted: [String]) -> CallWindow {
             let tiles = muted.map { Node("AXMenuItem", "\($0), Muted, Has context menu") }
@@ -51,6 +62,7 @@ struct CallWindowRecordingTests {
                 Node("AXMenuItem", "Uma Pine, Unmuted, Has context menu"),
             ]))
         }
+        #expect(stage(["Ira Moss", "Rye 2"]).speaking.isEmpty)
         var timeline = CallSpeakers()
         timeline.record(stage(["Ira Moss", "Лия Мирная"]), at: 750)
         timeline.record(stage(["Ira Moss"]), at: 1_750)
@@ -81,6 +93,39 @@ struct CallWindowRecordingTests {
         #expect(CallWindowReader.service(bundle: "com.google.Chrome", title: "Inbox", id: "") == nil)
         #expect(CallWindowReader.service(bundle: "com.google.Chrome", title: "Meet - abc-defg-hij", id: "") == .meet)
         #expect(CallWindowReader.service(bundle: "com.google.Chrome", title: "Sync | Microsoft Teams", id: "") == .teams)
+    }
+
+    @Test func movedTabReopensDiscoveryOnlyWhenOldWindowIsGone() {
+        let list = ["Inbox", "Meet - abc-defg-hij"]
+        let hidden = CallWindowReader.windowsToRead(list, matches: { $0 == "Old" }, stillAlive: { true })
+        #expect(hidden == nil)
+        let moved = CallWindowReader.windowsToRead(list, matches: { $0 == "Old" }, stillAlive: { false })
+        #expect(moved?.bound == false)
+        #expect(moved?.windows == list)
+        let bound = CallWindowReader.windowsToRead(list, matches: { $0 == list[1] }, stillAlive: { true })
+        #expect(bound?.bound == true)
+        #expect(bound?.windows == [list[1]])
+    }
+
+    @Test @MainActor func disablingClearsTurnsAndReenablingStartsEmpty() throws {
+        let monitor = CallWindowMonitor()
+        let apps = ["test.Browser"]
+        monitor.begin(families: apps, enabled: true)
+        defer { monitor.stop() }
+        let now = Date()
+        monitor.observe(.init(presence: .seen, reading: zoom(["Ira Moss"], active: ["Ira Moss"])), at: now)
+        monitor.update(families: apps, enabled: true, paused: true)
+        #expect(monitor.speakers.turns.count == 1)
+        monitor.update(families: apps, enabled: false)
+        #expect(monitor.speakers.turns.isEmpty)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try monitor.save(to: dir, audioStart: now)
+        #expect(SpeakerNames.read(from: dir) == nil)
+        monitor.update(families: apps, enabled: true)
+        monitor.observe(.init(presence: .seen, reading: zoom(["Uma Pine"], active: ["Uma Pine"])), at: now.addingTimeInterval(5))
+        #expect(monitor.speakers.turns.map(\.name) == ["Uma Pine"])
     }
 
     @Test func treeRequestsRestoreOnlyOurChanges() {
@@ -150,12 +195,30 @@ struct CallWindowRecordingTests {
         controller.tick()
         #expect((controller.countdown.pending != nil) == (trigger != .manual))
         #expect(stops.isEmpty)
+        session.noteLiveMicSpeech("Hello", now: clock)
+        controller.tick()
+        #expect(controller.countdown.pending == nil)
+        for _ in 0..<8 {
+            clock.addTimeInterval(1)
+            session.callWindow.end.observe(.missing, at: clock)
+        }
+        controller.tick()
         for _ in 0..<120 {
             clock.addTimeInterval(1)
             session.callWindow.end.observe(.missing, at: clock)
         }
         controller.tick()
         #expect(stops == (trigger == .manual ? [] : ["call-window-closed"]))
+    }
+
+    @Test func missingWindowRequiresQuietOnBothSides() {
+        var end = CallWindowEnd()
+        end.observe(.seen, at: start)
+        for i in 1...9 { end.observe(.missing, at: start.addingTimeInterval(Double(i))) }
+        let now = start.addingTimeInterval(9)
+        #expect(end.ended(at: now))
+        #expect(!end.ended(at: now, lastSystemSoundAt: now.addingTimeInterval(-1)))
+        #expect(!end.ended(at: now, lastMicSpeechAt: now))
     }
 
     @Test func liveAndSavedTurnsRespectCorrections() async throws {

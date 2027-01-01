@@ -141,6 +141,11 @@ struct CallWindowReader {
         return all.filter { $0[kCGWindowOwnerPID as String] as? pid_t == pid }
     }
 
+    private func targetAlive() throws -> Bool {
+        guard let target else { return false }
+        return try windows(target.pid).contains { $0[kCGWindowNumber as String] as? CGWindowID == target.number }
+    }
+
     private func number(_ window: AXUIElement, pid: pid_t) throws -> CGWindowID? {
         guard let position = try attribute(window, kAXPositionAttribute),
               let size = try attribute(window, kAXSizeAttribute),
@@ -166,6 +171,14 @@ struct CallWindowReader {
         } catch { return Observation() }
     }
 
+    // AX can omit a window on another Space. Only search its app again after it really closed.
+    static func windowsToRead<Window>(_ list: [Window], matches: (Window) -> Bool,
+                                      stillAlive: () throws -> Bool) rethrows -> (windows: [Window], bound: Bool)? {
+        if let window = list.first(where: matches) { return ([window], true) }
+        if try stillAlive() { return nil }
+        return (list, false)
+    }
+
     private mutating func scan(families: [String]) throws -> Observation {
         var remaining = Self.nodeLimit
         let ids = ["us.zoom.xos", "com.microsoft.teams2", "com.microsoft.teams"] + MicActivityMonitor.browsers
@@ -189,13 +202,15 @@ struct CallWindowReader {
             if teams { try askTree(root, app: app) }
             guard let list = try attribute(root, kAXWindowsAttribute) as? [AXUIElement],
                   list.count <= 32 else { return Observation() }
+            guard let search = try Self.windowsToRead(list, matches: { window in
+                target.map { CFEqual(window, $0.window) } ?? false
+            }, stillAlive: targetAlive) else { return Observation(presence: .outOfSight) }
             var candidate: (AXUIElement, CallWindow)?
-            for window in list {
-                if let target, !CFEqual(window, target.window) { continue }
+            for window in search.windows {
                 let title = try attribute(window, kAXTitleAttribute) as? String ?? ""
                 let id = try attribute(window, kAXIdentifierAttribute) as? String ?? ""
                 guard let service = Self.service(bundle: bundle, title: title, id: id) else {
-                    if target != nil { return Observation(presence: .outOfSight) }
+                    if search.bound { return Observation(presence: .outOfSight) }
                     continue
                 }
                 guard try attribute(window, kAXMinimizedAttribute) as? Bool == false else {
@@ -209,11 +224,11 @@ struct CallWindowReader {
                 }
                 let node = try Self.tree(window, service: service, remaining: &remaining, read: copyNode)
                 if service == .teams && !node.contains({ $0.callControl }) {
-                    if target != nil { return Observation(presence: .outOfSight) }
+                    if search.bound { return Observation(presence: .outOfSight) }
                     continue
                 }
                 let reading = CallWindow.parse(service, node)
-                if target != nil { return Observation(presence: .seen, reading: reading) }
+                if search.bound { return Observation(presence: .seen, reading: reading) }
                 guard !reading.participants.isEmpty || !reading.speaking.isEmpty else { continue }
                 guard candidate == nil else { return Observation() }
                 candidate = (window, reading)
@@ -221,19 +236,19 @@ struct CallWindowReader {
             if let (window, reading) = candidate {
                 if !reading.participants.isEmpty, let number = try number(window, pid: pid) {
                     target = Target(pid: pid, number: number, window: window)
+                    return Observation(presence: .seen, reading: reading)
                 }
-                return Observation(presence: target == nil ? .unreadable : .seen, reading: reading)
+                return Observation(reading: reading)
             }
+            return Observation(presence: target == nil ? .unreadable : .missing)
         }
-        guard let target else { return Observation() }
-        // A tab switch, a popup, minimisation and a Space change all leave the window alive.
-        let alive = try windows(target.pid).contains { $0[kCGWindowNumber as String] as? CGWindowID == target.number }
-        return Observation(presence: alive ? .outOfSight : .missing)
+        return Observation(presence: try targetAlive() ? .outOfSight : .missing)
     }
 }
 
 /// Absence needs consecutive, fresh observations from the same recording.
 struct CallWindowEnd {
+    static let absence: TimeInterval = 8
     private var seen = false
     private var firstMissing: Date?
     private var lastMissing: Date?
@@ -249,9 +264,10 @@ struct CallWindowEnd {
         lastMissing = now
     }
 
-    func ended(at now: Date) -> Bool {
+    func ended(at now: Date, lastSystemSoundAt: Date? = nil, lastMicSpeechAt: Date? = nil) -> Bool {
         guard let firstMissing, let lastMissing else { return false }
-        return lastMissing.timeIntervalSince(firstMissing) >= 8 && now.timeIntervalSince(lastMissing) <= 2
+        let quietSince = max(firstMissing, lastSystemSoundAt ?? firstMissing, lastMicSpeechAt ?? firstMissing)
+        return lastMissing.timeIntervalSince(quietSince) >= Self.absence && now.timeIntervalSince(lastMissing) <= 2
     }
 }
 
@@ -271,9 +287,14 @@ final class CallWindowMonitor {
         update(families: families, enabled: enabled)
     }
 
-    func update(families: [String], enabled: Bool) {
+    func update(families: [String], enabled: Bool, paused: Bool = false) {
         guard let origin else { return }
         guard enabled else {
+            stop()
+            speakers = CallSpeakers()
+            return
+        }
+        if paused {
             stop()
             speakers.record(nil, at: Int(Date().timeIntervalSince(origin) * 1000))
             return
@@ -302,14 +323,19 @@ final class CallWindowMonitor {
                 guard !Task.isCancelled, let self else { return }
                 // Quit can wait for cleanup on the main thread. The worker must never wait for it.
                 Task { @MainActor in
-                    guard self.worker?.finished === finished, let origin = self.origin else { return }
-                    self.end.observe(result.presence, at: now)
-                    self.speakers.record(result.reading, at: Int(now.timeIntervalSince(origin) * 1000))
+                    guard self.worker?.finished === finished else { return }
+                    self.observe(result, at: now)
                 }
                 try? await Task.sleep(for: .milliseconds(400))
             }
         }
         worker = (task, finished)
+    }
+
+    func observe(_ result: CallWindowReader.Observation, at now: Date) {
+        guard let origin else { return }
+        end.observe(result.presence, at: now)
+        speakers.record(result.reading, at: Int(now.timeIntervalSince(origin) * 1000))
     }
 
     static func finishForTermination() {

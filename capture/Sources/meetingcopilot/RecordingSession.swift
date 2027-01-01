@@ -41,7 +41,8 @@ final class RecordingSession {
     let callWindow = CallWindowMonitor()
 
     func updateCallWindow() {
-        callWindow.update(families: tapFamilies, enabled: !stopped && !isPaused && Config.readCallWindow())
+        guard !stopped else { return }
+        callWindow.update(families: tapFamilies, enabled: Config.readCallWindow(), paused: isPaused)
     }
 
     var title: String? { context.title }
@@ -365,7 +366,7 @@ final class RecordingSession {
 
     /// Stop both tracks, write meta.json, and drop the in-progress manifest.
     @discardableResult
-    func stop(reason: String = "manual", meetingID: String? = nil) -> Bool {
+    func stop(reason: String = "manual", meetingID: String? = nil, countdownElapsed: TimeInterval = 0) -> Bool {
         callWindow.stop()
         stallWatchdog?.invalidate()
         stallWatchdog = nil
@@ -422,6 +423,7 @@ final class RecordingSession {
         ]
         // Only a new, clean stop can bind the recording to its archive entry (MEETONTRACK-202).
         if let meetingID { meta["meeting_id"] = meetingID }
+        if reason == "call-window-closed" { meta["countdown_elapsed_seconds"] = Int(countdownElapsed) }
         if let title { meta["title"] = title }
         meta.merge(context.metaFields) { current, _ in current }
         if pausedFor > 0 { meta["paused_seconds"] = Int(pausedFor) }
