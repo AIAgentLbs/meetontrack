@@ -88,7 +88,8 @@ def account_info(url, data):
     if not status["features"]["transcription"]:
         limit = status["limits"]["transcription_seconds"]
         used = status["usage"]["transcription_seconds"]
-        status["reason"] = "hours_used" if limit is not None and used >= limit else "plan_inactive"
+        exhausted = data["plan"].get("active", True) and limit is not None and used >= limit
+        status["reason"] = "hours_used" if exhausted else "plan_inactive"
     expire(status)
     return identity, status
 

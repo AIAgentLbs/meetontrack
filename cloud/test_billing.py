@@ -334,7 +334,7 @@ class BillingTest(unittest.TestCase):
     def test_idle_maintenance_cancels_and_reconciles(self):
         self.purchase()
         self.item["current_period_end"] = self.now + 30 * 86400
-        with patch("time.time", return_value=self.now + 3601):
+        with patch("time.time", return_value=int(time.time()) + 3601):
             self.restart()
             with sqlite3.connect(self.path) as db:
                 self.assertEqual(db.execute("SELECT subscription FROM billing").fetchone(), ("sub_one",))
