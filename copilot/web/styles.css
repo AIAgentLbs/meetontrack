@@ -1852,6 +1852,21 @@ textarea::placeholder {
 @media (max-width: 600px) { .google-search-form input { font-size: 16px; } }
 #ai-settings, #updates-settings, #language-settings, #owner-name-settings, #ai-apps-settings, #markdown-settings, #kb-settings { padding: 16px 22px; font-size: 14px; line-height: 1.5; }
 #ai-settings h3, #updates-settings h3, #language-settings h3, #owner-name-settings h3, #ai-apps-settings h3, #markdown-settings h3, #kb-settings h3 { margin: 0 0 8px; }
+#glossary { font-size: 14px; line-height: 1.5; padding: 16px 22px; }
+#glossary h3, #glossary p { margin: 0 0 8px; }
+#glossary [role="status"]:not(:empty) { margin-top: 8px; }
+.glossary-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) auto; gap: 12px; align-items: start; }
+#glossary .glossary-row label { display: grid; gap: 4px; margin: 0; min-width: 0; }
+#glossary input, #glossary textarea, #glossary button { min-height: 44px; margin: 0; }
+#glossary textarea { width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-strong); color: inherit; font: inherit; resize: vertical; }
+#glossary .glossary-row button { margin-top: 25px; }
+.glossary-row + .glossary-row { margin-top: 12px; }
+@media (max-width: 640px) {
+  .glossary-row { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+  .glossary-row label:last-of-type { grid-column: 1 / -1; }
+  .glossary-row button { grid-area: 1 / 2; }
+  #glossary input, #glossary textarea { font-size: 16px; }
+}
 #language-settings select { min-height: 44px; }
 #owner-name { min-height: 44px; width: min(100%, 24rem); padding: 0 10px; font: inherit; border: 1px solid var(--line, #c9c4b8); border-radius: 6px; }
 #owner-name-settings p { max-width: 70ch; }

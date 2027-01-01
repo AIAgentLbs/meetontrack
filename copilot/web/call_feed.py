@@ -67,11 +67,14 @@ def heard_question(segments: list[dict], journal: list[dict], *, analysed_until:
             continue
         if now - at > HEARD_FOR:
             return None  # segments are in time order: every older question is older still
-        words = f" {_words(text)} "
+        # Compare displayed with displayed and recorded with recorded, even after an edit.
+        versions = [(f" {_words(text)} ", "text")]
+        if "original_text" in segment or any("recorded_text" in item for item in journal):
+            versions.append((f" {_words(segment.get('original_text', text))} ", "recorded_text"))
         if any(item.get("category") in {"INCOMING_QUESTION", "OPEN_QUESTION"}
-               and (captured := f" {_words(item.get('text'))} ").strip()
+               and (captured := f" {_words(item.get(field, item.get('text')))} ").strip()
                and (captured in words or words in captured)  # whole words: spaces on both ends
-               for item in journal):
+               for words, field in versions for item in journal):
             return None
         seen = _seconds(analysed_until) if analysed_until else None
         if seen is not None and seen >= at and not busy:

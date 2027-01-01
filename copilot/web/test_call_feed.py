@@ -43,6 +43,12 @@ class HeardQuestionTests(unittest.TestCase):
         self.assertIsNone(heard([segment()], [{"category": "OPEN_QUESTION", "text": QUESTION}]))
         self.assertIsNotNone(heard([segment()], [{"category": "INCOMING_QUESTION", "text": "?"}]))
 
+    def test_spelling_change_does_not_reoffer_a_captured_question(self):
+        raw = "When does zel map ship?"
+        line = segment("When does Zelmora ship?", original_text=raw)
+        for item in ({"text": raw}, {"text": "When does Zelmap ship?", "recorded_text": raw}):
+            self.assertIsNone(heard([line], [{"category": "INCOMING_QUESTION", **item}], busy=True))
+
     def test_word_match_is_whole_words(self):
         # "budge" sits inside "budget": not the same words, so the question still waits.
         part = {"category": "INCOMING_QUESTION", "text": "What budge?"}
