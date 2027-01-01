@@ -37,7 +37,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
       const request = route.request(), url = new URL(request.url());
       if (url.pathname.startsWith('/api/')) {
         if (request.method() === 'POST') writes.push(url.pathname);
-        if (url.pathname === '/api/state') return route.fulfill({json: payload});
+        if (url.pathname === '/api/state') return route.fulfill({json: {...payload, delivery: delivery()}});
         if (url.pathname === '/api/library/ask') return route.fulfill({json: {ok: true, empty: false, model: 'm',
           answer: 'The pilot starts with **Alice** [1].', sources: [{n: 1, meeting_id: 'past', title: 'Integration pilot',
             started_at: '2026-10-16T10:00:00Z', kind: 'transcript', offset_seconds: 65}]}});

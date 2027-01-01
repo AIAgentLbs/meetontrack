@@ -240,7 +240,7 @@ def after_payload(archive, meeting_id: str, settings: dict, now: float) -> dict 
     from delivery_settings import enabled
 
     detail, ready = archive.after_detail(meeting_id)
-    if detail is None:
+    if detail is None or archive._short_automatic(detail):
         return None
     identity = _safe(str(detail.get("meeting_id") or meeting_id))
     report = detail.get("report") if isinstance(detail.get("report"), dict) else {}

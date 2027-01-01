@@ -4196,7 +4196,11 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     ARCHIVE.lock.release()
                 if payload is None:
-                    self._json({"ok": False, "error": "not_found"}, HTTPStatus.NOT_FOUND)
+                    # MEETONTRACK-323: a 404 while the recorder is still saving must stay on After.
+                    detail = ARCHIVE.detail(meeting_id)
+                    discarded = detail and ARCHIVE._short_automatic(detail)
+                    AFTER_CACHE.pop(meeting_id, None)
+                    self._json({"ok": False, "error": "not_found"}, HTTPStatus.GONE if discarded else HTTPStatus.NOT_FOUND)
                 else:
                     AFTER_CACHE[meeting_id] = payload
                     self._json(payload)
