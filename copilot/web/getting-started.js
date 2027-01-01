@@ -132,12 +132,12 @@
       else if (found.plan === "API key") box.append(keyForm(draft.provider, found.label, true));
       ready = Boolean(model) && (!model.efforts.length || draft.effort) && (!model.speeds.length || draft.speed);
     }
-    const save = node("button", t("common.save")); save.type = "button"; save.className = "quiet-button"; save.disabled = !ready;
+    const save = node("button", word("Save", "Сохранить")); save.type = "button"; save.className = "quiet-button"; save.disabled = !ready;
     save.addEventListener("click", async () => {
       save.disabled = true;
       const payload = {choice: draft};
       if (windowsRecorder) payload.windows_recorder = true;
-      try {await api("/api/ai/choice", payload); await loadAI(true); $("ai-choice-message").textContent = t("common.saved");}
+      try {await api("/api/ai/choice", payload); await loadAI(true); $("ai-choice-message").textContent = word("Saved.", "Сохранено.");}
       catch (error) {$("ai-choice-message").textContent = plainError(error); redraw();}
     });
     box.append(save);

@@ -281,7 +281,7 @@ const translations = {
     "owner.label": "Ваше имя",
     "common.save": "Сохранить",
     "common.saved": "Сохранено.",
-    "glossary.heading": "Словарь имён и названий",
+    "glossary.heading": "Словарь имен и названий",
     "glossary.name": "Имя или название",
     "glossary.mishearings": "Ошибочные варианты распознавания",
     "glossary.add": "Добавить имя или название",
