@@ -152,6 +152,7 @@ struct CallWindowRecordingTests {
         ask("on", manual: true, app: "app")
         ask("unreadable", manual: nil, enhanced: false, app: "app")
         ask("failed", manual: false, app: "app", success: false)
+        ask("failed", manual: false, app: "app")
         ask("browser", manual: nil, enhanced: false)
         requests.reset()
         requests.reset()
@@ -159,11 +160,12 @@ struct CallWindowRecordingTests {
             "app AXManualAccessibility true", "app AXEnhancedUserInterface true",
             "closed AXManualAccessibility true", "window AXManualAccessibility true",
             "unknown AXManualAccessibility true", "unreadable AXManualAccessibility true",
-            "failed AXManualAccessibility true",
+            "failed AXManualAccessibility true", "failed AXManualAccessibility true",
             "browser AXManualAccessibility true", "browser AXEnhancedUserInterface true",
             "app AXManualAccessibility false", "app AXEnhancedUserInterface false",
             "closed AXManualAccessibility false", "window AXManualAccessibility false",
             "unknown AXManualAccessibility false", "unreadable AXManualAccessibility false",
+            "failed AXManualAccessibility false",
             "browser AXManualAccessibility false", "browser AXEnhancedUserInterface false",
         ])
         writes.removeAll()

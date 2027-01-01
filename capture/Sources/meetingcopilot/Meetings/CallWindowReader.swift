@@ -15,22 +15,25 @@ struct CallTreeRequests {
                       set: @escaping (String, Bool) -> Bool) {
         // Windows can change between scans. Never own more writes than we can undo at quit.
         guard restore.count < 33, !asked.contains(where: { CFEqual($0, element) }) else { return }
-        asked.append(element)
         // A window may not report the mode its app already has on.
         if let app, alreadyOn.contains(where: { CFEqual($0, app) }) { return }
         // Electron routes both app attributes to the same screen-reader mode. Read both before writing.
         let enhanced = app == nil ? read(Self.enhanced) : nil
         guard read(Self.manual) != true, enhanced != true else {
+            asked.append(element)
             alreadyOn.append(element)
             return
         }
         // Apps that accept the manual switch may not let it be read. Without it Teams shows no controls.
+        // A request that failed is tried again on the next pass.
+        let owned = restore.count
         if set(Self.manual, true) {
             restore.append { _ = set(Self.manual, false) }
         }
         if enhanced == false, set(Self.enhanced, true) {
             restore.append { _ = set(Self.enhanced, false) }
         }
+        if restore.count > owned { asked.append(element) }
     }
 
     mutating func reset() {
