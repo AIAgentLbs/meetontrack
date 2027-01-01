@@ -320,17 +320,41 @@ enum PostProcessor {
     /// the transcript out from under a run in flight is how a summarizer ends
     /// up reading a file that no longer exists, and the run it would have
     /// interrupted is producing the very transcript being asked for.
-    static func markForRetranscription(_ dir: URL) {
+    @discardableResult
+    static func markForRetranscription(_ dir: URL) -> Bool {
         guard !SessionClaim.isHeld(dir) else {
             appendSessionLog(
                 "not clearing for re-transcription — another meetingcopilot has this session", to: dir)
-            return
+            return false
         }
 
         let fm = FileManager.default
-        for file in ["transcript.json", "transcript.md", SpeakerNames.file] {
-            try? fm.removeItem(at: dir.appendingPathComponent(file))
+        let file = dir.appendingPathComponent(SpeakerNames.file)
+        var previous: Data?
+        do {
+            // Atomically keep the observations before removing the queue's completion marker.
+            if fm.fileExists(atPath: file.path) {
+                // A failed read stops here. Only a damaged file is dropped.
+                let data = try Data(contentsOf: file)
+                previous = data
+                if let turns = (try? JSONDecoder().decode(SpeakerNames.self, from: data))?.pendingTurns {
+                    var observations = SpeakerNames()
+                    observations.pendingTurns = turns
+                    observations.windowOnly = true
+                    try observations.write(to: dir)
+                } else {
+                    try fm.removeItem(at: file)
+                }
+            }
+            let transcript = dir.appendingPathComponent("transcript.json")
+            if fm.fileExists(atPath: transcript.path) { try fm.removeItem(at: transcript) }
+        } catch {
+            // The old transcript is still there, so its names must be too.
+            try? previous?.write(to: file, options: .atomic)
+            appendSessionLog("not clearing for re-transcription: \(error)", to: dir)
+            return false
         }
+        try? fm.removeItem(at: dir.appendingPathComponent("transcript.md"))
         SessionState.update(dir, with: [
             SessionState.Key.transcriptionFailed: nil,
             SessionState.Key.transcriptionAttempts: nil,
@@ -339,6 +363,7 @@ enum PostProcessor {
             SessionState.Key.summaryStatus: nil,
         ])
         appendSessionLog("queued for re-transcription", to: dir)
+        return true
     }
 
     /// Put a name to a label by hand, and re-render the transcript against it.

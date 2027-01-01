@@ -74,7 +74,7 @@ struct CallWindow {
         return words.count <= 6 && !words.contains { $0.hasSuffix(".") && $0.count > 3 }
     }
 
-    static func parse(_ service: Service, _ root: Node) -> CallWindow {
+    static func parse(_ service: Service, _ root: Node, bound: Bool = false) -> CallWindow {
         var result = CallWindow()
         switch service {
         case .zoom: result.zoom(root)
@@ -84,6 +84,10 @@ struct CallWindow {
             let skip = title.replacingOccurrences(of: #"\s+[-–—]\s+"#, with: " - ", options: .regularExpression)
                 .components(separatedBy: " - ").map { $0.lowercased() }
             result.meet(root, skip: skip)
+            // A title and name alone can be a team page. Controls can hide after binding.
+            if !bound, result.speaking.isEmpty, !result.unnamedSpeaking, !root.contains({ $0.callControl }) {
+                return CallWindow()
+            }
         case .teams:
             let inCall = root.contains { $0.callControl }
             var muted: [String: Bool]? = [:]

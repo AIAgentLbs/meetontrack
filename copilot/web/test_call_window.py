@@ -134,6 +134,40 @@ class CallWindowTests(unittest.TestCase):
         self.assertEqual([s.get("speaker") for s in lines], [None, "Uma Pine"])
         self.assertEqual(lines[1]["speaker_confidence"], "calendar-one-on-one")
 
+    def test_cleared_recorder_name_follows_final_lines_and_keeps_web_edits(self):
+        for case, expected in (("clear", None), ("calendar", "Linn Vale"), ("window", "Uma Pine"), ("web", None)):
+            with self.subTest(case=case):
+                recording = self.root / "recordings" / case
+                recording.mkdir(parents=True)
+                (recording / "meta.json").write_text(json.dumps({"started": self.start}))
+                (recording / "transcript.json").write_text(json.dumps({"engine": "test", "segments": [
+                    {"speaker": "them", "start_ms": i * 1000, "end_ms": i * 1000 + 500, "text": "Test words"}
+                    for i in range(2)]}))
+                final = dict(self.payload, meeting_id=case, recording_dir=str(recording), status="finished",
+                             remote_attendees=["Linn Vale"] if case == "calendar" else [])
+                path = recording / "speakers.json"
+                names = {"speakers": {"them": {"name": "Ira Moss", "source": "manual"}},
+                         "callWindowLines": {"them:0:500": "Uma Pine"}}
+                path.write_text(json.dumps(names))
+                final["segments"] = canonical_segments(final)
+                self.archive.sync_transcript(final)
+                stored = self.archive.archive_root / case / "meeting.json"
+                if case == "web":
+                    snapshot = json.loads(stored.read_text())
+                    self.archive.speaker_edits.assign(snapshot, [snapshot["segments"][1]["segment_id"]], name="Rye Ash")
+                if case == "window":
+                    del names["speakers"]["them"]
+                else:
+                    names["speakers"]["them"]["name"] = None
+                path.write_text(json.dumps(names))
+                self.assertTrue(self.archive.import_final_transcript(json.loads(stored.read_text())))
+                first, second = self.archive.detail(case)["transcript"]
+                self.assertEqual(first.get("speaker"), expected)
+                self.assertNotEqual(first.get("speaker_identity"), "manual")
+                self.assertNotEqual(first.get("speaker_confidence"), "recorder-naming")
+                if case == "web":
+                    self.assertEqual(second.get("speaker"), "Rye Ash")
+
     def test_window_names_reach_model_and_report_per_line(self):
         live = self.archive.annotate_speakers(self.frames.annotate(self.payload))
         first, second = live["segments"]
