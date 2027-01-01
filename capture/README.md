@@ -72,7 +72,7 @@ and language in `stt.choice`.
 - Summaries: `summary.enabled`, `summary.language`.
   Legacy key paths are `summary.api_key_path` and `summary.openai_api_key_path`.
 - Context and speakers: `calendar`, `calendar_provider`,
-  `speaker_names.enabled`, `user_name`.
+  `speaker_names.enabled`, `speaker_names.call_window` (off by default), `user_name`.
 - Interface/behavior: `interface_language`, `dock_icon`, `menu_bar_icon`,
   `window`, `on_stop`.
 

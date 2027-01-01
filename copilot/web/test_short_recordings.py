@@ -57,6 +57,16 @@ class ShortRecordingTests(unittest.TestCase):
                 self.assertEqual(self.archive._short_automatic({"recording_trigger": "mic-activity",
                                                                "stop_reason": reason, "duration_seconds": duration}), expected)
 
+    def test_window_stop_excludes_absence_and_actual_countdown(self):
+        for elapsed in (None, 5, 120):
+            meta = {"trigger": "mic-activity", "stop_reason": "call-window-closed"}
+            if elapsed is not None:
+                meta["countdown_elapsed_seconds"] = elapsed
+            minimum = 300 + 8 + (120 if elapsed is None else elapsed)
+            for duration, short in ((minimum - 1, True), (minimum, False)):
+                detail = self.archive._capture_fields({}, {"meta": meta, "duration_seconds": duration})
+                self.assertEqual(self.archive._short_automatic(detail), short)
+
     def test_silence_wait_is_read_in_seconds_and_old_minutes_still_count(self):
         for auto in ({"silence_stop_seconds": 120}, {"silence_stop_minutes": 2},
                      {"silence_stop_seconds": 120, "silence_stop_minutes": 9}):

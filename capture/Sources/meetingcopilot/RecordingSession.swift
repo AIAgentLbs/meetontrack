@@ -38,6 +38,12 @@ final class RecordingSession {
     /// A calendar recording can start before the call app opens its mic.
     lazy var micAppIDs = context.micAppIDs
     let trigger: Trigger
+    let callWindow = CallWindowMonitor()
+
+    func updateCallWindow() {
+        guard !stopped else { return }
+        callWindow.update(families: tapFamilies, enabled: Config.readCallWindow(), paused: isPaused)
+    }
 
     var title: String? { context.title }
 
@@ -360,7 +366,8 @@ final class RecordingSession {
 
     /// Stop both tracks, write meta.json, and drop the in-progress manifest.
     @discardableResult
-    func stop(reason: String = "manual", meetingID: String? = nil) -> Bool {
+    func stop(reason: String = "manual", meetingID: String? = nil, countdownElapsed: TimeInterval = 0) -> Bool {
+        callWindow.stop()
         stallWatchdog?.invalidate()
         stallWatchdog = nil
         watchdog?.invalidate()
@@ -416,6 +423,7 @@ final class RecordingSession {
         ]
         // Only a new, clean stop can bind the recording to its archive entry (MEETONTRACK-202).
         if let meetingID { meta["meeting_id"] = meetingID }
+        if reason == "call-window-closed" { meta["countdown_elapsed_seconds"] = Int(countdownElapsed) }
         if let title { meta["title"] = title }
         meta.merge(context.metaFields) { current, _ in current }
         if pausedFor > 0 { meta["paused_seconds"] = Int(pausedFor) }
@@ -441,6 +449,10 @@ final class RecordingSession {
             meta["mic_restarts"] = restarts.map { $0.meta(iso: iso) }
         }
 
+        if system.wroteAudio, !callWindow.speakers.turns.isEmpty, context.oneToOneRemoteSpeaker == nil {
+            do { try callWindow.save(to: dir, audioStart: mic.wroteAudio ? earliest : systemStart) }
+            catch { appendSessionLog("Could not save call-window timing", to: dir) }
+        }
         Self.write(meta: meta, to: dir)
         try? FileManager.default.removeItem(at: dir.appendingPathComponent(Self.manifestFile))
         return true
@@ -468,6 +480,7 @@ final class RecordingSession {
     func pause() {
         guard !isPaused else { return }
         isPaused = true
+        updateCallWindow()
         pausedSince = Date()
         mic.setLiveAudioPaused(true)
         system.setLiveAudioPaused(true)
@@ -478,6 +491,7 @@ final class RecordingSession {
     func resume() {
         guard isPaused else { return }
         isPaused = false
+        updateCallWindow()
         if let since = pausedSince { pausedFor += Date().timeIntervalSince(since) }
         pausedSince = nil
         mic.isMuted = false

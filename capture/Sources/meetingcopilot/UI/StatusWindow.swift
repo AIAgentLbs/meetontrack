@@ -402,7 +402,7 @@ final class StatusWindow {
                     ]))
             case .speech(let block):
                 rendered.append(NSAttributedString(
-                    string: "\(block.speaker.label)  ",
+                    string: "\(snapshot.windowName(for: block) ?? block.speaker.label)  ",
                     attributes: [
                         .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
                         .foregroundColor: NSColor.labelColor,

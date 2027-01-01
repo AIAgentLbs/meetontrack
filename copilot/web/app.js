@@ -405,6 +405,7 @@ const translations = {
     "transcript.latest_meta": "Последняя реплика: {age}",
     "transcript.failed": "Не удалось обновить расшифровку",
     "speaker.name_hint": "Имя определено по активной рамке Zoom",
+    "speaker.window_hint": "Имя из окна звонка",
     "frames.empty_title": "Кадров пока нет",
     "frames.empty_text": "Во время Zoom MeetOnTrack сохраняет окно примерно раз в 15 секунд.",
     "frames.alt_speaker": "Кадр Zoom, говорит {speaker}",
@@ -814,6 +815,7 @@ const translations = {
     "transcript.latest_meta": "Latest utterance: {age}",
     "transcript.failed": "Could not refresh the transcript",
     "speaker.name_hint": "Name detected from Zoom's active-speaker frame",
+    "speaker.window_hint": "Name from the call window",
     "frames.empty_title": "No frames yet",
     "frames.empty_text": "During Zoom calls, MeetOnTrack saves the window about every 15 seconds.",
     "frames.alt_speaker": "Zoom frame, {speaker} speaking",
@@ -2229,6 +2231,8 @@ function renderTranscript(transcript) {
       speaker.append(nameButton);
       if (segment.speaker_identity === "unverified") {
         speaker.title = t("transcript.capture_lost_hint");
+      } else if (segment.speaker_confidence === "call-window") {
+        speaker.title = t("speaker.window_hint");
       } else if (segment.speaker_confidence === "acoustic-diarization" || segment.voice_id) {
         speaker.title = ["visual-active-speaker", "visual-voice-map"].includes(segment.speaker_confidence)
           ? t("speaker.name_hint")

@@ -179,6 +179,10 @@ enum Config {
 
     // MARK: - speaker names
 
+    static func readCallWindow(in config: [String: Any]? = load()) -> Bool {
+        (config?["speaker_names"] as? [String: Any])?["call_window"] as? Bool ?? false
+    }
+
     /// What to call the person doing the recording, instead of "me".
     ///
     /// Unset falls back to the machine's account name, but only when that

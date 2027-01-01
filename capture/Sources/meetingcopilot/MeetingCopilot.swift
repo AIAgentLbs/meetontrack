@@ -639,6 +639,7 @@ final class AppController {
 
         offerSetup()
         configWatch = ConfigWatch.observe { [weak self] in
+            self?.session?.updateCallWindow()
             self?.window.updateLivePreference(enabled: Config.liveTranscriptionEnabled())
             self?.applyIconPreferences()
         }
@@ -816,6 +817,7 @@ final class AppController {
         autoRecord.stop()
         stopSession(reason: "app-quit")
         LocalServer.shared.stop()
+        CallWindowMonitor.finishForTermination()
     }
 
     /// What `meetingcopilot record` asks for. Asking to start what is already running,
@@ -961,15 +963,19 @@ final class AppController {
             recordingDirectory: newSession.dir.path
         )
         liveSessionID = liveExportContext.meetingID
+        newSession.callWindow.begin(families: context.appFamilies, enabled: Config.readCallWindow() && !newSession.isPaused)
         let liveBegan = Task { [weak self, liveTranscription, liveTranscriptExporter] in
             await liveTranscription.beginRecording(
                 enabled: liveEnabled,
                 update: { [weak self] snapshot in
-                    Task {
-                        await liveTranscriptExporter.publish(
-                            snapshot, context: liveExportContext)
+                    Task { @MainActor in
+                        var live = snapshot
+                        if liveExportContext.oneToOneRemoteSpeaker == nil {
+                            live.windowTurns = newSession.callWindow.speakers.turns
+                        }
+                        self?.showLive(live)
+                        await liveTranscriptExporter.publish(live, context: liveExportContext)
                     }
-                    Task { @MainActor in self?.showLive(snapshot) }
                 },
                 // The sinks arrive when the live model starts consuming, which is
                 // several seconds after the recording began. Only the session
@@ -1052,7 +1058,7 @@ final class AppController {
         }
         guard let session else { return }
         session.installLiveAudioSinks(mic: nil, system: nil)
-        let saved = session.stop(reason: reason, meetingID: liveSessionID)
+        let saved = session.stop(reason: reason, meetingID: liveSessionID, countdownElapsed: countdownElapsed)
         let duration = Date().timeIntervalSince(session.startedAt)
         FileHandle.standardError.write(Data(
             "○ stopped (\(reason)) · \(Self.format(duration)) · \(session.dir.path)\n".utf8
@@ -1234,6 +1240,7 @@ final class AppController {
         guard automaticFeaturesStarted else { return }
         let modified = Self.configModified()
         let changed = modified != configChangedAt
+        if changed { session?.updateCallWindow() }
         // A changed choice restarts the readiness watch from its own state.
         guard changed || Date().timeIntervalSince(speechCheckedAt) >= 10 else { return }
         speechCheckedAt = Date()

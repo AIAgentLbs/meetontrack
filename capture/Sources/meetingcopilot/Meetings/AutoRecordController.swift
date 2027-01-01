@@ -16,23 +16,26 @@ struct AutoStopCountdown {
     private(set) var durationRestartedAt: Date?
     private var active = Set<String>()
     private var kept = Set<String>()
+    private var micReleased = false
 
     mutating func update(
-        reasons: [String], now: Date, micActive: Bool = false
-    ) -> (reason: String, elapsed: TimeInterval)? {
+        reasons: [String], now: Date, micActive: Bool? = false
+    ) -> (reason: String, elapsed: TimeInterval, nextCall: Bool)? {
         active = Set(reasons)
         kept.formIntersection(active)
         if let pending {
-            // Both end rules require a free mic. A new grab starts a separate call.
-            let nextCall = micActive && (pending.reason == "call-ended" || pending.reason == "calendar-event-ended")
+            if micActive == false { micReleased = true }
+            let nextCall = micActive == true && (pending.reason == "call-ended" || pending.reason == "calendar-event-ended"
+                || (pending.reason == "call-window-closed" && micReleased))
             let stillActive = active.contains(pending.reason)
             if nextCall || (stillActive && now >= pending.deadline) {
                 let elapsed = Self.duration + now.timeIntervalSince(pending.deadline)
                 reset()
-                return (pending.reason, max(0, elapsed))
+                return (pending.reason, max(0, elapsed), nextCall)
             }
             if stillActive { return nil }
         }
+        micReleased = micActive == false
         pending = reasons.first(where: { !kept.contains($0) }).map {
             ($0, now.addingTimeInterval(Self.duration))
         }
@@ -466,6 +469,10 @@ final class AutoRecordController {
             let farEndQuietFor = now.timeIntervalSince(session.lastSystemSoundAt ?? session.startedAt)
             let start = session.context.scheduledStart
             let end = session.context.scheduledEnd
+            if !session.isPaused, session.callWindow.end.ended(
+                at: now, lastSystemSoundAt: session.lastSystemSoundAt, lastMicSpeechAt: session.lastMicSpeechAt) {
+                reasons.append("call-window-closed")
+            }
             if let reason = Self.backstopStop(
                 trigger: session.trigger, levelsMeasurable: session.levelsMeasurable,
                 callTrackStalled: session.callTrackStalled,
@@ -495,7 +502,8 @@ final class AutoRecordController {
             }
         }
 
-        guard let stop = countdown.update(reasons: reasons, now: now, micActive: mic.active) else { return }
+        guard let stop = countdown.update(
+            reasons: reasons, now: now, micActive: mic.available ? mic.active : nil) else { return }
         let reason = stop.reason
         switch reason {
         case "max-duration":
@@ -513,6 +521,13 @@ final class AutoRecordController {
             standDown = .afterQuiet
             quietFamilies = []
             micActiveSince = nil
+        case "call-window-closed":
+            // Some apps keep the microphone open after closing their call window.
+            if !stop.nextCall && (mic.active || !mic.available) {
+                standDown = .untilRelease
+                micActiveSince = nil
+            }
+            lastDecision = localised("stopped — the call ended", "остановила — звонок кончился")
         case "calendar-event-ended":
             lastDecision = localised(
                 "stopped — calendar event ended", "остановила — событие календаря кончилось")
@@ -598,6 +613,7 @@ final class AutoRecordController {
         switch reason {
         case "call-app-quit": return 0
         case "call-ended": return settings.stopDelay + countdownElapsed
+        case "call-window-closed": return CallWindowEnd.absence + countdownElapsed
         case "silence": return settings.silenceStop + countdownElapsed
         case "calendar-event-ended": return calendarEndQuiet + countdownElapsed
         default: return nil

@@ -2112,7 +2112,10 @@ class MeetingFrames:
                     segment["speaker"] = meet_name
                     segment["speaker_confidence"] = "meet-one-on-one"
 
-        segments = [s for s in segments if s.get("source") != "system" or s.get("speaker_identity") != "unverified"]
+        # A window mark belongs to this line alone. Never vote it onto a whole
+        # acoustic slot, or let a nearby screenshot replace it.
+        segments = [s for s in segments if s.get("source") != "system" or (
+            s.get("speaker_identity") != "unverified" and s.get("speaker_confidence") != "call-window")]
         # A speech model without diarization labels all call audio as one
         # voice. When frames show two or more different people talking, that
         # voice is the call channel, not a person: name each phrase from its

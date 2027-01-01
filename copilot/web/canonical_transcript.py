@@ -88,12 +88,25 @@ def recorder_names(directory):
 def _recorder_names(path, inode, size, mtime):
     """Far-end names the recorder's naming pass wrote to speakers.json (MEETONTRACK-197).
 
-    Only what the recorder itself applies: a name typed by a person, or a model
-    name at high confidence. The microphone is the local user by channel.
+    Only what the recorder itself applies: manual names, per-line window names
+    and high-confidence model names. The microphone is the local user by channel.
     """
-    speakers = json.loads(path.read_text(encoding="utf-8-sig")).get("speakers") or {}
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    speakers = data.get("speakers") or {}
     me = str((speakers.get("me") or {}).get("name") or "").strip()
     names = {}
+    # One far-end channel may carry several people. Keep these names scoped
+    # to the exact final utterance, including after a manual correction.
+    lines = data.get("callWindowLines")
+    if isinstance(lines, dict):
+        for key, name in lines.items():
+            label = key.partition(":")[0]
+            entry = speakers.get(label)
+            if isinstance(entry, dict) and entry.get("source") == "manual":
+                continue
+            if (re.fullmatch(r"them(?: [A-Z]+)?:\d+:\d+", key) and isinstance(name, str)
+                    and 0 < len(name.strip()) <= 60 and name.isprintable()):
+                names[key] = (name.strip(), "call-window")
     for label, entry in speakers.items():
         if not (isinstance(entry, dict) and str(label).startswith("them")):
             continue
@@ -162,9 +175,10 @@ def canonical_segments(payload):
                 voices.setdefault(speaker, f"remote-{len(voices) + 1}")
                 segment["voice_id"] = voices[speaker]
                 segment["speaker_confidence"] = "acoustic-diarization"
-            if speaker in names:
-                segment["speaker"], source = names[speaker]
-                segment["speaker_confidence"] = "recorder-naming"
+            named = names.get(f"{speaker}:{start}:{end}") or names.get(speaker)
+            if named:
+                segment["speaker"], source = named
+                segment["speaker_confidence"] = "call-window" if source == "call-window" else "recorder-naming"
                 if source == "manual":
                     segment["speaker_identity"] = "manual"
             segments.append(segment)

@@ -97,6 +97,12 @@ actor LiveTranscriptionCoordinator {
         var captureWarnings: [CaptureWarning] = []
         var recognitionProgressAt: Date? = nil
         var recoveryAttempts: Int = 0
+        var windowTurns: [CallSpeakers.Turn] = []
+
+        func windowName(for block: LiveTranscriptState.Block) -> String? {
+            guard block.speaker == .them, !windowTurns.isEmpty else { return nil }
+            return CallSpeakers.name(in: windowTurns, start: block.startMilliseconds, end: block.endMilliseconds)
+        }
 
         /// Identity of the newest microphone line, text included, so a line
         /// that grows counts as speech too.

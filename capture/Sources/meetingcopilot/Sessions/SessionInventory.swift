@@ -167,7 +167,7 @@ enum SessionInventory {
             transcript: transcriptStep,
             speakers: step(
                 dir: dir,
-                artifact: exists(SpeakerNames.file),
+                artifact: exists(SpeakerNames.file) && names?.windowOnly != true,
                 statusKey: SessionState.Key.speakersStatus,
                 enabled: policy.names && transcript?.empty_tracks_for == nil,
                 blocked: transcriptStep != .done
@@ -247,7 +247,7 @@ enum SessionInventory {
     /// hearing how it started is often what settles who was in it.
     static func opening(of transcript: Transcript, names: SpeakerNames?, lines: Int = 8) -> String {
         transcript.segments.prefix(lines).map { segment in
-            let who = names?.speakers[segment.speaker]?.name
+            let who = names?.displayName(for: segment)
                 ?? SpeakerNames.described(label: segment.speaker)
             return "\(who): \(segment.text)"
         }.joined(separator: "\n")

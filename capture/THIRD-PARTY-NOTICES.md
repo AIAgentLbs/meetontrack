@@ -15,9 +15,10 @@ license texts are included in every application bundle under
 | [Sparkle](https://github.com/sparkle-project/Sparkle) | 2.9.6 | MIT and bundled external notices |
 | Ed25519 verification code distributed with Sparkle | bundled | zlib-style license |
 
-The local web UI adapts the answer-with-sources prompt and the MCP tool set of
-[Yogurt](https://github.com/FrigadeHQ/yogurt) (`copilot/web/library_ask.py`,
-`copilot/web/mcp_server.py`), MIT license, Copyright (c) 2026 Frigade:
+The macOS recorder adapts call-window reading, speaker labels, attribution
+and tests from [Yogurt](https://github.com/FrigadeHQ/yogurt). The local web UI
+adapts its answer-with-sources prompt and MCP tool set (`copilot/web/library_ask.py`,
+`copilot/web/mcp_server.py`). MIT license, Copyright (c) 2026 Frigade:
 
 > Permission is hereby granted, free of charge, to any person obtaining a copy
 > of this software and associated documentation files (the "Software"), to deal

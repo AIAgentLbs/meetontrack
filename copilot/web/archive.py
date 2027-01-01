@@ -686,9 +686,10 @@ class MeetingArchive:
             self.report_detail(meeting_id)
         live = list(snapshot.get("segments") or [])
         if _lines(final) == _lines(live):
-            # Already imported by the live file: keep its names, add the recorder's where none.
+            # Window marks follow the final transcript, including a cleared name.
             # A trusted recorder name also replaces a calendar guess.
-            final = [named if named.get("speaker_identity") == "manual" else
+            final = [named if (named.get("speaker_identity") == "manual"
+                               or line.get("speaker_confidence") == "call-window") else
                      {**line, "speaker": named["speaker"], "speaker_confidence": named["speaker_confidence"]}
                      if named.get("speaker") and (not line.get("speaker") or (
                          line.get("speaker_confidence") == "calendar-one-on-one"
@@ -1280,6 +1281,7 @@ class MeetingArchive:
             "duration_seconds": duration,
             "recording_trigger": (recording or {}).get("meta", {}).get("trigger") or snapshot.get("recording_trigger", ""),
             "stop_reason": (recording or {}).get("meta", {}).get("stop_reason", ""),
+            "countdown_elapsed_seconds": (recording or {}).get("meta", {}).get("countdown_elapsed_seconds"),
             "capture_problems": list((recording or {}).get("meta", {}).get("capture_problems") or []),
             "recording_dir": (recording or {}).get("dir") or str(snapshot.get("recording_dir") or ""),
             "recording_discarded": bool(snapshot.get("recording_dir") and not Path(snapshot["recording_dir"]).exists()),
@@ -1321,6 +1323,7 @@ class MeetingArchive:
                     "duration_seconds": candidate["duration_seconds"],
                     "recording_trigger": candidate["meta"].get("trigger", ""),
                     "stop_reason": candidate["meta"].get("stop_reason", ""),
+                    "countdown_elapsed_seconds": candidate["meta"].get("countdown_elapsed_seconds"),
                     "capture_problems": list(candidate["meta"].get("capture_problems") or []),
                     "recording_dir": candidate["dir"],
                     "audio_file": self._audio_file(candidate),
@@ -1888,6 +1891,7 @@ class MeetingArchive:
         # Keep raw recording-only sessions visible even when no transcript was captured.
         for recording in self._recordings():
             if self._short_automatic({**recording, "recording_trigger": recording["meta"].get("trigger", ""),
+                                     "countdown_elapsed_seconds": recording["meta"].get("countdown_elapsed_seconds"),
                                      "stop_reason": recording["meta"].get("stop_reason", "")}):
                 continue
             if recording["dir"] in matched_dirs:
@@ -2909,7 +2913,11 @@ class MeetingArchive:
             if start and end:
                 duration = max(0, (end - start).total_seconds())
         # Match native's exclusion of the stop-rule's trailing quiet period.
+        elapsed = detail.get("countdown_elapsed_seconds")
+        if type(elapsed) is not int or elapsed < 0:
+            elapsed = 120  # Older window stops always waited out the countdown.
         quiet = {"call-ended": number("stop_delay_seconds", 15),
+                 "call-window-closed": 8 + elapsed,
                  # Minutes: configs saved by 0.1.51 and earlier.
                  "silence": number("silence_stop_seconds", number("silence_stop_minutes", 5) * 60),
                  "calendar-event-ended": 60}.get(detail.get("stop_reason"), 0)
